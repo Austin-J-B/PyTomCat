@@ -21,7 +21,7 @@ beautifulsoup4==4.15.0
 
 #Computer vision helpers
 opencv-python-headless==5.1.0.95
-ultralytics>=8.4.215
+ultralytics>=8.4.219
 
 #PyTorch (+cu128 for Windows/Nvidia). Matches the 2.8.0 that
 #requirements-droplet.txt and the Modal image already pin, so the gallery

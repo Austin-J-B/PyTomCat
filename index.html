@@ -2291,6 +2291,10 @@
 
         //--- STATE ---
         let scheduleData = {};
+        //Saved rosters keyed by the Sunday they take effect, oldest first.
+        //The substitute calendar resolves a date against this list. The grid
+        //still edits whichever week is selected in scheduleData.
+        let scheduleVersions = [];
         let members = [];
         let memberById = {};
         let currentVolunteer = null;
@@ -2399,10 +2403,51 @@
             return String(a ?? '') === String(b ?? '');
         }
 
+        function padScheduleRow(row) {
+            const out = Array.isArray(row) ? row.slice(0, 7).map(v => v || "") : [];
+            while (out.length < 7) out.push("");
+            return out;
+        }
+
+        function storeScheduleVersion(effectiveFrom, schedule) {
+            const eff = String(effectiveFrom || "").slice(0, 10);
+            if (!eff) return;
+            const stored = {};
+            Object.entries(schedule || {}).forEach(([station, row]) => {
+                const name = String(station || "").trim();
+                if (!name) return;
+                stored[name] = padScheduleRow(row);
+            });
+            scheduleVersions = scheduleVersions.filter(v => v.effective_from !== eff);
+            scheduleVersions.push({ effective_from: eff, schedule: stored });
+            scheduleVersions.sort((a, b) => a.effective_from < b.effective_from ? -1 : a.effective_from > b.effective_from ? 1 : 0);
+        }
+
+        function replaceScheduleVersions(versions) {
+            scheduleVersions = [];
+            (Array.isArray(versions) ? versions : []).forEach(v => {
+                storeScheduleVersion(v && v.effective_from, v && v.schedule);
+            });
+        }
+
+        function scheduleForDate(dateIso) {
+            const iso = String(dateIso || "").slice(0, 10);
+            if (!scheduleVersions.length) return scheduleData;
+            let best = null;
+            for (const version of scheduleVersions) {
+                if (version.effective_from <= iso) best = version;
+                else break;
+            }
+            //A date before every saved week still has a roster: the earliest one.
+            if (!best) best = scheduleVersions[0];
+            return (best && best.schedule) || scheduleData;
+        }
+
         function stationsForDate(dateIso, userId) {
             if (!dateIso || !userId) return [];
             const dow = dayOfWeekFromISO(dateIso);
-            return STATIONS.filter(st => idsMatch((scheduleData[st] || [])[dow], userId));
+            const schedule = scheduleForDate(dateIso);
+            return Object.keys(schedule || {}).filter(st => idsMatch((schedule[st] || [])[dow], userId));
         }
 
         function generateWeekRange(startIso, endIso) {
@@ -2473,6 +2518,7 @@
 
         function resetState() {
             scheduleData = makeEmptySchedule();
+            scheduleVersions = [];
             members = [];
             memberById = {};
             currentVolunteer = null;
@@ -2653,6 +2699,14 @@
                     checklistStations = STATIONS.slice();
                 }
                 scheduleData = normalizeSchedule(data.schedule);
+                if (Array.isArray(data.versions) && data.versions.length) {
+                    replaceScheduleVersions(data.versions);
+                } else {
+                    replaceScheduleVersions([{
+                        effective_from: data.effective_from || selectedWeek || weekStartIso(),
+                        schedule: scheduleData,
+                    }]);
+                }
                 const serverWeeks = (data.weeks || []).map(w => weekStartIso(w));
                 if (data.effective_from) serverWeeks.push(weekStartIso(data.effective_from));
                 const weekSet = new Set(serverWeeks);
@@ -2677,11 +2731,17 @@
                 await fetchStations(selectedWeek);
                 renderGrid();
                 updateSubUserOptions();
+                if (subSelectedUser) {
+                    computeAllowedDates();
+                    renderCalendar();
+                    renderStationsForSelected();
+                }
                 console.log("Schedule loaded", Object.keys(scheduleData));
                 setSaveStatus("Loaded", "ok");
             } catch (e) {
                 console.warn("No saved schedule, starting fresh.", e);
                 scheduleData = makeEmptySchedule();
+                scheduleVersions = [];
                 setSaveStatus("No saved data", "warn");
             }
         }
@@ -3185,6 +3245,10 @@
                     availableWeeks = Array.from(new Set([weekStartIso(selectedWeek), ...availableWeeks])).sort().reverse();
                     renderWeekOptions();
                 }
+                storeScheduleVersion(selectedWeek || weekStartIso(), scheduleData);
+                computeAllowedDates();
+                renderCalendar();
+                renderStationsForSelected();
             } catch (e) {
                 console.error(e);
                 setSaveStatus("Save failed", "error");
@@ -3267,9 +3331,14 @@
         //--- SUB REQUEST FORM ---
         function updateSubUserOptions() {
             const scheduledIds = new Set();
-            STATIONS.forEach(st => {
-                (scheduleData[st] || []).forEach(uid => {
-                    if (uid !== undefined && uid !== null && uid !== '') scheduledIds.add(String(uid));
+            const rosters = scheduleVersions.length
+                ? scheduleVersions.map(v => v.schedule)
+                : [scheduleData];
+            rosters.forEach(schedule => {
+                Object.values(schedule || {}).forEach(row => {
+                    (row || []).forEach(uid => {
+                        if (uid !== undefined && uid !== null && uid !== '') scheduledIds.add(String(uid));
+                    });
                 });
             });
             allowedSubMembers = members.filter(m => m.id && scheduledIds.has(String(m.id)));

@@ -1146,11 +1146,30 @@ async def get_schedule(request):
     if not weeks:
         weeks = [_week_start_iso()]
 
+    #Every saved week, not just the one open in the editor. The substitute
+    #calendar has to know which roster is in force on each future date.
+    version_payload = []
+    for version in versions:
+        effective = str(version.get("effective_from") or "").strip()
+        if not effective:
+            continue
+        raw_schedule = version.get("schedule") or {}
+        if not isinstance(raw_schedule, dict):
+            raw_schedule = {}
+        allowed_stations = set(station_names(effective))
+        version_payload.append({
+            "effective_from": effective,
+            "schedule": stringify_schedule({
+                name: row for name, row in raw_schedule.items() if name in allowed_stations
+            }),
+        })
+
     payload = {
         "schedule": sched,
         "stations": stations,
         "effective_from": resolved.get("effective_from") if resolved.get("effective_from") != _DEFAULT_SCHED_EFFECTIVE else (week_param or _week_start_iso()),
         "weeks": weeks,
+        "versions": version_payload,
         "meta": resolved.get("meta") or {}
     }
     _debug(f"/api/schedule returning stations={list(sched.keys())} effective_from={payload.get('effective_from')}")

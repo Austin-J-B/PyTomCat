@@ -1,4 +1,4 @@
-﻿"""API endpoints for the web-based image labeling tool.
+"""API endpoints for the web-based image labeling tool.
 
 Routes:
   GET  /api/labeler/queue/detect    - Serials needing detector labels
@@ -2375,6 +2375,33 @@ def _merge_labeled_by(existing: str, actor: str) -> str:
     if actor_clean.casefold() not in seen:
         names.append(actor_clean)
     return ", ".join(names)
+
+
+_JSON_RAISE = object()
+
+
+async def _read_json_body(request: web.Request, *, fallback: Any = _JSON_RAISE) -> Any:
+    """Return the middleware-cached JSON payload, or parse and cache it once."""
+    if request.get("labeler_json_parsed"):
+        err = request.get("labeler_json_error")
+        if err is not None:
+            if fallback is not _JSON_RAISE:
+                return fallback() if callable(fallback) else fallback
+            raise err
+        return request.get("labeler_json_body")
+    try:
+        payload = await request.json()
+    except Exception as exc:
+        request["labeler_json_parsed"] = True
+        request["labeler_json_body"] = None
+        request["labeler_json_error"] = exc
+        if fallback is not _JSON_RAISE:
+            return fallback() if callable(fallback) else fallback
+        raise
+    request["labeler_json_parsed"] = True
+    request["labeler_json_body"] = payload
+    request["labeler_json_error"] = None
+    return payload
 
 
 def _actor_from_request(request: web.Request) -> Tuple[str, str]:
@@ -5487,10 +5514,7 @@ async def get_ref_crop(request: web.Request) -> web.Response:
 
 async def post_ui_diag(request: web.Request) -> web.Response:
     """Temporary UI diagnostics endpoint for warm/progress investigations."""
-    try:
-        data = await request.json()
-    except Exception:
-        data = {}
+    data = await _read_json_body(request, fallback=dict)
     try:
         event = str(data.get("event") or "ui_diag").strip().lower()[:64] or "ui_diag"
         always_log_events = {
@@ -5545,10 +5569,7 @@ async def post_claim(request: web.Request) -> web.Response:
     try:
         t0 = time.perf_counter()
         loop_lag_at_entry = _loop_lag_ms
-        try:
-            data = await request.json()
-        except Exception:
-            data = {}
+        data = await _read_json_body(request, fallback=dict)
         t_json = time.perf_counter()
         mode = str(data.get("mode") or "detect").strip().lower()
         if mode not in {"detect", "classify", "manual"}:
@@ -5637,7 +5658,7 @@ async def post_claim(request: web.Request) -> web.Response:
 async def post_detect(request: web.Request) -> web.Response:
     """Run YOLO+SAM detection on an image. Accepts serial (preferred) or URL."""
     try:
-        data = await request.json()
+        data = await _read_json_body(request)
         serial = data.get("serial")
         url = data.get("url")
         fast = bool(data.get("fast"))
@@ -5919,7 +5940,7 @@ async def post_detect(request: web.Request) -> web.Response:
 async def post_refine(request: web.Request) -> web.Response:
     """Refine provided boxes using SAM."""
     try:
-        data = await request.json()
+        data = await _read_json_body(request)
         serial = data.get("serial")
         url = data.get("url")
         boxes_raw = data.get("boxes", [])
@@ -6143,7 +6164,7 @@ async def post_identify(request: web.Request) -> web.Response:
     """Run DINOv3 identification on crops from an image."""
     try:
         global _identify_prefetch_timeout_streak, _identify_prefetch_backoff_until_mono
-        data = await request.json()
+        data = await _read_json_body(request)
         serial = data.get("serial")
         url = data.get("url")
         prefetch = bool(data.get("prefetch"))
@@ -6577,7 +6598,7 @@ async def post_identify(request: web.Request) -> web.Response:
 async def post_manual_candidates(request: web.Request) -> web.Response:
     """Return all-cat manual-review candidates for one crop."""
     try:
-        data = await request.json()
+        data = await _read_json_body(request)
         serial = data.get("serial")
         url = data.get("url")
         serial_i = _parse_serial(str(serial or ""))
@@ -6730,7 +6751,7 @@ async def post_save(request: web.Request) -> web.Response:
     try:
         global _manual_metadata_ref_cache, _manual_metadata_ref_built_mono
         global _photo_crop_index_cache, _photo_crop_index_built_mono
-        data = await request.json()
+        data = await _read_json_body(request)
         if not isinstance(data, dict):
             return _with_cors(web.Response(status=400, text="Invalid request"), request)
         updates = data.get("updates", [])  #List of {serial, box_coords, box_cat_ids}
@@ -6800,10 +6821,7 @@ async def post_save(request: web.Request) -> web.Response:
 
 async def post_flag_incorrect(request: web.Request) -> web.Response:
     """Blacklist a reference serial immediately and queue metadata label clears in background."""
-    try:
-        data = await request.json()
-    except Exception:
-        data = {}
+    data = await _read_json_body(request, fallback=dict)
 
     serial = _parse_serial(str(data.get("serial") or ""))
     if serial is None:
@@ -6892,7 +6910,7 @@ async def post_refs_warm(request: web.Request) -> web.Response:
     try:
         force = False
         try:
-            body = await request.json()
+            body = await _read_json_body(request, fallback=dict)
             force = bool(body.get("force"))
         except Exception:
             force = False
@@ -6925,7 +6943,7 @@ async def post_manual_refs_warm(request: web.Request) -> web.Response:
     try:
         force = False
         try:
-            body = await request.json()
+            body = await _read_json_body(request, fallback=dict)
             force = bool(body.get("force"))
         except Exception:
             force = False
@@ -7001,10 +7019,7 @@ async def post_cache_warm(request: web.Request) -> web.Response:
                 web.json_response({"accepted": False, "queued": 0, "in_flight": _labeler_cache_inflight_count(), "cache_target": 0}),
                 request,
             )
-        try:
-            data = await request.json()
-        except Exception:
-            data = {}
+        data = await _read_json_body(request, fallback=dict)
         mode = str(data.get("mode") or "boot").strip().lower()
         if mode not in {"detect", "classify", "manual", "boot"}:
             mode = "boot"

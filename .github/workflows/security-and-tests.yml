@@ -54,6 +54,7 @@ jobs:
           python scripts/test_morning_message.py
           python scripts/test_duplicate_subs.py
           python scripts/test_sub_file_cache.py
+          python scripts/test_web_subs_persistence.py
           python scripts/test_finance_dedup.py
           python scripts/test_finance_classifiers.py
           python scripts/test_finance_append.py

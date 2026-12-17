@@ -147,6 +147,43 @@ def main() -> int:
     finally:
         feeding.SUBS_ROOT = real_root
 
+    print("\n[9] copy=False skips row copying for read-only callers")
+    feeding._SUB_FILE_CACHE.clear()
+    write(path, [record("ro1")])
+    first_ro = feeding._read_sub_file(path, "2026-09", copy=False)
+    second_ro = feeding._read_sub_file(path, "2026-09", copy=False)
+    check("copy=False returns the cached list directly", True, first_ro is second_ro)
+    copied = feeding._read_sub_file(path, "2026-09")
+    check("default copy=True still returns a separate copy", True, copied is not first_ro)
+
+    print("\n[10] _write_sub_lines rewrites atomically, keeps raw lines, and invalidates cache")
+    raw_lines = ["not json\n", json.dumps(record("w1")) + "\n", "{truncated\n"]
+    feeding._read_sub_file(path, "2026-09")
+    feeding._write_sub_lines(path, raw_lines)
+    check("cache entry dropped after _write_sub_lines", False, path in feeding._SUB_FILE_CACHE)
+    with open(path, "r", encoding="utf-8") as handle:
+        check("raw lines preserved verbatim", raw_lines, handle.readlines())
+    check("parsed record reflects rewrite", ["w1"],
+          [row["id"] for row in feeding._read_sub_file(path, "2026-09")])
+
+    # Simulated failure before os.replace must leave the original file intact.
+    real_replace = os.replace
+    def fail_replace(_src, _dst):
+        raise OSError("disk full")
+    os.replace = fail_replace
+    try:
+        failed = False
+        try:
+            feeding._write_sub_lines(path, [json.dumps(record("should-not-land")) + "\n"])
+        except OSError:
+            failed = True
+        check("write failure propagates", True, failed)
+    finally:
+        os.replace = real_replace
+    with open(path, "r", encoding="utf-8") as handle:
+        check("original file intact after failed atomic write", raw_lines, handle.readlines())
+    check("no leftover .tmp file after failed write", False, os.path.exists(f"{path}.tmp"))
+
     print("\n" + "=" * 70)
     if FAILURES:
         print(f"{len(FAILURES)} failure(s).")

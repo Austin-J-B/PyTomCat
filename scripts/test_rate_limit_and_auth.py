@@ -215,6 +215,17 @@ def test_labeler_unauth_and_failed_auth_rate_limit() -> None:
             check("403 CSRF flood transitions to 429 after IP limit", [403, 403, 403, 429], csrf_statuses)
             check("_get_live_session skipped once IP is throttled (CSRF)", 3, live_calls["n"])
 
+            # A valid signed session behind the same saturated IP still works.
+            original = tomcat_main._get_session_from_request
+            try:
+                tomcat_main._get_session_from_request = lambda req: {"user_id": "777"}
+                req = _make_json_request("POST", "/api/labeler/claim", "{}",
+                    headers={"X-CSRF-Token": "expected-csrf"}, remote="203.0.113.3")
+                resp = await tomcat_main.rate_limit_middleware(req, ok_handler)
+                check("signed session survives shared IP throttling", 200, resp.status)
+            finally:
+                tomcat_main._get_session_from_request = original
+
             #2d. Authenticated labeler keeps per-user bucket and exceeds IP limit without 429.
             auth_statuses = []
             for _ in range(6):

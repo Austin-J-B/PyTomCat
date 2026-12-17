@@ -132,6 +132,165 @@ def test_modal_fast_paths() -> None:
     ok("legacy detect fallback keeps its settings", bool(legacy_calls))
 
 
+def test_modal_sam_invoke_and_errors() -> None:
+    """ModalBackend.sam_refine_crop routes through _invoke, honors deadlines, and propagates errors."""
+    import time
+    from types import SimpleNamespace
+    from unittest.mock import patch
+
+    from tomcat.config import settings
+    from tomcat.vision.backend import ModalBackend, remote_call_deadline
+
+    class ModalTimeout(Exception):
+        pass
+
+    backend = ModalBackend()
+    invoked: list[tuple[str, dict]] = []
+    orig_invoke = backend._invoke
+
+    def recording_invoke(method_name, *args, **kwargs):
+        invoked.append((method_name, dict(kwargs)))
+        return orig_invoke(method_name, *args, **kwargs)
+
+    class SpawnableMethod:
+        def __init__(self, *, remote_fn=None, spawn_fn=None):
+            self.remote = remote_fn
+            self.spawn = spawn_fn
+
+    previous_half = settings.cv_half
+    try:
+        settings.cv_half = True
+        backend._invoke = recording_invoke
+
+        # 1. Honors remote_call_deadline via spawn + call.get(timeout=...) and raises TimeoutError.
+        spawn_calls: list[dict] = []
+
+        class SlowCall:
+            object_id = "fc-sam-timeout"
+
+            def get(self, timeout=None):
+                spawn_calls.append({"timeout": timeout})
+                raise ModalTimeout("sam timed out")
+
+        backend._instance = SimpleNamespace(
+            sam_refine_crop=SpawnableMethod(
+                remote_fn=lambda *a, **kw: (_ for _ in ()).throw(AssertionError("should use spawn under deadline")),
+                spawn_fn=lambda *a, **kw: SlowCall(),
+            )
+        )
+        with patch.dict(sys.modules, {"modal.exception": SimpleNamespace(TimeoutError=ModalTimeout)}):
+            raised_timeout = False
+            try:
+                with remote_call_deadline(time.monotonic() + 2.0):
+                    backend.sam_refine_crop(b"crop", [0.0, 0.0, 10.0, 10.0])
+            except TimeoutError:
+                raised_timeout = True
+        ok("Modal SAM honors remote_call_deadline via _invoke and raises TimeoutError", raised_timeout)
+        ok("Modal SAM called _invoke('sam_refine_crop', ...)",
+           bool(invoked) and invoked[-1][0] == "sam_refine_crop")
+        ok("Modal SAM passed bounded timeout to call.get",
+           len(spawn_calls) == 1 and spawn_calls[0]["timeout"] is not None and 0.0 < spawn_calls[0]["timeout"] <= 2.0)
+
+        # 2. Expired deadline aborts immediately before spawning.
+        expired_raised = False
+        try:
+            with remote_call_deadline(time.monotonic() - 1.0):
+                backend.sam_refine_crop(b"crop", [0.0, 0.0, 10.0, 10.0])
+        except TimeoutError:
+            expired_raised = True
+        ok("expired remote_call_deadline fails fast before spawning SAM", expired_raised)
+
+        # 3. Legacy half retry also routes through _invoke under remote_call_deadline.
+        legacy_spawn_kwargs: list[dict] = []
+
+        class OkCall:
+            object_id = "fc-sam-legacy"
+
+            def get(self, timeout=None):
+                return []
+
+        def legacy_spawn(crop_bytes, prompt_box, **kwargs):
+            legacy_spawn_kwargs.append(dict(kwargs))
+            if "half" in kwargs:
+                raise TypeError("got an unexpected keyword argument 'half'")
+            return OkCall()
+
+        backend._instance = SimpleNamespace(
+            sam_refine_crop=SpawnableMethod(spawn_fn=legacy_spawn)
+        )
+        with patch.dict(sys.modules, {"modal.exception": SimpleNamespace(TimeoutError=ModalTimeout)}):
+            with remote_call_deadline(time.monotonic() + 2.0):
+                empty = backend.sam_refine_crop(b"crop", [0.0, 0.0, 10.0, 10.0])
+        check("legacy half retry works through _invoke under deadline", [{"half": True}, {}], legacy_spawn_kwargs)
+        check("legacy half retry empty result stays empty array", (0, 0, 0), empty.shape)
+
+        # 4. Non-timeout remote errors propagate instead of returning an empty mask array.
+        backend._instance = SimpleNamespace(
+            sam_refine_crop=SpawnableMethod(
+                remote_fn=lambda *a, **kw: (_ for _ in ()).throw(RuntimeError("Modal GPU OOM"))
+            )
+        )
+        propagated_err = None
+        try:
+            backend.sam_refine_crop(b"crop", [0.0, 0.0, 10.0, 10.0])
+        except RuntimeError as e:
+            propagated_err = str(e)
+        check("Modal SAM remote errors propagate instead of returning empty masks",
+              "Modal GPU OOM", propagated_err)
+    finally:
+        settings.cv_half = previous_half
+
+
+def test_sam_refine_error_and_timeout_propagation() -> None:
+    """_sam_refine_one_box records sam_error on RPC errors and re-raises TimeoutError."""
+    from unittest.mock import patch
+    from tomcat.vision import vision as V
+
+    img_array = np.zeros((64, 64, 3), dtype=np.uint8)
+    box = (8.0, 8.0, 40.0, 40.0)
+
+    class FailingBackend:
+        def __init__(self, exc):
+            self._exc = exc
+            self.calls = 0
+
+        def sam_refine_crop(self, crop_bytes, prompt_box):
+            self.calls += 1
+            raise self._exc
+
+    rpc_backend = FailingBackend(RuntimeError("remote SAM failure"))
+    with patch("tomcat.vision.backend.get_backend", return_value=rpc_backend):
+        chosen_box, diag = V._sam_refine_one_box(
+            img_array, box, detector_box=box, guard_box=(0.0, 0.0, 64.0, 64.0)
+        )
+    check("non-timeout SAM exception falls back to detector box", box, chosen_box)
+    check("non-timeout SAM exception records fallback_reason='sam_error'", "sam_error", diag.get("fallback_reason"))
+
+    timeout_backend = FailingBackend(TimeoutError("SAM budget exhausted"))
+    aborted = False
+    orig_sam = V._sam
+    orig_ensure_sam = V._ensure_sam
+    try:
+        V._sam = object()
+        V._ensure_sam = lambda: None
+        with patch("tomcat.vision.backend.get_backend", return_value=timeout_backend):
+            try:
+                V._sam_refine_boxes_batch(
+                    img_array,
+                    [[8.0, 8.0, 40.0, 40.0], [16.0, 16.0, 56.0, 56.0]],
+                    detector_boxes=[[8.0, 8.0, 40.0, 40.0], [16.0, 16.0, 56.0, 56.0]],
+                    guard_boxes=[[0.0, 0.0, 64.0, 64.0], [0.0, 0.0, 64.0, 64.0]],
+                )
+            except TimeoutError:
+                aborted = True
+    finally:
+        V._sam = orig_sam
+        V._ensure_sam = orig_ensure_sam
+
+    ok("_sam_refine_one_box re-raises TimeoutError to abort batch", aborted)
+    check("batch refinement stops after first timed-out box", 1, timeout_backend.calls)
+
+
 def main() -> int:
     print("=" * 70)
     print("embedding backend boundary tests")
@@ -245,6 +404,12 @@ def main() -> int:
 
     print("\n[7] Modal fast paths and compatibility")
     test_modal_fast_paths()
+
+    print("\n[8] Modal SAM _invoke routing, deadlines, and error propagation")
+    test_modal_sam_invoke_and_errors()
+
+    print("\n[9] _sam_refine_one_box error classification and timeout abort")
+    test_sam_refine_error_and_timeout_propagation()
 
     print("\n" + "=" * 70)
     if FAILURES:

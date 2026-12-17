@@ -1,4 +1,4 @@
-﻿"""API endpoints for the web-based image labeling tool.
+"""API endpoints for the web-based image labeling tool.
 
 Routes:
   GET  /api/labeler/queue/detect    - Serials needing detector labels
@@ -83,6 +83,9 @@ _REFINE_PREFETCH_TIMEOUT_SEC = float(os.getenv("LABELER_REFINE_PREFETCH_TIMEOUT_
 _DETECT_INLINE_SAM_TIMEOUT_SEC = float(
     os.getenv("LABELER_DETECT_INLINE_SAM_TIMEOUT_SEC", "20") or "20"
 )
+_DETECTOR_WARM_TIMEOUT_SEC = float(
+    os.getenv("LABELER_DETECTOR_WARM_TIMEOUT_SEC", "60") or "60"
+)
 _DETECT_INLINE_SAM_PASSES = max(1, int(os.getenv("LABELER_DETECT_INLINE_SAM_PASSES", "1") or "1"))
 _DETECT_PIPELINE_VERSION = "guarded_sam_v4_strict_queue"
 _REFINE_PIPELINE_VERSION = "guarded_sam_v4_strict_queue"
@@ -138,9 +141,33 @@ async def _run_labeler_executor(
     return await loop.run_in_executor(executor, context.run, invoke)
 
 
-async def _run_labeler_cv(fn: Any, *args: Any, **kwargs: Any) -> Any:
+async def _run_labeler_cv(
+    fn: Any,
+    *args: Any,
+    timeout_sec: Optional[float] = None,
+    **kwargs: Any,
+) -> Any:
     """Run model inference on the bounded labeler CV executor."""
-    return await _run_labeler_executor(_LABELER_CV_EXECUTOR, "cv", fn, *args, **kwargs)
+    if timeout_sec is None:
+        return await _run_labeler_executor(_LABELER_CV_EXECUTOR, "cv", fn, *args, **kwargs)
+
+    from ..vision.backend import remote_call_deadline
+
+    deadline = time.monotonic() + max(0.0, float(timeout_sec))
+
+    def run_with_deadline(*inner_args: Any, **inner_kwargs: Any) -> Any:
+        with remote_call_deadline(deadline):
+            return fn(*inner_args, **inner_kwargs)
+
+    run_with_deadline.__name__ = getattr(fn, "__name__", "call")
+    run_with_deadline.__qualname__ = getattr(fn, "__qualname__", run_with_deadline.__name__)
+    return await _run_labeler_executor(
+        _LABELER_CV_EXECUTOR,
+        "cv",
+        run_with_deadline,
+        *args,
+        **kwargs,
+    )
 
 
 async def _run_labeler_queue_scan(fn: Any, *args: Any, **kwargs: Any) -> Any:
@@ -2400,7 +2427,13 @@ def _kick_detector_warm_task() -> None:
         #queue started another full detector + SAM pass.
         global _detector_warm_done
         try:
-            await _run_labeler_cv(V.warm_labeler_detector)
+            await asyncio.wait_for(
+                _run_labeler_cv(
+                    V.warm_labeler_detector,
+                    timeout_sec=_DETECTOR_WARM_TIMEOUT_SEC,
+                ),
+                timeout=_DETECTOR_WARM_TIMEOUT_SEC,
+            )
         except Exception as e:
             log_action("labeler_detector_warm_error", f"type={type(e).__name__}", str(e))
         finally:
@@ -5748,10 +5781,23 @@ async def post_detect(request: web.Request) -> web.Response:
             # Run YOLO once, then finish the same request with SAM before returning boxes.
             detect_timeout = _DETECT_PREFETCH_TIMEOUT_SEC if prefetch else _DETECT_TIMEOUT_SEC
             t_detect = time.perf_counter()
-            detect_result = await asyncio.wait_for(
-                _run_labeler_cv(V.detect, image_bytes, include_boxed_image=False),
-                timeout=detect_timeout,
-            )
+            try:
+                detect_result = await asyncio.wait_for(
+                    _run_labeler_cv(
+                        V.detect,
+                        image_bytes,
+                        include_boxed_image=False,
+                        timeout_sec=detect_timeout,
+                    ),
+                    timeout=detect_timeout,
+                )
+            except (asyncio.TimeoutError, TimeoutError):
+                log_action(
+                    "labeler_detect_timeout",
+                    f"rid={req_id}; serial={serial_i}; prefetch={prefetch}; fast={fast}",
+                    f"timeout_sec={detect_timeout:.1f}",
+                )
+                raise web.HTTPGatewayTimeout(text="Detect timed out")
             detect_ms = (time.perf_counter() - t_detect) * 1000.0
             boxed_jpeg = detect_result.boxed_jpeg or b""
             working_image_size = tuple(getattr(detect_result, "image_size", ()) or ())
@@ -5788,6 +5834,7 @@ async def post_detect(request: web.Request) -> web.Response:
                             image_bytes,
                             yolo_boxes,
                             passes=int(inline_sam_passes_requested),
+                            timeout_sec=sam_timeout,
                         ),
                         timeout=sam_timeout,
                     )
@@ -5807,7 +5854,7 @@ async def post_detect(request: web.Request) -> web.Response:
                             f"passes={int(inline_sam_passes_requested)}; timeout_sec={sam_timeout:.1f}"
                         ),
                     )
-                    if isinstance(e, asyncio.TimeoutError):
+                    if isinstance(e, (asyncio.TimeoutError, TimeoutError)):
                         raise web.HTTPGatewayTimeout(text="Detect SAM refine timed out")
                     raise web.HTTPServiceUnavailable(text="Detect SAM refine failed")
             elif not fast:
@@ -6049,10 +6096,17 @@ async def post_refine(request: web.Request) -> web.Response:
             await _refine_sem.acquire()
             acquired = True
 
+            refine_timeout = _REFINE_PREFETCH_TIMEOUT_SEC if prefetch else _REFINE_TIMEOUT_SEC
             try:
                 refine_result = await asyncio.wait_for(
-                    _run_labeler_cv(V.refine_boxes_with_diagnostics, image_bytes, boxes, passes=passes),
-                    timeout=(_REFINE_PREFETCH_TIMEOUT_SEC if prefetch else _REFINE_TIMEOUT_SEC),
+                    _run_labeler_cv(
+                        V.refine_boxes_with_diagnostics,
+                        image_bytes,
+                        boxes,
+                        passes=passes,
+                        timeout_sec=refine_timeout,
+                    ),
+                    timeout=refine_timeout,
                 )
                 refined = list(refine_result.boxes or [])
                 refined_polygons_abs = list(refine_result.polygons or [])
@@ -6065,10 +6119,10 @@ async def post_refine(request: web.Request) -> web.Response:
                     f"rid={req_id}; serial={serial_i}; prefetch={prefetch}; passes={passes}",
                     (
                         f"reason={error_kind}; msg={error_text}; boxes={len(boxes)}; "
-                        f"timeout_sec={(_REFINE_PREFETCH_TIMEOUT_SEC if prefetch else _REFINE_TIMEOUT_SEC):.1f}"
+                        f"timeout_sec={refine_timeout:.1f}"
                     ),
                 )
-                if isinstance(e, asyncio.TimeoutError):
+                if isinstance(e, (asyncio.TimeoutError, TimeoutError)):
                     raise web.HTTPGatewayTimeout(text="SAM refine timed out")
                 raise web.HTTPServiceUnavailable(text="SAM refine failed")
         finally:
@@ -6383,6 +6437,7 @@ async def post_identify(request: web.Request) -> web.Response:
                             if (not prefetch or trace_identify)
                             else None
                         ),
+                        timeout_sec=timeout_sec,
                     ),
                     timeout=timeout_sec,
                 )
@@ -6391,7 +6446,7 @@ async def post_identify(request: web.Request) -> web.Response:
                     _identify_prefetch_timeout_streak = max(0, int(_identify_prefetch_timeout_streak) - 1)
                     if _identify_prefetch_timeout_streak <= 0:
                         _identify_prefetch_backoff_until_mono = 0.0
-            except asyncio.TimeoutError:
+            except (asyncio.TimeoutError, TimeoutError):
                 if prefetch:
                     _identify_prefetch_timeout_streak = min(3, int(_identify_prefetch_timeout_streak) + 1)
                     backoff_sec = min(
@@ -6646,10 +6701,11 @@ async def post_manual_candidates(request: web.Request) -> web.Response:
                     query_ref_cat_limit=_MANUAL_QUERY_REF_CAT_LIMIT,
                     gallery_ref_search_pool=_MANUAL_QUERY_REF_SEARCH_POOL,
                     rerank=False,
+                    timeout_sec=_MANUAL_TIMEOUT_SEC,
                 ),
                 timeout=_MANUAL_TIMEOUT_SEC,
             )
-        except asyncio.TimeoutError:
+        except (asyncio.TimeoutError, TimeoutError):
             log_action("labeler_manual_candidates_timeout", f"serial={serial}", "manual_review")
             return _with_cors(web.Response(status=504, text="Manual candidates timed out"), request)
         except Exception as e:

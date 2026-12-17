@@ -1667,6 +1667,117 @@ def _static_asset_route(
     return handler
 
 
+_LOCAL_ASSET_TAG_RE = re.compile(
+    r'(<(?:link|script)\b[^>]*?\b(?:href|src)=)(["\'])'
+    r'(/?[A-Za-z0-9._-]+\.(?:css|js))'
+    r'(?:\?[^"\']*)?'
+    r'\2',
+    re.IGNORECASE,
+)
+
+#Rendered HTML cache keyed by (filename, sorted asset prefixes) ->
+#(html stamp, referenced local assets, asset stamps, rendered bytes, ETag).
+_stamped_html_cache: Dict[
+    tuple[str, tuple[tuple[str, bytes], ...]],
+    tuple[
+        tuple[float, int],
+        tuple[str, ...],
+        tuple[Optional[tuple[float, int]], ...],
+        bytes,
+        str,
+    ],
+] = {}
+
+
+def _file_stamp(filename: str) -> Optional[tuple[float, int]]:
+    try:
+        stat = os.stat(filename)
+        return (stat.st_mtime, stat.st_size)
+    except OSError:
+        return None
+
+
+def _stamped_html_asset(
+    filename: str,
+    asset_prefixes: Optional[Dict[str, bytes]] = None,
+) -> tuple[bytes, str]:
+    """Repo-root HTML with ?v=<sha256> stamped onto local stylesheet/script tags.
+
+    Cached against the mtime and size of both the HTML file and every local
+    asset it references, so edits to any CSS/JS asset automatically bust caches
+    on the next request without restarting the server or editing index.html.
+    """
+    html_stat = os.stat(filename)
+    html_stamp = (html_stat.st_mtime, html_stat.st_size)
+    prefixes = asset_prefixes or {}
+    key = (filename, tuple(sorted(prefixes.items())))
+    cached = _stamped_html_cache.get(key)
+    if cached is not None and cached[0] == html_stamp:
+        current_stamps = tuple(_file_stamp(name) for name in cached[1])
+        if current_stamps == cached[2]:
+            return cached[3], cached[4]
+
+    with open(filename, "r", encoding="utf-8") as handle:
+        html_text = handle.read()
+
+    referenced: list[str] = []
+    stamps_by_name: Dict[str, Optional[tuple[float, int]]] = {}
+    hashes_by_name: Dict[str, Optional[str]] = {}
+
+    def _stamp_tag(match: re.Match[str]) -> str:
+        lead, quote, raw_path = match.group(1), match.group(2), match.group(3)
+        asset_name = raw_path.lstrip("/")
+        if asset_name not in stamps_by_name:
+            referenced.append(asset_name)
+            try:
+                asset_stat = os.stat(asset_name)
+                _, asset_etag = _static_asset(asset_name, prefixes.get(asset_name, b""))
+                stamps_by_name[asset_name] = (asset_stat.st_mtime, asset_stat.st_size)
+                hashes_by_name[asset_name] = asset_etag.strip('"')[:12]
+            except OSError:
+                stamps_by_name[asset_name] = None
+                hashes_by_name[asset_name] = None
+        short_hash = hashes_by_name[asset_name]
+        if short_hash is None:
+            return match.group(0)
+        return f"{lead}{quote}{raw_path}?v={short_hash}{quote}"
+
+    stamped = _LOCAL_ASSET_TAG_RE.sub(_stamp_tag, html_text)
+    body = stamped.encode("utf-8")
+    etag = f'"{hashlib.sha256(body).hexdigest()[:32]}"'
+    ref_tuple = tuple(referenced)
+    stamp_tuple = tuple(stamps_by_name[name] for name in ref_tuple)
+    _stamped_html_cache[key] = (html_stamp, ref_tuple, stamp_tuple, body, etag)
+    return body, etag
+
+
+def _stamped_html_route(
+    filename: str,
+    asset_prefixes: Optional[Dict[str, bytes]] = None,
+    *,
+    missing_text: Optional[str] = None,
+):
+    """Build a revalidating HTML handler that stamps local asset content hashes."""
+    not_found = missing_text or f"{filename} not found"
+    prefixes = dict(asset_prefixes) if asset_prefixes else None
+
+    async def handler(request: web.Request) -> web.Response:
+        try:
+            body, etag = _stamped_html_asset(filename, prefixes)
+        except OSError:
+            return web.Response(text=not_found, status=404)
+        if _if_none_match_has(request, etag):
+            resp = web.Response(status=304)
+        else:
+            resp = web.Response(body=body, content_type="text/html", charset="utf-8")
+        resp.headers["ETag"] = etag
+        resp.headers["Cache-Control"] = "no-cache"
+        return _with_cors(resp, request)
+
+    handler.__name__ = "get_" + filename.replace("-", "_").replace(".", "_")
+    return handler
+
+
 def _labeler_feature_prefix() -> bytes:
     """Frontend feature flags, so rollouts can be toggled without editing JS."""
     flags = {
@@ -1933,8 +2044,10 @@ async def start_web_server(bot):
         if h.strip()
     }
 
-    _serve_index = _static_asset_route(
-        "index.html", "text/html",
+    _labeler_prefix = _labeler_feature_prefix()
+    _serve_index = _stamped_html_route(
+        "index.html",
+        asset_prefixes={"labeler.js": _labeler_prefix},
         missing_text="index.html not found. Please upload it to the bot root.",
     )
 
@@ -1973,16 +2086,19 @@ async def start_web_server(bot):
         the app exactly as the consent screen does and states its purpose."""
         return _render_doc(request, "ABOUT.md", "TomCatBot", "About page")
 
-    #The labeler UI's own assets: the bundle, its save queue, its HTTP client
-    #and its theme.
-    get_labeler_js = _static_asset_route(
-        "labeler.js", "application/javascript", prefix=_labeler_feature_prefix()
-    )
+    #The UI and labeler's own assets: styles, app scripts, and labeler modules.
+    get_app_css = _static_asset_route("app.css", "text/css")
+    get_labeler_css = _static_asset_route("labeler.css", "text/css")
+    get_labeler_theme_css = _static_asset_route("labeler-theme.css", "text/css")
+    get_labeler_api_js = _static_asset_route("labeler-api.js", "application/javascript")
     get_labeler_save_queue_js = _static_asset_route(
         "labeler-save-queue.js", "application/javascript"
     )
-    get_labeler_api_js = _static_asset_route("labeler-api.js", "application/javascript")
-    get_labeler_theme_css = _static_asset_route("labeler-theme.css", "text/css")
+    get_labeler_js = _static_asset_route(
+        "labeler.js", "application/javascript", prefix=_labeler_prefix
+    )
+    get_app_js = _static_asset_route("app.js", "application/javascript")
+    get_app_auth_js = _static_asset_route("app-auth.js", "application/javascript")
 
     async def get_members(request):
         """Return JSON list of members allowed to be scheduled."""
@@ -2404,10 +2520,14 @@ async def start_web_server(bot):
         web.get('/', get_index),
         web.get('/privacy', get_privacy),
         web.get('/about', get_about),
+        web.get('/app.css', get_app_css),
+        web.get('/labeler.css', get_labeler_css),
         web.get('/labeler-theme.css', get_labeler_theme_css),
         web.get('/labeler-api.js', get_labeler_api_js),
         web.get('/labeler-save-queue.js', get_labeler_save_queue_js),
         web.get('/labeler.js', get_labeler_js),
+        web.get('/app.js', get_app_js),
+        web.get('/app-auth.js', get_app_auth_js),
         web.get('/api/members', get_members),
         web.options('/api/members', _options_preflight),
         web.post('/api/auth/token', auth_token_exchange),

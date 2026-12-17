@@ -144,6 +144,140 @@ def main() -> int:
     resp = asyncio.run(handler_with_prefix(request()))
     check("prefix leads the body", True, resp.body.startswith(b"/*flags*/\n"))
 
+    print("\n[9] index HTML stamps local CSS and JS references with content hashes")
+    style = workdir / "style.css"
+    style.write_text("body { color: #414B3B; }\n", encoding="utf-8")
+    index_file = workdir / "index.html"
+    index_file.write_text(
+        '<!DOCTYPE html><html><head>\n'
+        '<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Inter">\n'
+        '<link rel="stylesheet" href="style.css?v=manual">\n'
+        '<script type="module">import "https://cdn.jsdelivr.net/npm/pkg/+esm";</script>\n'
+        '</head><body>\n'
+        '<a href="/about">About</a>\n'
+        '<script src="asset.js"></script>\n'
+        '<script src="missing-later.js"></script>\n'
+        '</body></html>\n',
+        encoding="utf-8",
+    )
+    index_handler = tomcat_main._stamped_html_route(
+        "index.html",
+        asset_prefixes={"asset.js": b"/*flags*/\n"},
+        missing_text="index.html not found",
+    )
+    _, style_etag = tomcat_main._static_asset("style.css")
+    _, asset_etag = tomcat_main._static_asset("asset.js", b"/*flags*/\n")
+    style_v = style_etag.strip('"')[:12]
+    asset_v = asset_etag.strip('"')[:12]
+
+    resp = asyncio.run(index_handler(request("/")))
+    html = resp.body.decode("utf-8")
+    check("index status", 200, resp.status)
+    check("index content type", "text/html; charset=utf-8", resp.headers["Content-Type"])
+    check("index cache-control", "no-cache", resp.headers["Cache-Control"])
+    check("style.css stamped (old ?v replaced)", True, f'href="style.css?v={style_v}"' in html)
+    check("asset.js stamped with prefixed hash", True, f'src="asset.js?v={asset_v}"' in html)
+    check("external font link untouched", True, 'href="https://fonts.googleapis.com/css2?family=Inter"' in html)
+    check("anchor link untouched", True, '<a href="/about">About</a>' in html)
+    check("missing asset left unstamped", True, 'src="missing-later.js"' in html)
+    index_etag = resp.headers["ETag"]
+    resp_304 = asyncio.run(index_handler(request("/", **{"If-None-Match": index_etag})))
+    check("index 304 on matching ETag", 304, resp_304.status)
+
+    print("\n[10] editing a referenced asset updates its ?v hash and invalidates index cache")
+    os.utime(style, (0, 0))
+    style.write_text("body { color: #8CA87C; }\n", encoding="utf-8")
+    resp = asyncio.run(index_handler(request("/", **{"If-None-Match": index_etag})))
+    html2 = resp.body.decode("utf-8")
+    _, new_style_etag = tomcat_main._static_asset("style.css")
+    new_style_v = new_style_etag.strip('"')[:12]
+    check("old index ETag invalidated", 200, resp.status)
+    check("style hash changed", True, new_style_v != style_v)
+    check("new style hash stamped", True, f'href="style.css?v={new_style_v}"' in html2)
+    check("unchanged asset hash kept", True, f'src="asset.js?v={asset_v}"' in html2)
+    check("index ETag changed", True, resp.headers["ETag"] != index_etag)
+    new_index_etag = resp.headers["ETag"]
+
+    print("\n[11] stamped index performs zero disk reads while unchanged")
+    html_reads = {"index": 0, "style": 0, "asset": 0}
+    original_open = builtins.open
+
+    def counting_index_open(*args, **kwargs):
+        if args:
+            target = str(args[0])
+            if target.endswith("index.html"):
+                html_reads["index"] += 1
+            elif target.endswith("style.css"):
+                html_reads["style"] += 1
+            elif target.endswith("asset.js"):
+                html_reads["asset"] += 1
+        return original_open(*args, **kwargs)
+
+    builtins.open = counting_index_open
+    try:
+        for _ in range(5):
+            r = asyncio.run(index_handler(request("/", **{"If-None-Match": new_index_etag})))
+            if r.status != 304:
+                FAILURES.append("cached index 304")
+        check("no index reads while unchanged", 0, html_reads["index"])
+        check("no style reads while unchanged", 0, html_reads["style"])
+        check("no asset reads while unchanged", 0, html_reads["asset"])
+
+        os.utime(style, (2, 2))
+        asyncio.run(index_handler(request("/")))
+        check("index re-read once after style change", 1, html_reads["index"])
+        check("style re-read once after style change", 1, html_reads["style"])
+        check("unchanged asset not re-read", 0, html_reads["asset"])
+    finally:
+        builtins.open = original_open
+
+    print("\n[12] missing HTML 404s and newly created referenced assets get stamped")
+    missing_html = tomcat_main._stamped_html_route("absent.html", missing_text="absent.html not found")
+    resp = asyncio.run(missing_html(request("/")))
+    check("missing html 404", 404, resp.status)
+    check("missing html message", "absent.html not found", resp.text)
+
+    later = workdir / "missing-later.js"
+    later.write_text("window.__later = true;\n", encoding="utf-8")
+    _, later_etag = tomcat_main._static_asset("missing-later.js")
+    later_v = later_etag.strip('"')[:12]
+    resp = asyncio.run(index_handler(request("/")))
+    check("created asset is now stamped", True, f'src="missing-later.js?v={later_v}"' in resp.body.decode("utf-8"))
+
+    print("\n[13] repo-root index.html and extracted assets")
+    repo_root = Path(__file__).resolve().parents[1]
+    os.chdir(repo_root)
+    raw_index_bytes = (repo_root / "index.html").read_bytes()
+    check("index.html under 20 KB", True, len(raw_index_bytes) < 20_000)
+    raw_index_text = raw_index_bytes.decode("utf-8")
+    check("no inline <style> blocks", False, "<style" in raw_index_text)
+
+    repo_index_handler = tomcat_main._stamped_html_route(
+        "index.html",
+        asset_prefixes={"labeler.js": tomcat_main._labeler_feature_prefix()},
+    )
+    resp = asyncio.run(repo_index_handler(request("/")))
+    served_html = resp.body.decode("utf-8")
+    expected_assets = [
+        ("app.css", "text/css", b""),
+        ("labeler.css", "text/css", b""),
+        ("labeler-theme.css", "text/css", b""),
+        ("labeler-api.js", "application/javascript", b""),
+        ("labeler-save-queue.js", "application/javascript", b""),
+        ("labeler.js", "application/javascript", tomcat_main._labeler_feature_prefix()),
+        ("app.js", "application/javascript", b""),
+        ("app-auth.js", "application/javascript", b""),
+    ]
+    for filename, content_type, prefix in expected_assets:
+        route = tomcat_main._static_asset_route(filename, content_type, prefix=prefix)
+        r200 = asyncio.run(route(request(f"/{filename}")))
+        check(f"{filename} returns 200", 200, r200.status)
+        asset_etag = r200.headers["ETag"]
+        r304 = asyncio.run(route(request(f"/{filename}", **{"If-None-Match": asset_etag})))
+        check(f"{filename} returns 304", 304, r304.status)
+        short_v = asset_etag.strip('"')[:12]
+        check(f"index stamps {filename}", True, f"{filename}?v={short_v}" in served_html)
+
     print("\n" + "=" * 70)
     if FAILURES:
         print(f"{len(FAILURES)} failure(s).")

@@ -182,17 +182,17 @@ def _forget_sub_file(path: str) -> None:
     _SUB_FILE_CACHE.pop(str(path), None)
 
 
-def _read_sub_file(path: str, month_key: Optional[str]) -> List[dict]:
+def _read_sub_file(path: str, month_key: Optional[str], *, copy: bool = True) -> List[dict]:
     """Parsed records from a monthly subs jsonl, re-read only when it changes."""
     stamp = _sub_file_stamp(path)
     if stamp is None:
         return []
     cached = _SUB_FILE_CACHE.get(str(path))
     if cached is not None and cached[0] == stamp:
-        return _copy_sub_rows(cached[1])
+        return _copy_sub_rows(cached[1]) if copy else cached[1]
     rows = _parse_sub_file(path, month_key)
     _SUB_FILE_CACHE[str(path)] = (stamp, rows)
-    return _copy_sub_rows(rows)
+    return _copy_sub_rows(rows) if copy else rows
 
 
 def _parse_sub_file(path: str, month_key: Optional[str]) -> List[dict]:
@@ -260,6 +260,24 @@ def _write_sub_file(path: str, rows: List[dict]) -> None:
         for row in rows:
             f.write(json.dumps(row) + "\n")
     os.replace(tmp_path, path)
+    _forget_sub_file(path)
+
+
+def _write_sub_lines(path: str, lines: Iterable[str]) -> None:
+    """Atomically rewrite a monthly subs log file from pre-formatted raw lines."""
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    tmp_path = f"{path}.tmp"
+    try:
+        with open(tmp_path, "w", encoding="utf-8") as f:
+            f.writelines(lines)
+        os.replace(tmp_path, path)
+    except Exception:
+        try:
+            if os.path.exists(tmp_path):
+                os.remove(tmp_path)
+        except OSError:
+            pass
+        raise
     _forget_sub_file(path)
 
 
@@ -402,28 +420,38 @@ def _derive_month_key(record: dict, default: Optional[str] = None) -> str:
     return _sub_month_key_from_datetime(now)
 
 
-def _load_sub_files(month_keys: Optional[List[str]] = None, include_legacy: bool = True) -> List[Tuple[str, List[dict]]]:
+def _load_sub_files(
+    month_keys: Optional[List[str]] = None,
+    include_legacy: bool = True,
+    *,
+    copy: bool = True,
+) -> List[Tuple[str, List[dict]]]:
     files: List[Tuple[str, List[dict]]] = []
     seen: set[str] = set()
-    keys = month_keys or _recent_month_keys()
+    keys = _recent_month_keys() if month_keys is None else month_keys
     for key in keys:
         try:
             path = _sub_log_path_from_key(key)
         except ValueError:
             continue
-        rows = _read_sub_file(path, key)
+        rows = _read_sub_file(path, key, copy=copy)
         files.append((path, rows))
         seen.add(str(path))
     if include_legacy and os.path.exists(SUBS_LEGACY_FILE):
-        rows = _read_sub_file(SUBS_LEGACY_FILE, None)
+        rows = _read_sub_file(SUBS_LEGACY_FILE, None, copy=copy)
         files.append((SUBS_LEGACY_FILE, rows))
         seen.add(str(SUBS_LEGACY_FILE))
     if month_keys is None:
         for extra in _all_sub_month_keys():
-            path = _sub_log_path_from_key(extra)
+            if extra == "legacy":
+                continue
+            try:
+                path = _sub_log_path_from_key(extra)
+            except ValueError:
+                continue
             if str(path) in seen:
                 continue
-            rows = _read_sub_file(path, extra)
+            rows = _read_sub_file(path, extra, copy=copy)
             files.append((path, rows))
             seen.add(str(path))
     return files

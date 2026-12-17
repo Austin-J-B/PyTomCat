@@ -919,6 +919,82 @@ def _bucket_sub_requests(
     return buckets
 
 
+_SUB_MONTH_KEY_RE = re.compile(r"^\d{4}-\d{2}$")
+
+
+def _upcoming_sub_month_keys(all_keys: List[str], today: date) -> List[str]:
+    """Return sorted YYYY-MM keys for the current month and any future months."""
+    current_key = f"{today.year:04d}-{today.month:02d}"
+    return sorted(
+        key for key in (all_keys or [])
+        if isinstance(key, str) and _SUB_MONTH_KEY_RE.match(key) and key >= current_key
+    )
+
+
+def _load_sub_files_for_scope(
+    feed_mod: Any,
+    scope: str,
+    today: date,
+    *,
+    copy: Optional[bool] = None,
+) -> List[Tuple[str, List[dict]]]:
+    """Load substitute log files scoped to the requested tab ('upcoming', 'past', or all)."""
+    norm_scope = (scope or "").strip().lower()
+    extra_kwargs: Dict[str, Any] = {} if copy is None else {"copy": copy}
+    if norm_scope == "upcoming":
+        month_keys = _upcoming_sub_month_keys(feed_mod._all_sub_month_keys(), today)
+        return feed_mod._load_sub_files(
+            month_keys=month_keys,
+            include_legacy=False,
+            **extra_kwargs,
+        )
+    return feed_mod._load_sub_files(
+        month_keys=None,
+        include_legacy=feed_mod.SUBS_LEGACY_FILE.exists(),
+        **extra_kwargs,
+    )
+
+
+def _filter_sub_buckets_for_scope(
+    buckets: Dict[str, List[dict]],
+    scope: str,
+) -> Dict[str, List[dict]]:
+    """Trim bucketed sub requests to the requested scope while preserving the 3-key shape."""
+    norm_scope = (scope or "").strip().lower()
+    if norm_scope == "upcoming":
+        return {
+            "available": buckets.get("available", []),
+            "upcoming_filled": buckets.get("upcoming_filled", []),
+            "past": [],
+        }
+    if norm_scope == "past":
+        return {
+            "available": [],
+            "upcoming_filled": [],
+            "past": buckets.get("past", []),
+        }
+    return buckets
+
+
+async def _resolve_sub_display_names(
+    user_ids: Any,
+    resolver: Callable[[int], Any],
+) -> Dict[int, str]:
+    """Resolve missing Discord display names concurrently."""
+    unique_ids = sorted({int(uid) for uid in (user_ids or [])})
+    if not unique_ids:
+        return {}
+    results = await asyncio.gather(
+        *(resolver(uid) for uid in unique_ids),
+        return_exceptions=True,
+    )
+    resolved: Dict[int, str] = {}
+    for uid, display in zip(unique_ids, results):
+        if isinstance(display, str) and display:
+            resolved[uid] = display
+    return resolved
+
+
 def _record_stations(record: dict) -> List[str]:
     return [
         str(v) for v in (
@@ -2359,25 +2435,24 @@ def _build_web_app(bot) -> web.Application:
         if error:
             return error
         today = datetime.now().date()
+        scope = (request.query.get("scope") or "").strip().lower()
 
         #Load using the shared feeding helpers so paths match the bot's.
+        #When scope=upcoming, only current and future monthly logs are read.
         async with _feed._SUBS_LOCK:
             accepted_map, requested_items, missing_requester_ids, missing_assignee_ids = (
-                _collect_sub_request_items(_feed._load_sub_files(
-                    month_keys=None,
-                    include_legacy=_feed.SUBS_LEGACY_FILE.exists(),
-                    copy=False,
-                ))
+                _collect_sub_request_items(
+                    _load_sub_files_for_scope(_feed, scope, today, copy=False)
+                )
             )
 
         #Resolve display names via the process-wide username cache with bounded
         #concurrency so repeat lookups don't burn through Discord rate limits.
         resolved_names = await _resolve_display_names(
             missing_requester_ids | missing_assignee_ids,
-            bot,
+            bot if "bot" in globals() else None,
             guild_id=YOUR_GUILD_ID,
         )
-
         buckets = _bucket_sub_requests(
             requested_items,
             accepted_map,
@@ -2385,6 +2460,7 @@ def _build_web_app(bot) -> web.Application:
             requester_names=resolved_names,
             assignee_names=resolved_names,
         )
+        buckets = _filter_sub_buckets_for_scope(buckets, scope)
 
         resp = web.json_response(buckets)
         resp.headers["Cache-Control"] = "no-store, no-cache, must-revalidate"

@@ -911,6 +911,70 @@ def _bucket_sub_requests(
     return buckets
 
 
+_SUB_MONTH_KEY_RE = re.compile(r"^\d{4}-\d{2}$")
+
+
+def _upcoming_sub_month_keys(all_keys: List[str], today: date) -> List[str]:
+    """Return sorted YYYY-MM keys for the current month and any future months."""
+    current_key = f"{today.year:04d}-{today.month:02d}"
+    return sorted(
+        key for key in (all_keys or [])
+        if isinstance(key, str) and _SUB_MONTH_KEY_RE.match(key) and key >= current_key
+    )
+
+
+def _load_sub_files_for_scope(feed_mod: Any, scope: str, today: date) -> List[Tuple[str, List[dict]]]:
+    """Load substitute log files scoped to the requested tab ('upcoming', 'past', or all)."""
+    norm_scope = (scope or "").strip().lower()
+    if norm_scope == "upcoming":
+        month_keys = _upcoming_sub_month_keys(feed_mod._all_sub_month_keys(), today)
+        return feed_mod._load_sub_files(month_keys=month_keys, include_legacy=False)
+    return feed_mod._load_sub_files(
+        month_keys=None,
+        include_legacy=feed_mod.SUBS_LEGACY_FILE.exists(),
+    )
+
+
+def _filter_sub_buckets_for_scope(
+    buckets: Dict[str, List[dict]],
+    scope: str,
+) -> Dict[str, List[dict]]:
+    """Trim bucketed sub requests to the requested scope while preserving the 3-key shape."""
+    norm_scope = (scope or "").strip().lower()
+    if norm_scope == "upcoming":
+        return {
+            "available": buckets.get("available", []),
+            "upcoming_filled": buckets.get("upcoming_filled", []),
+            "past": [],
+        }
+    if norm_scope == "past":
+        return {
+            "available": [],
+            "upcoming_filled": [],
+            "past": buckets.get("past", []),
+        }
+    return buckets
+
+
+async def _resolve_sub_display_names(
+    user_ids: Any,
+    resolver: Callable[[int], Any],
+) -> Dict[int, str]:
+    """Resolve missing Discord display names concurrently."""
+    unique_ids = sorted({int(uid) for uid in (user_ids or [])})
+    if not unique_ids:
+        return {}
+    results = await asyncio.gather(
+        *(resolver(uid) for uid in unique_ids),
+        return_exceptions=True,
+    )
+    resolved: Dict[int, str] = {}
+    for uid, display in zip(unique_ids, results):
+        if isinstance(display, str) and display:
+            resolved[uid] = display
+    return resolved
+
+
 def _record_stations(record: dict) -> List[str]:
     return [
         str(v) for v in (
@@ -2276,41 +2340,35 @@ async def start_web_server(bot):
             return error
         from .handlers import feeding as _feed
         today = datetime.now().date()
+        scope = (request.query.get("scope") or "").strip().lower()
 
         #Load using the shared feeding helpers so paths match the bot's.
+        #When scope=upcoming, only current and future monthly logs are read.
         accepted_map, requested_items, missing_requester_ids, missing_assignee_ids = (
-            _collect_sub_request_items(_feed._load_sub_files(
-                month_keys=None,
-                include_legacy=_feed.SUBS_LEGACY_FILE.exists(),
-            ))
+            _collect_sub_request_items(_load_sub_files_for_scope(_feed, scope, today))
         )
 
-        #Resolve display names via the process-wide username cache so repeat
-        #lookups across boot sync / catabase sync don't burn through the
+        #Resolve display names concurrently via the process-wide username cache so
+        #repeat lookups across boot sync / catabase sync don't burn through the
         #Discord per-route rate limit. See tomcat/utils/username_cache.py.
         from .utils.username_cache import get_display_name as _get_display_name
 
-        name_cache: Dict[int, str] = {}
-        if missing_requester_ids and "bot" in globals():
-            for uid in list(missing_requester_ids):
-                display = await _get_display_name(uid, bot, guild_id=YOUR_GUILD_ID)
-                if display:
-                    name_cache[uid] = display
-
-        assignee_name_cache: Dict[int, str] = {}
-        if missing_assignee_ids and "bot" in globals():
-            for uid in list(missing_assignee_ids):
-                display = await _get_display_name(uid, bot, guild_id=YOUR_GUILD_ID)
-                if display:
-                    assignee_name_cache[uid] = display
+        resolved_names: Dict[int, str] = {}
+        all_missing_ids = missing_requester_ids | missing_assignee_ids
+        if all_missing_ids and "bot" in globals():
+            resolved_names = await _resolve_sub_display_names(
+                all_missing_ids,
+                lambda uid: _get_display_name(uid, bot, guild_id=YOUR_GUILD_ID),
+            )
 
         buckets = _bucket_sub_requests(
             requested_items,
             accepted_map,
             today=today,
-            requester_names=name_cache,
-            assignee_names=assignee_name_cache,
+            requester_names=resolved_names,
+            assignee_names=resolved_names,
         )
+        buckets = _filter_sub_buckets_for_scope(buckets, scope)
 
         resp = web.json_response(buckets)
         resp.headers["Cache-Control"] = "no-store, no-cache, must-revalidate"

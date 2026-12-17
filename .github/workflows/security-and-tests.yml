@@ -93,3 +93,4 @@ jobs:
           node scripts/test_labeler_api.js
           node scripts/test_labeler_save_queue.js
           node scripts/test_ui_security.js
+          node scripts/test_lazy_bootstrap.js

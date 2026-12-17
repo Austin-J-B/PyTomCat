@@ -1,4 +1,4 @@
-﻿<!DOCTYPE html>
+<!DOCTYPE html>
 <html lang="en">
 
 <head>
@@ -2332,6 +2332,25 @@
         let stationEffectiveDate = null;
         let stationVersions = [];
         const _legendBaseHeights = new WeakMap();
+        let legendsObserved = false;
+
+        function createViewLoadState() {
+            return {
+                membersLoaded: false,
+                membersPromise: null,
+                scheduleLoaded: false,
+                schedulePromise: null,
+                stationsLoaded: false,
+                stationsPromise: null,
+                stationsLoadedDate: null,
+                upcomingSubsLoaded: false,
+                upcomingSubsPromise: null,
+                pastSubsLoaded: false,
+                pastSubsPromise: null,
+                gridRendered: false,
+            };
+        }
+        let viewLoadState = createViewLoadState();
 
         //--- RESIZE OBSERVER FOR STICKY HEADER ---
         const resizeObserver = new ResizeObserver(entries => {
@@ -2466,6 +2485,16 @@
             return out;
         }
 
+        function generateRollingWeekRange(weeksBefore = 8, weeksAfter = 24, anchorDate = new Date()) {
+            const center = normalizeDateInput(weekStartIso(anchorDate)) || new Date();
+            center.setHours(0, 0, 0, 0);
+            const start = new Date(center);
+            start.setDate(start.getDate() - weeksBefore * 7);
+            const end = new Date(center);
+            end.setDate(end.getDate() + weeksAfter * 7);
+            return generateWeekRange(start, end);
+        }
+
         function weekStartIso(d = new Date()) {
             const dt = normalizeDateInput(d) || new Date();
             dt.setHours(0, 0, 0, 0);
@@ -2546,9 +2575,10 @@
             selectedWeek = null;
             stationEffectiveDate = null;
             stationVersions = [];
+            viewLoadState = createViewLoadState();
         }
 
-        async function init(force = false) {
+        function initAppShell(force = false) {
             if (appInitialized && !force) return;
             appInitialized = true;
             if (force) {
@@ -2559,20 +2589,161 @@
             apiBase = normalizeApiBase(urlParams.get('api') || apiBase).replace(/\/$/, '');
             scheduleData = makeEmptySchedule();
 
-            //Start observing legends for resize
-            document.querySelectorAll('.controls-legend').forEach(el => resizeObserver.observe(el));
+            //Start observing legends for resize once
+            if (!legendsObserved) {
+                document.querySelectorAll('.controls-legend').forEach(el => resizeObserver.observe(el));
+                legendsObserved = true;
+            }
 
             updateStickyHeights();
-            await fetchMembers();
-            await loadSchedule();
-            renderGrid();
-            renderCalendar();
-            renderStationManager();
-            updateSubUserOptions();
-            ensureOwnSubUserSelected();
-            await loadOpenSubs();
-            setRequestTab('available');
-            document.getElementById('loading').style.display = 'none';
+        }
+
+        function ensureMembersLoaded(force = false) {
+            if (!force && viewLoadState.membersLoaded) return Promise.resolve();
+            if (!force && viewLoadState.membersPromise) return viewLoadState.membersPromise;
+            const promise = fetchMembers()
+                .then(ok => {
+                    if (ok) viewLoadState.membersLoaded = true;
+                })
+                .finally(() => {
+                    if (viewLoadState.membersPromise === promise) {
+                        viewLoadState.membersPromise = null;
+                    }
+                });
+            viewLoadState.membersPromise = promise;
+            return promise;
+        }
+
+        function ensureScheduleLoaded(force = false, opts = {}) {
+            if (!force && viewLoadState.scheduleLoaded) return Promise.resolve();
+            if (!force && viewLoadState.schedulePromise) return viewLoadState.schedulePromise;
+            const promise = loadSchedule(opts)
+                .then(ok => {
+                    if (ok) viewLoadState.scheduleLoaded = true;
+                })
+                .finally(() => {
+                    if (viewLoadState.schedulePromise === promise) {
+                        viewLoadState.schedulePromise = null;
+                    }
+                });
+            viewLoadState.schedulePromise = promise;
+            return promise;
+        }
+
+        function ensureStationsLoaded(dateIso = null, force = false) {
+            if (!authState.permissions?.is_officer) return Promise.resolve();
+            const targetDate = dateIso ? weekStartIso(dateIso) : (stationEffectiveDate || selectedWeek || weekStartIso());
+            if (!force && viewLoadState.stationsLoaded && viewLoadState.stationsLoadedDate === targetDate) {
+                renderStationManager();
+                renderStationWeekOptions();
+                return Promise.resolve();
+            }
+            if (!force && viewLoadState.stationsPromise && viewLoadState.stationsLoadedDate === targetDate) {
+                return viewLoadState.stationsPromise;
+            }
+            viewLoadState.stationsLoadedDate = targetDate;
+            const promise = fetchStations(targetDate)
+                .then(ok => {
+                    if (ok) viewLoadState.stationsLoaded = true;
+                    renderStationManager();
+                })
+                .finally(() => {
+                    if (viewLoadState.stationsPromise === promise) {
+                        viewLoadState.stationsPromise = null;
+                    }
+                });
+            viewLoadState.stationsPromise = promise;
+            return promise;
+        }
+
+        function ensureUpcomingSubsLoaded(force = false) {
+            if (!force && viewLoadState.upcomingSubsLoaded) return Promise.resolve();
+            if (!force && viewLoadState.upcomingSubsPromise) return viewLoadState.upcomingSubsPromise;
+            const promise = fetchScopedSubs('upcoming')
+                .then(data => {
+                    if (!data) return;
+                    openRequests = (data.available || []).concat(data.upcoming_filled || []);
+                    viewLoadState.upcomingSubsLoaded = true;
+                    if (activeView === 'claim' && requestTab === 'available') {
+                        renderOpenSubs();
+                    }
+                })
+                .finally(() => {
+                    if (viewLoadState.upcomingSubsPromise === promise) {
+                        viewLoadState.upcomingSubsPromise = null;
+                    }
+                });
+            viewLoadState.upcomingSubsPromise = promise;
+            return promise;
+        }
+
+        function ensurePastSubsLoaded(force = false) {
+            if (!force && viewLoadState.pastSubsLoaded) return Promise.resolve();
+            if (!force && viewLoadState.pastSubsPromise) return viewLoadState.pastSubsPromise;
+            const promise = fetchScopedSubs('past')
+                .then(data => {
+                    if (!data) return;
+                    prevRequests = data.past || [];
+                    viewLoadState.pastSubsLoaded = true;
+                    if (activeView === 'claim' && requestTab === 'previous') {
+                        renderOpenSubs();
+                    }
+                })
+                .finally(() => {
+                    if (viewLoadState.pastSubsPromise === promise) {
+                        viewLoadState.pastSubsPromise = null;
+                    }
+                });
+            viewLoadState.pastSubsPromise = promise;
+            return promise;
+        }
+
+        async function ensureViewData(view) {
+            if (!authState.user) return;
+            if (view === 'labeler') return;
+
+            if (view === 'schedule') {
+                const neededInitialLoad = !viewLoadState.scheduleLoaded || !viewLoadState.membersLoaded;
+                await Promise.all([
+                    ensureMembersLoaded(),
+                    ensureScheduleLoaded(false, { render: false }),
+                ]);
+                if (neededInitialLoad || !viewLoadState.gridRendered) {
+                    renderGrid();
+                    viewLoadState.gridRendered = true;
+                }
+                updateSubUserOptions();
+                return;
+            }
+
+            if (view === 'sub') {
+                await Promise.all([
+                    ensureMembersLoaded(),
+                    ensureScheduleLoaded(false, { render: false }),
+                ]);
+                updateSubUserOptions();
+                ensureOwnSubUserSelected();
+                if (!subSelectedUser) {
+                    renderCalendar();
+                }
+                return;
+            }
+
+            if (view === 'claim') {
+                ensureOwnClaimUser();
+                setRequestTab('available', { skipLoad: true });
+                if (viewLoadState.upcomingSubsLoaded) {
+                    renderOpenSubs();
+                } else {
+                    await ensureUpcomingSubsLoaded();
+                }
+                return;
+            }
+
+            if (view === 'checklist') {
+                initChecklistDefaultDate();
+                await ensureStationsLoaded(stationEffectiveDate || selectedWeek || weekStartIso());
+            }
         }
 
         function updateStickyHeights() {
@@ -2643,12 +2814,14 @@
 
         //--- API CALL ---
         async function fetchMembers() {
+            let ok = false;
             try {
                 const endpoint = apiBase ? `${apiBase}/api/members` : '/api/members';
 
                 const res = await fetch(endpoint, { credentials: "include" });
                 if (!res.ok) throw new Error("API Failed");
                 members = await res.json();
+                ok = true;
                 console.log("Members loaded", members.length);
             } catch (e) {
                 console.warn("API unavailable, using mock data.");
@@ -2656,9 +2829,11 @@
             }
             memberById = {};
             members.forEach(m => { if (m.id) memberById[m.id] = m; });
+            return ok;
         }
 
         async function fetchStations(dateIso = null) {
+            let ok = false;
             try {
                 const qp = dateIso ? `?date=${encodeURIComponent(dateIso)}` : '';
                 const endpoint = apiBase ? `${apiBase}/api/stations${qp}` : `/api/stations${qp}`;
@@ -2670,6 +2845,7 @@
                 stationEffectiveDate = dateIso ? weekStartIso(dateIso) : (stationEffectiveDate || weekStartIso());
                 const inp = document.getElementById('station-effective-date');
                 if (inp && !inp.value) inp.value = stationEffectiveDate;
+                ok = true;
             } catch (e) {
                 console.warn("Failed to load stations, using schedule keys if present.", e);
                 if (!stationDefinitions.length && scheduleData && Object.keys(scheduleData).length) {
@@ -2679,9 +2855,11 @@
             STATIONS = stationDefinitions.map(s => s.name).filter(Boolean);
             checklistStations = STATIONS.slice();
             renderStationWeekOptions();
+            return ok;
         }
 
-        async function loadSchedule() {
+        async function loadSchedule(opts = {}) {
+            const shouldRender = opts.render !== false;
             try {
                 const requestedWeek = selectedWeek ? weekStartIso(selectedWeek) : null;
                 const qp = requestedWeek ? `?week=${encodeURIComponent(requestedWeek)}` : '';
@@ -2727,40 +2905,50 @@
                     selectedWeek = requestedWeek || selectedWeek || weekStartIso();
                 }
                 renderWeekOptions();
-                stationEffectiveDate = selectedWeek;
-                await fetchStations(selectedWeek);
-                renderGrid();
-                updateSubUserOptions();
-                if (subSelectedUser) {
-                    computeAllowedDates();
-                    renderCalendar();
-                    renderStationsForSelected();
+                stationEffectiveDate = stationEffectiveDate || selectedWeek;
+                if (shouldRender) {
+                    renderGrid();
+                    viewLoadState.gridRendered = true;
+                    updateSubUserOptions();
+                    if (subSelectedUser) {
+                        computeAllowedDates();
+                        renderCalendar();
+                        renderStationsForSelected();
+                    }
                 }
                 console.log("Schedule loaded", Object.keys(scheduleData));
                 setSaveStatus("Loaded", "ok");
+                return true;
             } catch (e) {
                 console.warn("No saved schedule, starting fresh.", e);
                 scheduleData = makeEmptySchedule();
                 scheduleVersions = [];
                 setSaveStatus("No saved data", "warn");
+                return false;
             }
         }
 
-        async function loadOpenSubs() {
+        async function fetchScopedSubs(scope = 'upcoming') {
             try {
-                const endpoint = apiBase ? `${apiBase}/api/subs/open` : '/api/subs/open';
+                const qp = scope ? `?scope=${encodeURIComponent(scope)}` : '';
+                const endpoint = apiBase ? `${apiBase}/api/subs/open${qp}` : `/api/subs/open${qp}`;
                 const res = await fetch(endpoint, { credentials: "include" });
                 if (!res.ok) throw new Error(await res.text());
-                const data = await res.json();
-                openRequests = (data.available || []).concat(data.upcoming_filled || []);
-                prevRequests = data.past || [];
-                renderOpenSubs();
+                return await res.json();
             } catch (e) {
                 console.warn("Failed to load open subs", e);
+                return null;
             }
         }
 
-        function setRequestTab(tab) {
+        async function loadOpenSubs(scope = 'upcoming', opts = {}) {
+            if (scope === 'past') {
+                return ensurePastSubsLoaded(opts.force !== false);
+            }
+            return ensureUpcomingSubsLoaded(opts.force !== false);
+        }
+
+        function setRequestTab(tab, opts = {}) {
             requestTab = tab;
             document.getElementById('tab-available').classList.toggle('active', tab === 'available');
             document.getElementById('tab-previous').classList.toggle('active', tab === 'previous');
@@ -2768,6 +2956,19 @@
             document.getElementById('previous-block').style.display = tab === 'previous' ? 'flex' : 'none';
             const actions = document.getElementById('claim-actions');
             if (actions) actions.style.display = tab === 'available' ? 'flex' : 'none';
+            if (opts.skipLoad) return;
+            if (tab === 'previous' && authState.user && !viewLoadState.pastSubsLoaded) {
+                const wrap = document.getElementById('prev-requests-list');
+                if (wrap) wrap.textContent = 'Loading...';
+                ensurePastSubsLoaded();
+                return;
+            }
+            if (tab === 'available' && authState.user && !viewLoadState.upcomingSubsLoaded) {
+                const wrap = document.getElementById('open-requests-list');
+                if (wrap) wrap.textContent = 'Loading...';
+                ensureUpcomingSubsLoaded();
+                return;
+            }
             renderOpenSubs();
         }
 
@@ -2775,10 +2976,17 @@
             const sel = document.getElementById('week-select');
             if (!sel) return;
             sel.innerHTML = '';
-            const baseRange = generateWeekRange("2024-12-29", "2035-12-28");
-            const filtered = (availableWeeks.length ? availableWeeks : [selectedWeek || weekStartIso()]).filter(w => w && w !== '1970-01-01');
-            const weeks = Array.from(new Set([...filtered, ...baseRange])).sort().reverse();
-            const list = weeks.length ? weeks : [weekStartIso()];
+            const rollingRange = generateRollingWeekRange();
+            const versionDates = (scheduleVersions || [])
+                .map(v => v && v.effective_from)
+                .filter(w => w && w !== '1970-01-01')
+                .map(w => weekStartIso(w));
+            const filtered = (availableWeeks.length ? availableWeeks : [selectedWeek || weekStartIso()])
+                .filter(w => w && w !== '1970-01-01');
+            if (selectedWeek && selectedWeek !== '1970-01-01') {
+                filtered.push(weekStartIso(selectedWeek));
+            }
+            const weeks = Array.from(new Set([...filtered, ...versionDates, ...rollingRange, weekStartIso()])).sort().reverse();
             weeks.forEach(w => {
                 const opt = document.createElement('option');
                 opt.value = w;
@@ -2792,7 +3000,9 @@
             selectedWeek = val ? weekStartIso(val) : weekStartIso();
             loadSchedule();
             stationEffectiveDate = selectedWeek;
-            renderStationWeekOptions();
+            if (viewLoadState.stationsLoaded) {
+                renderStationWeekOptions();
+            }
             updateDateButtonLabel();
         }
 
@@ -2800,11 +3010,14 @@
             const sel = document.getElementById('station-effective-date');
             if (!sel) return;
             sel.innerHTML = '';
-            const baseRange = generateWeekRange("2024-12-29", "2035-12-28");
-            const versionDates = (stationVersions || []).map(v => v.effective_from).filter(d => d && d !== '1970-01-01').map(d => weekStartIso(d));
+            const rollingRange = generateRollingWeekRange();
+            const versionDates = (stationVersions || [])
+                .map(v => v && v.effective_from)
+                .filter(d => d && d !== '1970-01-01')
+                .map(d => weekStartIso(d));
             const eff = stationEffectiveDate ? weekStartIso(stationEffectiveDate) : null;
-            if (eff && !versionDates.includes(eff)) versionDates.push(eff);
-            const unique = Array.from(new Set([...versionDates, ...baseRange, weekStartIso()])).sort().reverse();
+            if (eff && eff !== '1970-01-01' && !versionDates.includes(eff)) versionDates.push(eff);
+            const unique = Array.from(new Set([...versionDates, ...rollingRange, weekStartIso()])).sort().reverse();
             unique.forEach(d => {
                 const opt = document.createElement('option');
                 opt.value = d;
@@ -3280,7 +3493,7 @@
             const locationView = getViewFromLocation();
             const nextView = locationView || (VIEWS.includes(fallbackView) ? fallbackView : null) || 'schedule';
             const shouldRestoreMissingUrl = !locationView && VIEWS.includes(fallbackView) && fallbackView !== 'schedule';
-            setView(nextView, { skipUrlUpdate: !shouldRestoreMissingUrl });
+            return setView(nextView, { skipUrlUpdate: !shouldRestoreMissingUrl });
         }
 
         function highlightMenu(view) {
@@ -3311,21 +3524,20 @@
             document.getElementById('claim-container').style.display = nextView === 'claim' ? 'flex' : 'none';
             document.getElementById('checklist-container').style.display = nextView === 'checklist' ? 'flex' : 'none';
             document.getElementById('labeler-container').style.display = nextView === 'labeler' ? 'flex' : 'none';
-            if (nextView === 'labeler' && typeof initLabeler === 'function') initLabeler();
-            if (nextView === 'sub') ensureOwnSubUserSelected();
-            if (nextView === 'claim') {
-                ensureOwnClaimUser();
-                setRequestTab('available');
-            }
-            if (nextView === 'checklist') {
-                initChecklistDefaultDate();
-            }
             highlightMenu(nextView);
             if (!opts.skipUrlUpdate) updateUrlForView(nextView);
             const viewTitles = { schedule: "Feeding Schedule", sub: "Request a Substitute", claim: "Substitute Requests", checklist: "Feeding Settings", labeler: "Image Labeler" };
             document.title = `${viewTitles[nextView] || "TomCat"} | Campus Cat Coalition`;
             updateStickyHeights();
             applyZoom();
+            if (nextView === 'labeler') {
+                if (typeof initLabeler === 'function') initLabeler();
+                return Promise.resolve();
+            }
+            if (authState.user && !opts.skipDataLoad) {
+                return ensureViewData(nextView);
+            }
+            return Promise.resolve();
         }
 
         //--- SUB REQUEST FORM ---
@@ -3430,6 +3642,12 @@
         let claimFiltered = [];
         let claimSearchIndex = -1;
 
+        claimUserInput?.addEventListener('focus', () => {
+            if (authState.user && !viewLoadState.membersLoaded) {
+                ensureMembersLoaded();
+            }
+        });
+
         claimUserInput?.addEventListener('input', (e) => {
             const q = e.target.value.toLowerCase();
             claimUserResults.innerHTML = '';
@@ -3457,11 +3675,9 @@
         });
 
         const stationEffectiveInput = document.getElementById('station-effective-date');
-        stationEffectiveInput?.addEventListener('change', (e) => {
+        stationEffectiveInput?.addEventListener('change', async (e) => {
             stationEffectiveDate = e.target.value ? weekStartIso(e.target.value) : weekStartIso();
-            fetchStations(stationEffectiveDate);
-            renderStationManager();
-            renderStationWeekOptions();
+            await ensureStationsLoaded(stationEffectiveDate, true);
         });
 
         function setClaimUser(m) {
@@ -3629,10 +3845,19 @@
                 if (!res.ok) throw new Error(await res.text());
                 const data = await res.json();
                 stationDefinitions = data.stations || [];
+                if (Array.isArray(data.versions)) {
+                    stationVersions = data.versions;
+                    renderStationWeekOptions();
+                }
                 STATIONS = stationDefinitions.map(s => s.name).filter(Boolean);
                 checklistStations = STATIONS.slice();
                 scheduleData = normalizeSchedule(scheduleData);
-                renderGrid();
+                if (viewLoadState.scheduleLoaded) {
+                    renderGrid();
+                    viewLoadState.gridRendered = true;
+                } else {
+                    viewLoadState.gridRendered = false;
+                }
                 renderStationManager();
                 updateSubUserOptions();
                 computeAllowedDates();
@@ -4009,14 +4234,14 @@
                 status.textContent = skipped
                     ? "Submitted (some shifts were already requested and were skipped)"
                     : "Submitted";
-                await loadOpenSubs();
+                await ensureUpcomingSubsLoaded(true);
                 selectedDates = new Set();
                 selectedStationsByDate = {};
                 updateDateButtonLabel();
                 renderCalendar();
                 renderStationsForSelected();
                 setDateWarning('');
-                setRequestTab('available');
+                setRequestTab('available', { skipLoad: true });
             } catch (e) {
                 status.textContent = "Submit failed";
             } finally {
@@ -4127,12 +4352,12 @@
                 //the shift they took stops showing as open.
                 if (res.status === 409) {
                     status.textContent = await res.text();
-                    await loadOpenSubs();
+                    await ensureUpcomingSubsLoaded(true);
                     return;
                 }
                 if (!res.ok) throw new Error(await res.text());
                 status.textContent = "Submitted";
-                await loadOpenSubs();
+                await ensureUpcomingSubsLoaded(true);
             } catch (e) {
                 if (status) status.textContent = "Submit failed";
             }
@@ -4353,6 +4578,21 @@
             showLoginButton();
         }
 
+        async function finishAuthentication() {
+            updateUIForUser();
+            initAppShell(true);
+            const viewLoadPromise = syncViewFromLocation(pendingAuthView);
+            pendingAuthView = null;
+            if (activeView === 'labeler') {
+                const loading = document.getElementById('loading');
+                if (loading) loading.style.display = 'none';
+                return;
+            }
+            await viewLoadPromise;
+            const loading = document.getElementById('loading');
+            if (loading) loading.style.display = 'none';
+        }
+
         async function resumeSession() {
             try {
                 const endpoint = `${apiBase}/api/auth/session`;
@@ -4366,10 +4606,7 @@
                 authState.permissions = data.permissions;
                 authState.csrf = data.csrf_token || null;
                 syncAuthGlobals();
-                updateUIForUser();
-                await init(true);
-                syncViewFromLocation(pendingAuthView);
-                pendingAuthView = null;
+                await finishAuthentication();
                 return true;
             } catch (e) {
                 console.warn('Session resume failed', e);
@@ -4411,10 +4648,7 @@
                 syncAuthGlobals();
                 rememberNonce(null);
 
-                updateUIForUser();
-                await init(true);
-                syncViewFromLocation(pendingAuthView);
-                pendingAuthView = null;
+                await finishAuthentication();
 
             } catch (e) {
                 console.error("Login Error:", e);
@@ -4645,14 +4879,6 @@
 
             //3. Schedule controls (officers only)
             applyScheduleAccess(isOfficer, canEditSchedule);
-
-            //4. Refresh stateful UI with the current identity
-            if (!isOfficer) {
-                ensureOwnSubUserSelected();
-                ensureOwnClaimUser();
-            }
-            renderStationManager();
-            renderOpenSubs();
         }
 
         //Override renderOpenSubs to support Delete button
@@ -4777,7 +5003,13 @@
                     body: JSON.stringify({ id, date })
                 });
                 if (res.ok) {
-                    await loadOpenSubs();
+                    if (requestTab === 'previous') {
+                        viewLoadState.upcomingSubsLoaded = false;
+                        await ensurePastSubsLoaded(true);
+                    } else {
+                        viewLoadState.pastSubsLoaded = false;
+                        await ensureUpcomingSubsLoaded(true);
+                    }
                 } else {
                     alert("Failed to delete: " + await res.text());
                 }

@@ -405,7 +405,7 @@ def _derive_month_key(record: dict, default: Optional[str] = None) -> str:
 def _load_sub_files(month_keys: Optional[List[str]] = None, include_legacy: bool = True) -> List[Tuple[str, List[dict]]]:
     files: List[Tuple[str, List[dict]]] = []
     seen: set[str] = set()
-    keys = month_keys or _recent_month_keys()
+    keys = _recent_month_keys() if month_keys is None else month_keys
     for key in keys:
         try:
             path = _sub_log_path_from_key(key)

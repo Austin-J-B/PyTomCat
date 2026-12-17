@@ -582,6 +582,7 @@
     let pendingUndoRestore = null;
     let lastClaimErrorKind = '';
     let lastClaimErrorMessage = '';
+    let sessionExpired = false;
     let lastResumeWarmKickTs = 0;
     let pendingUnloadWarningAttached = false;
     let restoredPendingNoticeCount = 0;
@@ -603,6 +604,7 @@
     //---------- Initialization ----------
 
     function initLabeler() {
+        sessionExpired = false;
         ensureLabelerRequestController();
         const restoredPending = attachPendingJournal();
         containerEl = document.getElementById('labeler-container');
@@ -896,6 +898,7 @@
     //---------- Mode Switching ----------
 
     function switchMode(mode) {
+        if (sessionExpired) return;
         loadCurrentItemModeToken += 1;
         void releaseCurrentClaim();
         labelerRequestController.abort();
@@ -1263,6 +1266,7 @@
     }
 
     async function postUiDiag(eventName, detail) {
+        if (sessionExpired) return;
         try {
             await apiPost('/api/labeler/ui_diag', {
                 event: String(eventName || 'ui_diag'),
@@ -1334,6 +1338,44 @@
         }
     }
 
+    function isAuthApiError(err) {
+        const status = getApiErrorStatus(err);
+        const msg = String(err && err.message || '').trim();
+        return status === 401 || /missing session user/i.test(msg);
+    }
+
+    function classifyClaimError(err) {
+        const msg = String(err && err.message || '').trim();
+        const status = getApiErrorStatus(err);
+        const errorMessage = msg || 'Claim request failed';
+        if (isAuthApiError(err)) {
+            return { result: 'auth', errorKind: 'auth', errorMessage, status };
+        }
+        if (isTransientApiError(err) || /networkerror|network request failed|failed to fetch|load failed/i.test(msg)) {
+            return { result: 'retry', errorKind: 'network', errorMessage, status };
+        }
+        return { result: 'error', errorKind: 'error', errorMessage, status };
+    }
+
+    function handleSessionExpired(
+        subtitle = 'Claim failed (missing/expired session). Refresh the page.',
+        statusMsg = 'Claim failed: session expired. Refresh the page.',
+    ) {
+        const firstExpiry = !sessionExpired;
+        sessionExpired = true;
+        stopClaimHeartbeat();
+        stopWarmLoop();
+        togglePrefetchTimer(false);
+        stopRetrainStatusPoll();
+        _cancelClassifyItemLoadOverlayWait();
+        if (!labelerRequestController.signal.aborted) {
+            labelerRequestController.abort();
+        }
+        setWarmOverlay(true, 'Session expired', subtitle, 1);
+        setStatus(statusMsg);
+        return firstExpiry;
+    }
+
     function claimCacheKey(mode, serial) {
         const m = String(mode || '').trim();
         const s = String(serial || '').trim();
@@ -1362,18 +1404,23 @@
     }
 
     async function refreshRetrainStatus() {
+        if (sessionExpired) return;
         const el = document.getElementById('retrain-status');
         if (!el) return;
         try {
             const status = await apiGet('/api/labeler/gallery_retrain/status');
             el.textContent = formatRetrainStatus(status);
         } catch (e) {
+            if (isAuthApiError(e)) {
+                handleSessionExpired();
+                return;
+            }
             el.textContent = 'Retrain: status unavailable';
         }
     }
 
     function startRetrainStatusPoll() {
-        if (retrainPollId) return;
+        if (retrainPollId || sessionExpired) return;
         void refreshRetrainStatus();
         retrainPollId = setInterval(() => { void refreshRetrainStatus(); }, 30000);
     }
@@ -1399,13 +1446,14 @@
 
     function startClaimHeartbeat() {
         stopClaimHeartbeat();
+        if (!labelerActive || sessionExpired) return;
         claimTimer = setInterval(() => {
             void heartbeatCurrentClaim();
         }, CLAIM_HEARTBEAT_MS);
     }
 
     async function heartbeatCurrentClaim() {
-        if (!currentClaim) return;
+        if (!currentClaim || sessionExpired) return;
         try {
             await apiPost('/api/labeler/claim', {
                 action: 'heartbeat',
@@ -1413,6 +1461,10 @@
                 serial: currentClaim.serial,
             }, { timeoutMs: 6000 });
         } catch (e) {
+            if (isAuthApiError(e)) {
+                handleSessionExpired();
+                return;
+            }
             //Ignore heartbeat errors; TTL expiry is the backstop.
         }
     }
@@ -1452,6 +1504,49 @@
             lastClaimErrorMessage = '';
             return 'granted';
         }
+        if (prefetched && prefetched.inFlight && prefetched.promise) {
+            const outcome = await prefetched.promise;
+            const latest = prefetchedClaims.get(key);
+            if (latest && (latest === prefetched || latest.outcome === outcome)) {
+                prefetchedClaims.delete(key);
+            }
+            const claimMs = Math.max(0, Date.now() - claimStartedAt);
+            if (outcome && outcome.result === 'granted') {
+                if (claimMs >= 1200) {
+                    void postUiDiag('claim_acquire_slow', {
+                        serial: Number(item?.serial || 0) || null,
+                        mode: String(mode || ''),
+                        ms: claimMs,
+                        timeout_ms: CLAIM_PRECLAIM_TIMEOUT_MS,
+                        prefetched: true,
+                    });
+                }
+                currentClaim = { mode, serial: item.serial };
+                startClaimHeartbeat();
+                lastClaimErrorKind = '';
+                lastClaimErrorMessage = '';
+                return 'granted';
+            }
+            if (outcome && outcome.result === 'denied') {
+                lastClaimErrorKind = '';
+                lastClaimErrorMessage = '';
+                return 'denied';
+            }
+            const result = outcome?.result || 'error';
+            lastClaimErrorKind = outcome?.errorKind || 'error';
+            lastClaimErrorMessage = outcome?.errorMessage || 'Claim request failed';
+            if (result !== 'auth') {
+                void postUiDiag('claim_acquire_error', {
+                    serial: Number(item?.serial || 0) || null,
+                    mode: String(mode || ''),
+                    ms: claimMs,
+                    status: Number(outcome?.status || 0) || null,
+                    timeout_ms: CLAIM_PRECLAIM_TIMEOUT_MS,
+                    error: String(lastClaimErrorMessage || ''),
+                });
+            }
+            return result;
+        }
         try {
             const data = await apiPost('/api/labeler/claim', {
                 action: 'acquire',
@@ -1465,7 +1560,7 @@
                     mode: String(mode || ''),
                     ms: claimMs,
                     timeout_ms: CLAIM_ACQUIRE_TIMEOUT_MS,
-                    prefetched: !!(prefetched && !prefetched.inFlight),
+                    prefetched: false,
                 });
             }
             if (data && data.granted) {
@@ -1479,55 +1574,67 @@
             lastClaimErrorMessage = '';
             return 'denied';
         } catch (e) {
-            const msg = String(e && e.message || '').trim();
-            const status = getApiErrorStatus(e);
+            const classified = classifyClaimError(e);
             const claimMs = Math.max(0, Date.now() - claimStartedAt);
-            lastClaimErrorMessage = msg || 'Claim request failed';
-            void postUiDiag('claim_acquire_error', {
-                serial: Number(item?.serial || 0) || null,
-                mode: String(mode || ''),
-                ms: claimMs,
-                status: Number(status || 0) || null,
-                timeout_ms: CLAIM_ACQUIRE_TIMEOUT_MS,
-                error: String(msg || ''),
-            });
-            if (status === 401 || /missing session user/i.test(msg)) {
-                lastClaimErrorKind = 'auth';
-                return 'auth';
+            lastClaimErrorKind = classified.errorKind;
+            lastClaimErrorMessage = classified.errorMessage;
+            if (classified.result !== 'auth') {
+                void postUiDiag('claim_acquire_error', {
+                    serial: Number(item?.serial || 0) || null,
+                    mode: String(mode || ''),
+                    ms: claimMs,
+                    status: Number(classified.status || 0) || null,
+                    timeout_ms: CLAIM_ACQUIRE_TIMEOUT_MS,
+                    error: String(classified.errorMessage || ''),
+                });
             }
-            if (isTransientApiError(e) || /networkerror|network request failed|failed to fetch|load failed/i.test(msg)) {
-                lastClaimErrorKind = 'network';
-                return 'retry';
-            }
-            lastClaimErrorKind = 'error';
-            return 'error';
+            return classified.result;
         }
     }
 
     function preclaimItem(item, mode) {
-        if (!item || !item.serial || !mode) return;
+        if (!item || !item.serial || !mode || sessionExpired) return;
         prunePrefetchedClaims();
         const key = claimCacheKey(mode, item.serial);
         if (!key) return;
         if (prefetchedClaims.has(key)) return;
         if (currentClaim && currentClaim.mode === mode && String(currentClaim.serial) === String(item.serial)) return;
         // Keep this short-lived: only the immediate next transition should use it.
-        prefetchedClaims.set(key, { inFlight: true, expiresAt: Date.now() + 15000 });
-        void apiPost('/api/labeler/claim', {
+        const entry = { inFlight: true, expiresAt: Date.now() + 15000, promise: null };
+        const promise = apiPost('/api/labeler/claim', {
             action: 'acquire',
             mode,
             serial: item.serial,
         }, { timeoutMs: CLAIM_PRECLAIM_TIMEOUT_MS, maxAttempts: 1 })
             .then((data) => {
                 if (data && data.granted) {
-                    prefetchedClaims.set(key, { inFlight: false, expiresAt: Date.now() + 25000 });
-                } else {
+                    const outcome = { result: 'granted', errorKind: '', errorMessage: '', status: 200 };
+                    if (prefetchedClaims.get(key) === entry) {
+                        prefetchedClaims.set(key, {
+                            inFlight: false,
+                            expiresAt: Date.now() + 25000,
+                            outcome,
+                        });
+                    }
+                    return outcome;
+                }
+                if (prefetchedClaims.get(key) === entry) {
                     prefetchedClaims.delete(key);
                 }
+                return { result: 'denied', errorKind: '', errorMessage: '', status: 200 };
             })
-            .catch(() => {
-                prefetchedClaims.delete(key);
+            .catch((e) => {
+                if (prefetchedClaims.get(key) === entry) {
+                    prefetchedClaims.delete(key);
+                }
+                const outcome = classifyClaimError(e);
+                if (outcome.result === 'auth') {
+                    handleSessionExpired();
+                }
+                return outcome;
             });
+        entry.promise = promise;
+        prefetchedClaims.set(key, entry);
     }
 
     function preclaimAhead(mode, startIdx, count = CLAIM_PRECLAIM_AHEAD_COUNT) {
@@ -2771,6 +2878,7 @@
     }
 
     async function loadCurrentItem() {
+        if (sessionExpired) return;
         if (loadCurrentItemInFlight) {
             loadCurrentItemQueued = true;
             return;
@@ -2802,7 +2910,16 @@
                 }
                 const claimResult = await claimQueueItem(item, labelerMode);
                 if (isStaleLoad()) return;
-                if (claimResult === 'error' || claimResult === 'retry' || claimResult === 'auth') {
+                if (claimResult === 'auth' || lastClaimErrorKind === 'auth') {
+                    if (queueAdvanceMeta) {
+                        queueAdvanceMeta.claim_error_kind = 'auth';
+                        queueAdvanceMeta.claim_last_result = 'auth';
+                        queueAdvanceMeta.claim_last_error = String(lastClaimErrorMessage || '').slice(0, 180);
+                    }
+                    handleSessionExpired();
+                    return;
+                }
+                if (claimResult === 'error' || claimResult === 'retry') {
                     claimRetryLoops += 1;
                     if (!claimRetryStartedAt) claimRetryStartedAt = Date.now();
                     const elapsed = Math.max(0, Date.now() - claimRetryStartedAt);
@@ -2820,10 +2937,6 @@
                     if (claimResult === 'retry' || lastClaimErrorKind === 'network') {
                         overlayTitle = 'Reconnecting...';
                         statusMsg = 'Claim request retrying (network/transient error)...';
-                    } else if (claimResult === 'auth' || lastClaimErrorKind === 'auth') {
-                        overlayTitle = 'Session expired';
-                        overlaySub = 'Claim failed (missing/expired session). Refresh the page.';
-                        statusMsg = 'Claim failed: session expired. Refresh the page.';
                     } else if (lastClaimErrorMessage) {
                         const compact = String(lastClaimErrorMessage).slice(0, 180);
                         overlaySub = `Claim request retry ${claimRetryLoops}: ${compact}`;
@@ -3100,7 +3213,9 @@
             loadCurrentItemInFlight = false;
             if (loadCurrentItemQueued) {
                 loadCurrentItemQueued = false;
-                void loadCurrentItem();
+                if (!sessionExpired) {
+                    void loadCurrentItem();
+                }
             }
         }
     }
@@ -3110,7 +3225,7 @@
             clearInterval(prefetchTimer);
             prefetchTimer = null;
         }
-        if (enabled) {
+        if (enabled && !sessionExpired) {
             prefetchTimer = setInterval(() => {
                 prefetchPredictions();
                 prefetchImages();
@@ -4947,7 +5062,7 @@
 
     function startWarmLoop() {
         stopWarmLoop();
-        if (!labelerActive) return;
+        if (!labelerActive || sessionExpired) return;
         warmTimer = setInterval(() => { runWarmTick(); }, SESSION_WARM_TICK_MS);
         runWarmTick();
     }
@@ -6041,7 +6156,7 @@
         }
         setStatus(`Saving ${savePayload.length} updates...`);
         try {
-            const resp = await apiPost('/api/labeler/save', { updates: savePayload });
+            const resp = await apiPost('/api/labeler/save', { updates: savePayload }, { sessionScoped: false });
             const cleared = Array.isArray(resp?.unblacklisted_ref_serials) ? resp.unblacklisted_ref_serials : [];
             for (const sn of cleared) {
                 unmarkRefSerialFlagged(sn);
@@ -6059,22 +6174,29 @@
                 ? Number(resp.saved)
                 : (savedSerials ? savedSerials.length : savePayload.length);
             const missingCount = Array.isArray(resp?.missing_serials) ? resp.missing_serials.length : 0;
-            if (missingCount > 0) {
-                setStatus(`Saved ${savedCount}; ${missingCount} missing item${missingCount === 1 ? '' : 's'} remain pending.`);
-            } else if (pendingUpdates.length > 0) {
-                setStatus(`Saved ${savedCount}; ${pendingUpdates.length} update${pendingUpdates.length === 1 ? '' : 's'} still pending.`);
+            if (labelerActive) {
+                if (missingCount > 0) {
+                    setStatus(`Saved ${savedCount}; ${missingCount} missing item${missingCount === 1 ? '' : 's'} remain pending.`);
+                } else if (pendingUpdates.length > 0) {
+                    setStatus(`Saved ${savedCount}; ${pendingUpdates.length} update${pendingUpdates.length === 1 ? '' : 's'} still pending.`);
+                } else {
+                    setStatus(`Saved ${savedCount} update${savedCount === 1 ? '' : 's'}.`);
+                }
+                updateInfo();
             } else {
-                setStatus(`Saved ${savedCount} update${savedCount === 1 ? '' : 's'}.`);
+                syncPendingUnloadWarning();
             }
-            updateInfo();
         } catch (e) {
-            setStatus(`Save failed: ${e.message}`);
+            if (labelerActive) {
+                setStatus(`Save failed: ${e.message}`);
+            }
         } finally {
             saveInFlight = false;
-            if (saveButton) {
-                saveButton.disabled = pendingUpdates.length === 0;
-                saveButton.removeAttribute('aria-busy');
-                saveButton.textContent = 'Save All';
+            const currentSaveButton = document.getElementById('btn-save-all') || saveButton;
+            if (currentSaveButton) {
+                currentSaveButton.disabled = pendingUpdates.length === 0;
+                currentSaveButton.removeAttribute('aria-busy');
+                currentSaveButton.textContent = 'Save All';
             }
         }
     }

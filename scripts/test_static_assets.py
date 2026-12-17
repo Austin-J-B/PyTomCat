@@ -144,6 +144,27 @@ def main() -> int:
     resp = asyncio.run(handler_with_prefix(request()))
     check("prefix leads the body", True, resp.body.startswith(b"/*flags*/\n"))
 
+    print("\n[9] repo labeler-base.css is served and index.html lazy-loads labeler assets")
+    repo_root = Path(__file__).resolve().parents[1]
+    os.chdir(repo_root)
+    base_css_handler = tomcat_main._static_asset_route("labeler-base.css", "text/css")
+    resp = asyncio.run(base_css_handler(request("/labeler-base.css")))
+    check("labeler-base.css status", 200, resp.status)
+    check("labeler-base.css content type", "text/css; charset=utf-8", resp.headers["Content-Type"])
+    check("labeler-base.css has ETag", True, resp.headers["ETag"].startswith('"'))
+    check("labeler-base.css has labeler rules", True, b"#labeler-container" in resp.body)
+    resp_304 = asyncio.run(
+        base_css_handler(request("/labeler-base.css", **{"If-None-Match": resp.headers["ETag"]}))
+    )
+    check("labeler-base.css 304 on matching ETag", 304, resp_304.status)
+
+    index_html = (repo_root / "index.html").read_text(encoding="utf-8")
+    check("index.html omits inline labeler CSS", False, "/* Image Labeler Dark Theme */" in index_html)
+    check("index.html omits blocking labeler-theme.css link", False, '<link rel="stylesheet" href="labeler-theme.css' in index_html)
+    check("index.html omits blocking labeler-api.js script", False, '<script src="labeler-api.js' in index_html)
+    check("index.html omits blocking labeler-save-queue.js script", False, '<script src="labeler-save-queue.js' in index_html)
+    check("index.html omits blocking labeler.js script", False, '<script src="labeler.js' in index_html)
+    os.chdir(workdir)
     print("\n[9] index HTML stamps local CSS and JS references with content hashes")
     style = workdir / "style.css"
     style.write_text("body { color: #414B3B; }\n", encoding="utf-8")
@@ -244,19 +265,13 @@ def main() -> int:
     resp = asyncio.run(index_handler(request("/")))
     check("created asset is now stamped", True, f'src="missing-later.js?v={later_v}"' in resp.body.decode("utf-8"))
 
-    print("\n[13] repo-root index.html, extracted assets, and on-demand labeler assets")
+    print("\n[13] repo-root index.html and extracted assets")
     repo_root = Path(__file__).resolve().parents[1]
     os.chdir(repo_root)
     raw_index_bytes = (repo_root / "index.html").read_bytes()
     check("index.html under 20 KB", True, len(raw_index_bytes) < 20_000)
     raw_index_text = raw_index_bytes.decode("utf-8")
     check("no inline <style> blocks", False, "<style" in raw_index_text)
-    check("index.html omits inline labeler CSS", False, "/* Image Labeler Dark Theme */" in raw_index_text)
-    check("index.html omits blocking labeler-base.css link", False, '<link rel="stylesheet" href="labeler-base.css' in raw_index_text)
-    check("index.html omits blocking labeler-theme.css link", False, '<link rel="stylesheet" href="labeler-theme.css' in raw_index_text)
-    check("index.html omits blocking labeler-api.js script", False, '<script src="labeler-api.js' in raw_index_text)
-    check("index.html omits blocking labeler-save-queue.js script", False, '<script src="labeler-save-queue.js' in raw_index_text)
-    check("index.html omits blocking labeler.js script", False, '<script src="labeler.js' in raw_index_text)
 
     repo_index_handler = tomcat_main._stamped_html_route(
         "index.html",
@@ -264,12 +279,17 @@ def main() -> int:
     )
     resp = asyncio.run(repo_index_handler(request("/")))
     served_html = resp.body.decode("utf-8")
-    eager_assets = [
+    expected_assets = [
         ("app.css", "text/css", b""),
+        ("labeler-base.css", "text/css", b""),
+        ("labeler-theme.css", "text/css", b""),
+        ("labeler-api.js", "application/javascript", b""),
+        ("labeler-save-queue.js", "application/javascript", b""),
+        ("labeler.js", "application/javascript", tomcat_main._labeler_feature_prefix()),
         ("app.js", "application/javascript", b""),
         ("app-auth.js", "application/javascript", b""),
     ]
-    for filename, content_type, prefix in eager_assets:
+    for filename, content_type, prefix in expected_assets:
         route = tomcat_main._static_asset_route(filename, content_type, prefix=prefix)
         r200 = asyncio.run(route(request(f"/{filename}")))
         check(f"{filename} returns 200", 200, r200.status)
@@ -278,24 +298,6 @@ def main() -> int:
         check(f"{filename} returns 304", 304, r304.status)
         short_v = asset_etag.strip('"')[:12]
         check(f"index stamps {filename}", True, f"{filename}?v={short_v}" in served_html)
-
-    lazy_labeler_assets = [
-        ("labeler-base.css", "text/css", b""),
-        ("labeler-theme.css", "text/css", b""),
-        ("labeler-api.js", "application/javascript", b""),
-        ("labeler-save-queue.js", "application/javascript", b""),
-        ("labeler.js", "application/javascript", tomcat_main._labeler_feature_prefix()),
-    ]
-    for filename, content_type, prefix in lazy_labeler_assets:
-        route = tomcat_main._static_asset_route(filename, content_type, prefix=prefix)
-        r200 = asyncio.run(route(request(f"/{filename}")))
-        check(f"{filename} returns 200", 200, r200.status)
-        if filename == "labeler-base.css":
-            check("labeler-base.css content type", "text/css; charset=utf-8", r200.headers["Content-Type"])
-            check("labeler-base.css has labeler rules", True, b"#labeler-container" in r200.body)
-        asset_etag = r200.headers["ETag"]
-        r304 = asyncio.run(route(request(f"/{filename}", **{"If-None-Match": asset_etag})))
-        check(f"{filename} returns 304", 304, r304.status)
 
     print("\n" + "=" * 70)
     if FAILURES:

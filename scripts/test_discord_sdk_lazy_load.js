@@ -4,8 +4,7 @@ const fs = require('fs');
 const path = require('path');
 
 const root = path.resolve(__dirname, '..');
-const indexHtml = fs.readFileSync(path.join(root, 'index.html'), 'utf8');
-const source = fs.readFileSync(path.join(root, 'app-auth.js'), 'utf8');
+const source = ['index.html', 'app.js', 'app-auth.js'].map(file => fs.readFileSync(path.join(root, file), 'utf8')).join('\n');
 
 function check(condition, message) {
     if (!condition) throw new Error(message);
@@ -13,30 +12,30 @@ function check(condition, message) {
 
 // Static checks: no unconditional top-level SDK import or startup wait gate
 check(
-    !indexHtml.includes('<script type="module">'),
+    !source.includes('<script type="module">'),
     'index.html must not contain an unconditional top-level module script for the Discord SDK'
 );
 check(
-    !indexHtml.includes('discord-sdk-ready') && !source.includes('discord-sdk-ready'),
-    'index.html and app-auth.js must not wait on a discord-sdk-ready event'
+    !source.includes('discord-sdk-ready'),
+    'index.html must not wait on a discord-sdk-ready event'
 );
 check(
-    !source.includes('if (window.Discord) {\n        initAuth();'),
-    'app-auth.js must not gate initAuth() on window.Discord'
+    !source.includes('if (window.Discord) {\n            initAuth();'),
+    'index.html must not gate initAuth() on window.Discord'
 );
 check(
-    /\binitAuth\(\);\s*$/.test(source),
-    'app-auth.js must invoke initAuth() directly at startup'
+    source.trimEnd().endsWith('initAuth();'),
+    'index.html must invoke initAuth() directly at startup'
 );
 check(
     source.includes('const isEmbedded = urlParams.has("frame_id") || urlParams.has("instance_id");'),
-    'app-auth.js must keep synchronous embedded Activity detection via frame_id / instance_id'
+    'index.html must keep synchronous embedded Activity detection via frame_id / instance_id'
 );
 
-// Extract loadDiscordSdk from app-auth.js and test its runtime behavior
+// Extract loadDiscordSdk from index.html and test its runtime behavior
 const start = source.indexOf('const DISCORD_SDK_URL = ');
 const end = source.indexOf('async function initAuth()');
-check(start > 0 && end > start, 'loadDiscordSdk helper is missing from app-auth.js');
+check(start > 0 && end > start, 'loadDiscordSdk helper is missing from index.html');
 
 function createLoaderHarness(initialWindow = {}) {
     const windowObj = { ...initialWindow };

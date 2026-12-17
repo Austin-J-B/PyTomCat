@@ -1720,21 +1720,55 @@ def _normalize_annotation_updates(updates: Any) -> dict[int, dict[str, Any]]:
 def _rewrite_metadata_rows(
     metadata_path: Path,
     mutate_row: Callable[[dict[str, str]], None],
+    *,
+    target_serials: Optional[set[int]] = None,
 ) -> None:
     """Rewrite metadata under the shared lock and replace it only after success."""
+    out_headers = list(CSV_HEADERS)
+    width = len(out_headers)
+    serial_idx = out_headers.index("Serial Number")
     with _METADATA_FILE_LOCK:
         tmp_path = metadata_path.with_name(f"{metadata_path.name}.tmp")
         try:
             with metadata_path.open("r", newline="", encoding="utf-8-sig") as f_in, \
                  tmp_path.open("w", newline="", encoding="utf-8") as f_out:
-                reader = csv.DictReader(f_in)
-                out_headers = list(CSV_HEADERS)
-                writer = csv.DictWriter(f_out, fieldnames=out_headers)
-                writer.writeheader()
-                for raw_row in reader:
-                    row = {header: str((raw_row or {}).get(header, "") or "") for header in out_headers}
-                    mutate_row(row)
-                    writer.writerow(row)
+                reader = csv.reader(f_in)
+                writer = csv.writer(f_out)
+                writer.writerow(out_headers)
+                try:
+                    header = next(reader)
+                except StopIteration:
+                    header = None
+                if header == out_headers:
+                    for record in reader:
+                        if not record:
+                            continue
+                        count = len(record)
+                        if count != width:
+                            record = (record + [""] * (width - count))[:width]
+                        if target_serials is not None:
+                            serial = _parse_serial_like(record[serial_idx])
+                            if serial is None or serial not in target_serials:
+                                writer.writerow(record)
+                                continue
+                        row = dict(zip(out_headers, record))
+                        mutate_row(row)
+                        writer.writerow([str(row.get(h, "") or "") for h in out_headers])
+                elif header is not None:
+                    columns = [header.index(name) if name in header else -1 for name in out_headers]
+                    for record in reader:
+                        if not record:
+                            continue
+                        count = len(record)
+                        normalized = [record[at] if 0 <= at < count else "" for at in columns]
+                        if target_serials is not None:
+                            serial = _parse_serial_like(normalized[serial_idx])
+                            if serial is None or serial not in target_serials:
+                                writer.writerow(normalized)
+                                continue
+                        row = dict(zip(out_headers, normalized))
+                        mutate_row(row)
+                        writer.writerow([str(row.get(h, "") or "") for h in out_headers])
             tmp_path.replace(metadata_path)
         except Exception:
             tmp_path.unlink(missing_ok=True)
@@ -1765,7 +1799,7 @@ def update_metadata_annotations(updates: list[dict[str, Any]], actor_name: str, 
         row["Label Author"] = _merge_label_author(row.get("Label Author", ""), actor_name)
         saved_serials.append(int(serial))
 
-    _rewrite_metadata_rows(metadata_path, apply_update)
+    _rewrite_metadata_rows(metadata_path, apply_update, target_serials=set(update_map.keys()))
 
     if saved_serials and refresh:
         _refresh_photo_metadata_consumers()
@@ -1808,7 +1842,7 @@ def restore_rejected_metadata_annotations(
         row["Label Author"] = _merge_label_author(row.get("Label Author", ""), actor_name)
         restored_serials.append(int(serial))
 
-    _rewrite_metadata_rows(metadata_path, restore_row)
+    _rewrite_metadata_rows(metadata_path, restore_row, target_serials=set(update_map.keys()))
     if restored_serials and refresh:
         _refresh_photo_metadata_consumers()
     restored_set = set(restored_serials)
@@ -1862,7 +1896,7 @@ def clear_metadata_annotations(serials: list[int], actor_name: str) -> dict[str,
             "already_unlabeled": not changed,
         }
 
-    _rewrite_metadata_rows(metadata_path, clear_row)
+    _rewrite_metadata_rows(metadata_path, clear_row, target_serials=target_sns)
 
     if changed_serials:
         _refresh_photo_metadata_consumers()

@@ -75,12 +75,179 @@ function escapeHtml(value) {
         .replace(/'/g, "&#39;");
 }
 
+//--- ON-DEMAND LABELER ASSET LOADER ---
+const LABELER_STYLESHEETS = [
+    { id: 'labeler-base-css', href: 'labeler-base.css?v=20260903a' },
+    { id: 'labeler-theme-css', href: 'labeler-theme.css?v=20260903a' }
+];
+const LABELER_SCRIPTS = [
+    { id: 'labeler-api-js', src: 'labeler-api.js?v=20260903b', isReady: () => !!window.LabelerApi },
+    { id: 'labeler-save-queue-js', src: 'labeler-save-queue.js?v=20260903b', isReady: () => !!window.LabelerSaveQueue },
+    { id: 'labeler-js', src: 'labeler.js?v=20260903b', isReady: () => typeof window.initLabeler === 'function' }
+];
+let labelerAssetsPromise = null;
+let labelerAssetsLoaded = false;
+let labelerLoadGeneration = 0;
+
+function loadLabelerStylesheet(asset) {
+    const existing = document.head.querySelector(`link[data-labeler-asset="${asset.id}"]`);
+    if (existing && existing.dataset.labelerLoaded === 'true') {
+        return Promise.resolve();
+    }
+    if (existing) existing.remove();
+    return new Promise((resolve, reject) => {
+        const link = document.createElement('link');
+        link.rel = 'stylesheet';
+        link.dataset.labelerAsset = asset.id;
+        link.onload = () => {
+            link.dataset.labelerLoaded = 'true';
+            resolve();
+        };
+        link.onerror = () => {
+            link.remove();
+            reject(new Error(`Failed to load stylesheet: ${asset.href}`));
+        };
+        link.href = asset.href;
+        document.head.appendChild(link);
+    });
+}
+
+function loadLabelerScript(asset) {
+    if (typeof asset.isReady === 'function' && asset.isReady()) {
+        return Promise.resolve();
+    }
+    const existing = document.head.querySelector(`script[data-labeler-asset="${asset.id}"]`);
+    if (existing && existing.dataset.labelerLoaded === 'true') {
+        return Promise.resolve();
+    }
+    if (existing) existing.remove();
+    return new Promise((resolve, reject) => {
+        const script = document.createElement('script');
+        script.async = false;
+        script.dataset.labelerAsset = asset.id;
+        script.onload = () => {
+            script.dataset.labelerLoaded = 'true';
+            resolve();
+        };
+        script.onerror = () => {
+            script.remove();
+            reject(new Error(`Failed to load script: ${asset.src}`));
+        };
+        script.src = asset.src;
+        document.head.appendChild(script);
+    });
+}
+
+function ensureLabelerAssets() {
+    if (labelerAssetsLoaded && typeof window.initLabeler === 'function') {
+        return Promise.resolve();
+    }
+    if (labelerAssetsPromise) {
+        return labelerAssetsPromise;
+    }
+    labelerAssetsPromise = (async () => {
+        for (const sheet of LABELER_STYLESHEETS) {
+            await loadLabelerStylesheet(sheet);
+        }
+        for (const script of LABELER_SCRIPTS) {
+            await loadLabelerScript(script);
+        }
+        if (typeof window.initLabeler !== 'function') {
+            throw new Error('Image Labeler failed to initialize.');
+        }
+        labelerAssetsLoaded = true;
+    })().catch((err) => {
+        labelerAssetsPromise = null;
+        throw err;
+    });
+    return labelerAssetsPromise;
+}
+
+function hasPendingLabelerJournal(userId) {
+    const uid = String(userId || '').trim();
+    if (!uid) return false;
+    try {
+        const raw = window.sessionStorage.getItem(`tomcat.labeler.pending.v1:${uid}`);
+        if (!raw || !raw.trim()) return false;
+        const parsed = JSON.parse(raw);
+        const updates = Array.isArray(parsed) ? parsed : parsed?.updates;
+        return Array.isArray(updates) && updates.length > 0;
+    } catch (_) {
+        return false;
+    }
+}
+
+function renderLabelerContainerState(title, message, options = {}) {
+    const container = document.getElementById('labeler-container');
+    if (!container) return;
+    const showRetry = !!options.showRetry;
+    container.innerHTML = `
+        <div style="display:flex; flex-direction:column; align-items:center; justify-content:center; width:100%; height:100vh; padding:24px; box-sizing:border-box; background:#090b0f; color:#f0f3f7; font-family:Inter, 'Montserrat', ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif; text-align:center;">
+            <div style="max-width:420px; width:100%; padding:28px 24px; border-radius:14px; background:#0f1218; border:1px solid rgba(255,255,255,0.1); box-shadow:0 18px 48px rgba(0,0,0,0.35);">
+                <div style="font-size:12px; letter-spacing:0.08em; text-transform:uppercase; color:#9ba5b3; margin-bottom:8px;">TomCat Photo Labeler</div>
+                <div style="font-size:20px; font-weight:700; margin-bottom:10px;">${escapeHtml(title)}</div>
+                <div style="font-size:14px; line-height:1.5; color:#9ba5b3; margin-bottom:20px;">${escapeHtml(message)}</div>
+                <div style="display:flex; gap:10px; justify-content:center; flex-wrap:wrap;">
+                    ${showRetry ? '<button type="button" id="labeler-retry-load-btn" style="padding:9px 18px; border-radius:8px; border:1px solid #4f8ff7; background:#4f8ff7; color:#ffffff; font-weight:600; font-size:14px; cursor:pointer;">Retry</button>' : ''}
+                    <button type="button" id="labeler-back-schedule-btn" style="padding:9px 18px; border-radius:8px; border:1px solid rgba(255,255,255,0.16); background:#151922; color:#f0f3f7; font-weight:600; font-size:14px; cursor:pointer;">Back to Schedule</button>
+                </div>
+            </div>
+        </div>
+    `;
+    const retryBtn = container.querySelector('#labeler-retry-load-btn');
+    if (retryBtn) {
+        retryBtn.addEventListener('click', () => openLabelerView());
+    }
+    const backBtn = container.querySelector('#labeler-back-schedule-btn');
+    if (backBtn) {
+        backBtn.addEventListener('click', () => setView('schedule'));
+    }
+}
+
+function openLabelerView() {
+    const loadGen = ++labelerLoadGeneration;
+    if (labelerAssetsLoaded && typeof window.initLabeler === 'function') {
+        window.initLabeler();
+        return;
+    }
+    renderLabelerContainerState(
+        'Loading Image Labeler...',
+        'Fetching labeler styles and scripts.'
+    );
+    ensureLabelerAssets()
+        .then(() => {
+            if (activeView !== 'labeler' || loadGen !== labelerLoadGeneration) return;
+            if (typeof window.initLabeler === 'function') {
+                window.initLabeler();
+            }
+        })
+        .catch((err) => {
+            console.error('[Labeler] Asset load failed:', err);
+            if (activeView !== 'labeler' || loadGen !== labelerLoadGeneration) return;
+            renderLabelerContainerState(
+                'Could not load Image Labeler',
+                'A network error occurred while loading the labeler assets. Check your connection and try again.',
+                { showRetry: true }
+            );
+        });
+}
+
 function syncAuthGlobals() {
     if (typeof window === 'undefined') return;
     window.__TC_CSRF_TOKEN = authState.csrf || '';
     window.__TC_LABELER_USER_ID = String(authState.user?.id || authState.user?.user_id || '');
     if (typeof window.labelerAttachPendingJournal === 'function') {
         window.labelerAttachPendingJournal();
+    } else if (hasPendingLabelerJournal(window.__TC_LABELER_USER_ID)) {
+        ensureLabelerAssets()
+            .then(() => {
+                if (typeof window.labelerAttachPendingJournal === 'function') {
+                    window.labelerAttachPendingJournal();
+                }
+            })
+            .catch((err) => {
+                console.warn('[Labeler] Failed to load assets for pending journal:', err);
+            });
     }
 }
 
@@ -1016,8 +1183,11 @@ function setView(view, opts = {}) {
         updateUrlForView('schedule');
         return setView('schedule', { skipUrlUpdate: true });
     }
-    if (activeView === 'labeler' && nextView !== 'labeler' && typeof window.teardownLabeler === 'function') {
-        window.teardownLabeler();
+    if (activeView === 'labeler' && nextView !== 'labeler') {
+        labelerLoadGeneration += 1;
+        if (typeof window.teardownLabeler === 'function') {
+            window.teardownLabeler();
+        }
     }
     activeView = nextView;
     document.getElementById('sheet-container').style.display = nextView === 'schedule' ? 'flex' : 'none';
@@ -1025,7 +1195,9 @@ function setView(view, opts = {}) {
     document.getElementById('claim-container').style.display = nextView === 'claim' ? 'flex' : 'none';
     document.getElementById('checklist-container').style.display = nextView === 'checklist' ? 'flex' : 'none';
     document.getElementById('labeler-container').style.display = nextView === 'labeler' ? 'flex' : 'none';
-    if (nextView === 'labeler' && typeof initLabeler === 'function') initLabeler();
+    if (nextView === 'labeler') {
+        openLabelerView();
+    }
     if (nextView === 'sub') ensureOwnSubUserSelected();
     if (nextView === 'claim') {
         ensureOwnClaimUser();

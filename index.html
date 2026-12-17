@@ -1,4 +1,4 @@
-﻿<!DOCTYPE html>
+<!DOCTYPE html>
 <html lang="en">
 
 <head>
@@ -11,12 +11,6 @@
     <link
         href="https://fonts.googleapis.com/css2?family=Merriweather:wght@400;700;900&family=Montserrat:wght@300;400;500;600&display=swap"
         rel="stylesheet">
-
-    <script type="module">
-        import { DiscordSDK } from "https://cdn.jsdelivr.net/npm/@discord/embedded-app-sdk@1.1.1/+esm";
-        window.Discord = { DiscordSDK }; //Assign to global window so your existing code can find it
-        window.dispatchEvent(new Event('discord-sdk-ready')); //Tell the app we are ready
-    </script>
 
     <link rel="stylesheet" href="app.css">
 </head>
@@ -306,12 +300,6 @@
     <div id="labeler-container" style="display:none; position:fixed; inset:0; z-index:1900; background:#1a1a1a;">
     </div>
 
-    <link rel="stylesheet" href="labeler.css">
-    <link rel="stylesheet" href="labeler-theme.css">
-
-    <script src="labeler-api.js"></script>
-    <script src="labeler-save-queue.js"></script>
-    <script src="labeler.js"></script>
     <script src="app.js"></script>
     <script src="app-auth.js"></script>
 </body>

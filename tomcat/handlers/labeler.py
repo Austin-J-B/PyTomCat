@@ -1,4 +1,4 @@
-﻿"""API endpoints for the web-based image labeling tool.
+"""API endpoints for the web-based image labeling tool.
 
 Routes:
   GET  /api/labeler/queue/detect    - Serials needing detector labels
@@ -83,6 +83,9 @@ _REFINE_PREFETCH_TIMEOUT_SEC = float(os.getenv("LABELER_REFINE_PREFETCH_TIMEOUT_
 _DETECT_INLINE_SAM_TIMEOUT_SEC = float(
     os.getenv("LABELER_DETECT_INLINE_SAM_TIMEOUT_SEC", "20") or "20"
 )
+_DETECTOR_WARM_TIMEOUT_SEC = float(
+    os.getenv("LABELER_DETECTOR_WARM_TIMEOUT_SEC", "60") or "60"
+)
 _DETECT_INLINE_SAM_PASSES = max(1, int(os.getenv("LABELER_DETECT_INLINE_SAM_PASSES", "1") or "1"))
 _DETECT_PIPELINE_VERSION = "guarded_sam_v4_strict_queue"
 _REFINE_PIPELINE_VERSION = "guarded_sam_v4_strict_queue"
@@ -138,9 +141,33 @@ async def _run_labeler_executor(
     return await loop.run_in_executor(executor, context.run, invoke)
 
 
-async def _run_labeler_cv(fn: Any, *args: Any, **kwargs: Any) -> Any:
+async def _run_labeler_cv(
+    fn: Any,
+    *args: Any,
+    timeout_sec: Optional[float] = None,
+    **kwargs: Any,
+) -> Any:
     """Run model inference on the bounded labeler CV executor."""
-    return await _run_labeler_executor(_LABELER_CV_EXECUTOR, "cv", fn, *args, **kwargs)
+    if timeout_sec is None:
+        return await _run_labeler_executor(_LABELER_CV_EXECUTOR, "cv", fn, *args, **kwargs)
+
+    from ..vision.backend import remote_call_deadline
+
+    deadline = time.monotonic() + max(0.0, float(timeout_sec))
+
+    def run_with_deadline(*inner_args: Any, **inner_kwargs: Any) -> Any:
+        with remote_call_deadline(deadline):
+            return fn(*inner_args, **inner_kwargs)
+
+    run_with_deadline.__name__ = getattr(fn, "__name__", "call")
+    run_with_deadline.__qualname__ = getattr(fn, "__qualname__", run_with_deadline.__name__)
+    return await _run_labeler_executor(
+        _LABELER_CV_EXECUTOR,
+        "cv",
+        run_with_deadline,
+        *args,
+        **kwargs,
+    )
 
 
 async def _run_labeler_queue_scan(fn: Any, *args: Any, **kwargs: Any) -> Any:
@@ -1163,6 +1190,9 @@ _PHOTO_METADATA_CACHE_REFRESH_COOLDOWN_SEC = max(
 )
 _photo_metadata_cache_refresh_task: Optional[asyncio.Task] = None
 _photo_metadata_cache_refresh_next_allowed_mono: float = 0.0
+_photo_metadata_cache_refresh_pending: bool = False
+_photo_metadata_cache_refresh_pending_reason: str = ""
+_photo_metadata_cache_refresh_timer_task: Optional[asyncio.Task] = None
 _QUEUE_CACHE_WARM_COOLDOWN_SEC = max(
     1.0,
     float(os.getenv("LABELER_QUEUE_CACHE_WARM_COOLDOWN_SEC", "8") or "8"),
@@ -2400,7 +2430,13 @@ def _kick_detector_warm_task() -> None:
         #queue started another full detector + SAM pass.
         global _detector_warm_done
         try:
-            await _run_labeler_cv(V.warm_labeler_detector)
+            await asyncio.wait_for(
+                _run_labeler_cv(
+                    V.warm_labeler_detector,
+                    timeout_sec=_DETECTOR_WARM_TIMEOUT_SEC,
+                ),
+                timeout=_DETECTOR_WARM_TIMEOUT_SEC,
+            )
         except Exception as e:
             log_action("labeler_detector_warm_error", f"type={type(e).__name__}", str(e))
         finally:
@@ -4055,34 +4091,87 @@ def _hash_cache_key(*parts: Any) -> str:
     return h.hexdigest()
 
 
+def _schedule_trailing_photo_metadata_cache_refresh() -> None:
+    """Schedule one trailing metadata cache refresh for when the cooldown ends."""
+    global _photo_metadata_cache_refresh_timer_task
+    timer = _photo_metadata_cache_refresh_timer_task
+    if timer is not None and not timer.done():
+        return
+
+    async def _wait_and_kick() -> None:
+        global _photo_metadata_cache_refresh_timer_task
+        try:
+            while True:
+                remaining = float(_photo_metadata_cache_refresh_next_allowed_mono) - time.monotonic()
+                if remaining <= 0.0:
+                    break
+                await asyncio.sleep(remaining)
+        finally:
+            _photo_metadata_cache_refresh_timer_task = None
+        if not _photo_metadata_cache_refresh_pending:
+            return
+        pending_reason = _photo_metadata_cache_refresh_pending_reason or "trailing"
+        _kickoff_photo_metadata_cache_refresh(pending_reason)
+
+    try:
+        _photo_metadata_cache_refresh_timer_task = asyncio.create_task(_wait_and_kick())
+    except Exception:
+        _photo_metadata_cache_refresh_timer_task = None
+
+
 def _kickoff_photo_metadata_cache_refresh(reason: str = "") -> None:
-    """Refresh the local photo metadata cache in a worker thread."""
+    """Refresh the local photo metadata cache in a worker thread.
+
+    If a refresh is already running or within the cooldown window, mark a
+    trailing refresh pending so rapid consecutive saves always converge to
+    fresh metadata rows and reference caches without waiting for TTL expiry.
+    """
     global _photo_metadata_cache_refresh_task, _photo_metadata_cache_refresh_next_allowed_mono
+    global _photo_metadata_cache_refresh_pending, _photo_metadata_cache_refresh_pending_reason
     now_mono = time.monotonic()
+    clean_reason = str(reason or "").strip()
     active = _photo_metadata_cache_refresh_task
     if active is not None and not active.done():
+        _photo_metadata_cache_refresh_pending = True
+        if clean_reason:
+            _photo_metadata_cache_refresh_pending_reason = clean_reason
         return
     if now_mono < float(_photo_metadata_cache_refresh_next_allowed_mono):
+        _photo_metadata_cache_refresh_pending = True
+        if clean_reason:
+            _photo_metadata_cache_refresh_pending_reason = clean_reason
+        _schedule_trailing_photo_metadata_cache_refresh()
         return
+    _photo_metadata_cache_refresh_pending = False
+    _photo_metadata_cache_refresh_pending_reason = ""
+    prev_next_allowed = _photo_metadata_cache_refresh_next_allowed_mono
     _photo_metadata_cache_refresh_next_allowed_mono = now_mono + float(_PHOTO_METADATA_CACHE_REFRESH_COOLDOWN_SEC)
 
     async def _run() -> None:
         global _photo_metadata_cache_refresh_task
+        global _manual_metadata_ref_built_mono, _photo_crop_index_built_mono
         try:
             await asyncio.to_thread(force_refresh_photo_rows_cache)
+            # Mark reference caches stale only after fresh rows are loaded so
+            # readers keep serving warm entries until new metadata is ready.
+            _manual_metadata_ref_built_mono = 0.0
+            _photo_crop_index_built_mono = 0.0
         except Exception as e:
             log_action(
                 "labeler_photo_metadata_cache_refresh_error",
-                f"reason={str(reason or '').strip() or 'unknown'}",
+                f"reason={clean_reason or 'unknown'}",
                 f"{type(e).__name__}: {e!r}",
             )
         finally:
             _photo_metadata_cache_refresh_task = None
+            if _photo_metadata_cache_refresh_pending:
+                _schedule_trailing_photo_metadata_cache_refresh()
 
     try:
         _photo_metadata_cache_refresh_task = asyncio.create_task(_run())
     except Exception:
         _photo_metadata_cache_refresh_task = None
+        _photo_metadata_cache_refresh_next_allowed_mono = prev_next_allowed
 
 
 def _identify_should_trace(prefetch: bool) -> bool:
@@ -5748,10 +5837,23 @@ async def post_detect(request: web.Request) -> web.Response:
             # Run YOLO once, then finish the same request with SAM before returning boxes.
             detect_timeout = _DETECT_PREFETCH_TIMEOUT_SEC if prefetch else _DETECT_TIMEOUT_SEC
             t_detect = time.perf_counter()
-            detect_result = await asyncio.wait_for(
-                _run_labeler_cv(V.detect, image_bytes, include_boxed_image=False),
-                timeout=detect_timeout,
-            )
+            try:
+                detect_result = await asyncio.wait_for(
+                    _run_labeler_cv(
+                        V.detect,
+                        image_bytes,
+                        include_boxed_image=False,
+                        timeout_sec=detect_timeout,
+                    ),
+                    timeout=detect_timeout,
+                )
+            except (asyncio.TimeoutError, TimeoutError):
+                log_action(
+                    "labeler_detect_timeout",
+                    f"rid={req_id}; serial={serial_i}; prefetch={prefetch}; fast={fast}",
+                    f"timeout_sec={detect_timeout:.1f}",
+                )
+                raise web.HTTPGatewayTimeout(text="Detect timed out")
             detect_ms = (time.perf_counter() - t_detect) * 1000.0
             boxed_jpeg = detect_result.boxed_jpeg or b""
             working_image_size = tuple(getattr(detect_result, "image_size", ()) or ())
@@ -5788,6 +5890,7 @@ async def post_detect(request: web.Request) -> web.Response:
                             image_bytes,
                             yolo_boxes,
                             passes=int(inline_sam_passes_requested),
+                            timeout_sec=sam_timeout,
                         ),
                         timeout=sam_timeout,
                     )
@@ -5807,7 +5910,7 @@ async def post_detect(request: web.Request) -> web.Response:
                             f"passes={int(inline_sam_passes_requested)}; timeout_sec={sam_timeout:.1f}"
                         ),
                     )
-                    if isinstance(e, asyncio.TimeoutError):
+                    if isinstance(e, (asyncio.TimeoutError, TimeoutError)):
                         raise web.HTTPGatewayTimeout(text="Detect SAM refine timed out")
                     raise web.HTTPServiceUnavailable(text="Detect SAM refine failed")
             elif not fast:
@@ -6049,10 +6152,17 @@ async def post_refine(request: web.Request) -> web.Response:
             await _refine_sem.acquire()
             acquired = True
 
+            refine_timeout = _REFINE_PREFETCH_TIMEOUT_SEC if prefetch else _REFINE_TIMEOUT_SEC
             try:
                 refine_result = await asyncio.wait_for(
-                    _run_labeler_cv(V.refine_boxes_with_diagnostics, image_bytes, boxes, passes=passes),
-                    timeout=(_REFINE_PREFETCH_TIMEOUT_SEC if prefetch else _REFINE_TIMEOUT_SEC),
+                    _run_labeler_cv(
+                        V.refine_boxes_with_diagnostics,
+                        image_bytes,
+                        boxes,
+                        passes=passes,
+                        timeout_sec=refine_timeout,
+                    ),
+                    timeout=refine_timeout,
                 )
                 refined = list(refine_result.boxes or [])
                 refined_polygons_abs = list(refine_result.polygons or [])
@@ -6065,10 +6175,10 @@ async def post_refine(request: web.Request) -> web.Response:
                     f"rid={req_id}; serial={serial_i}; prefetch={prefetch}; passes={passes}",
                     (
                         f"reason={error_kind}; msg={error_text}; boxes={len(boxes)}; "
-                        f"timeout_sec={(_REFINE_PREFETCH_TIMEOUT_SEC if prefetch else _REFINE_TIMEOUT_SEC):.1f}"
+                        f"timeout_sec={refine_timeout:.1f}"
                     ),
                 )
-                if isinstance(e, asyncio.TimeoutError):
+                if isinstance(e, (asyncio.TimeoutError, TimeoutError)):
                     raise web.HTTPGatewayTimeout(text="SAM refine timed out")
                 raise web.HTTPServiceUnavailable(text="SAM refine failed")
         finally:
@@ -6383,6 +6493,7 @@ async def post_identify(request: web.Request) -> web.Response:
                             if (not prefetch or trace_identify)
                             else None
                         ),
+                        timeout_sec=timeout_sec,
                     ),
                     timeout=timeout_sec,
                 )
@@ -6391,7 +6502,7 @@ async def post_identify(request: web.Request) -> web.Response:
                     _identify_prefetch_timeout_streak = max(0, int(_identify_prefetch_timeout_streak) - 1)
                     if _identify_prefetch_timeout_streak <= 0:
                         _identify_prefetch_backoff_until_mono = 0.0
-            except asyncio.TimeoutError:
+            except (asyncio.TimeoutError, TimeoutError):
                 if prefetch:
                     _identify_prefetch_timeout_streak = min(3, int(_identify_prefetch_timeout_streak) + 1)
                     backoff_sec = min(
@@ -6646,10 +6757,11 @@ async def post_manual_candidates(request: web.Request) -> web.Response:
                     query_ref_cat_limit=_MANUAL_QUERY_REF_CAT_LIMIT,
                     gallery_ref_search_pool=_MANUAL_QUERY_REF_SEARCH_POOL,
                     rerank=False,
+                    timeout_sec=_MANUAL_TIMEOUT_SEC,
                 ),
                 timeout=_MANUAL_TIMEOUT_SEC,
             )
-        except asyncio.TimeoutError:
+        except (asyncio.TimeoutError, TimeoutError):
             log_action("labeler_manual_candidates_timeout", f"serial={serial}", "manual_review")
             return _with_cors(web.Response(status=504, text="Manual candidates timed out"), request)
         except Exception as e:
@@ -6725,11 +6837,27 @@ def _apply_save_updates_sync(updates: List[Dict[str, Any]], actor_name: str) -> 
     return local_photos.update_metadata_annotations(updates, actor_name, refresh=False)
 
 
+def _evict_photo_crop_index_serials(serials: Optional[List[int]] = None) -> int:
+    """Remove only the specified serials from _photo_crop_index_cache."""
+    target_serials: Set[int] = set()
+    for item in serials or []:
+        try:
+            sn = int(item)
+        except Exception:
+            continue
+        if sn > 0:
+            target_serials.add(sn)
+    if not target_serials or not _photo_crop_index_cache:
+        return 0
+    stale_keys = [key for key in list(_photo_crop_index_cache.keys()) if int(key[0]) in target_serials]
+    for key in stale_keys:
+        _photo_crop_index_cache.pop(key, None)
+    return len(stale_keys)
+
+
 async def post_save(request: web.Request) -> web.Response:
     """Batch save annotations to the local metadata CSV."""
     try:
-        global _manual_metadata_ref_cache, _manual_metadata_ref_built_mono
-        global _photo_crop_index_cache, _photo_crop_index_built_mono
         data = await request.json()
         if not isinstance(data, dict):
             return _with_cors(web.Response(status=400, text="Invalid request"), request)
@@ -6757,19 +6885,14 @@ async def post_save(request: web.Request) -> web.Response:
             except Exception as e:
                 log_action("labeler_flag_incorrect_queue_drop_error", "error", f"{type(e).__name__}: {e!r}")
 
-    # Refresh local photo metadata cache in background to avoid blocking the event loop
-        # (gspread/requests is synchronous and can stall Discord heartbeats).
-        _kickoff_photo_metadata_cache_refresh("post_save")
-        _manual_metadata_ref_cache = {}
-        _manual_metadata_ref_built_mono = 0.0
-        _photo_crop_index_cache = {}
-        _photo_crop_index_built_mono = 0.0
-        #Saving happens constantly while labeling. Clearing every rendered ref
-        #crop each time forced the UI (which fetches ref crops 12 at a time) to
-        #re-render the whole gallery from disk after every save, so evict only
-        #the serials this save actually touched.
+        # Saving happens constantly while labeling. Evict only the serials this
+        # save touched from the crop index and rendered crop cache, and let the
+        # background metadata refresh mark the full reference caches stale once
+        # fresh rows have actually been loaded.
         saved_serials = [int(sn) for sn in save_outcome.get("saved_serials", [])]
+        _evict_photo_crop_index_serials(saved_serials)
         _drop_ref_crop_renders_for_serials(saved_serials)
+        _kickoff_photo_metadata_cache_refresh("post_save")
 
         saved_count = int(save_outcome.get("saved", len(saved_serials)) or 0)
         requested_count = int(save_outcome.get("requested", len(updates)) or 0)

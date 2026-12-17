@@ -65,8 +65,36 @@
     }
 
     //--- AUTH FLOW ---
-    //--- AUTH FLOW ---
+    const DISCORD_SDK_URL = "https://cdn.jsdelivr.net/npm/@discord/embedded-app-sdk@1.1.1/+esm";
+    const DISCORD_SDK_TIMEOUT_MS = 5000;
     let discordSdk = null;
+
+    async function loadDiscordSdk(timeoutMs = DISCORD_SDK_TIMEOUT_MS, importer = (url) => import(url)) {
+        if (window.Discord && window.Discord.DiscordSDK) {
+            return window.Discord.DiscordSDK;
+        }
+        let timeoutId = null;
+        const importPromise = Promise.resolve().then(() => importer(DISCORD_SDK_URL));
+        //Prevent unhandled rejection if the import fails after the timeout wins the race
+        importPromise.catch(() => {});
+        const timeoutPromise = new Promise((_, reject) => {
+            timeoutId = setTimeout(() => {
+                const err = new Error("Discord SDK timed out. Check your connection and reload.");
+                err.code = "DISCORD_SDK_TIMEOUT";
+                reject(err);
+            }, timeoutMs);
+        });
+        try {
+            const mod = await Promise.race([importPromise, timeoutPromise]);
+            if (!mod || !mod.DiscordSDK) {
+                throw new Error("Discord SDK module loaded without DiscordSDK export.");
+            }
+            window.Discord = { DiscordSDK: mod.DiscordSDK };
+            return mod.DiscordSDK;
+        } finally {
+            if (timeoutId !== null) clearTimeout(timeoutId);
+        }
+    }
 
     async function initAuth() {
         const urlParams = new URLSearchParams(window.location.search);
@@ -102,18 +130,28 @@
         if (isEmbedded) {
             document.body.classList.add('is-activity');
 
+            let DiscordSDK;
+            try {
+                DiscordSDK = await loadDiscordSdk();
+            } catch (e) {
+                console.error("Failed to load Discord SDK:", e);
+                const loadingEl = document.getElementById('loading');
+                if (loadingEl) {
+                    const isTimeout = e && e.code === 'DISCORD_SDK_TIMEOUT';
+                    const msg = isTimeout
+                        ? "Error: Discord SDK timed out. Check your connection and reload."
+                        : "Error: Failed to load Discord SDK. Check your connection and reload.";
+                    loadingEl.innerHTML = `<div>${msg}</div>`;
+                }
+                return;
+            }
+
             //Show the LEAVE button
             const leaveBtn = document.getElementById('leave-activity-btn');
             if (leaveBtn) leaveBtn.style.display = 'flex';
 
-            //Safety check for SDK
-            if (!window.Discord) {
-                document.getElementById('loading').innerHTML = "<div>Error: Discord SDK not loaded.</div>";
-                return;
-            }
-
             try {
-                discordSdk = new Discord.DiscordSDK(CLIENT_ID);
+                discordSdk = new DiscordSDK(CLIENT_ID);
                 await discordSdk.ready();
 
                 //Try "Silent" Auth first
@@ -595,15 +633,4 @@
         }
     }
 
-    if (window.Discord) {
-        initAuth();
-    } else {
-        //Wait for the module to load
-        window.addEventListener('discord-sdk-ready', () => initAuth());
-        //Safety timeout in case it never loads (e.g. strict firewall)
-        setTimeout(() => {
-            if (!window.Discord) {
-                document.getElementById('loading').innerHTML = "<div>Error: SDK Timed Out. Check connection.</div>";
-            }
-        }, 5000);
-    }
+    initAuth();

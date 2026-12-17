@@ -489,25 +489,27 @@ class ModalBackend(CVBackend):
 
         self._ensure_connected()
         try:
-            try:
-                mask_pngs = self._instance.sam_refine_crop.remote(
-                    crop_bytes, list(prompt_box), half=bool(settings.cv_half)
-                )
-            except Exception as e:
-                # A bot can briefly be newer than the deployed Modal class.
-                # Retry only when the old method rejects the new optional flag.
-                message = str(e).lower()
-                unsupported_half = "half" in message and any(
-                    marker in message
-                    for marker in ("unexpected keyword", "unexpected argument", "got an unexpected")
-                )
-                if not unsupported_half:
-                    raise
-                mask_pngs = self._instance.sam_refine_crop.remote(
-                    crop_bytes, list(prompt_box)
-                )
-        except Exception:
-            return np.zeros((0, 0, 0), dtype=bool)
+            mask_pngs = self._invoke(
+                "sam_refine_crop",
+                crop_bytes,
+                list(prompt_box),
+                half=bool(settings.cv_half),
+            )
+        except Exception as e:
+            # A bot can briefly be newer than the deployed Modal class.
+            # Retry only when the old method rejects the new optional flag.
+            message = str(e).lower()
+            unsupported_half = "half" in message and any(
+                marker in message
+                for marker in ("unexpected keyword", "unexpected argument", "got an unexpected")
+            )
+            if not unsupported_half:
+                raise
+            mask_pngs = self._invoke(
+                "sam_refine_crop",
+                crop_bytes,
+                list(prompt_box),
+            )
         if not mask_pngs:
             return np.zeros((0, 0, 0), dtype=bool)
         masks = []

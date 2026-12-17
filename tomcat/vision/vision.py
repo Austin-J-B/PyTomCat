@@ -3027,6 +3027,8 @@ def _sam_refine_one_box(
         _buf = io.BytesIO()
         crop_pil.save(_buf, format="JPEG", quality=92)
         masks_data = get_backend().sam_refine_crop(_buf.getvalue(), list(rel_prompt))
+    except TimeoutError:
+        raise
     except Exception as e:
         log_action("viz_sam_box_error", "error", str(e))
         return detector_box, {

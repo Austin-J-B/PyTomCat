@@ -326,8 +326,20 @@ function testLoaderCeilings() {
     // what a browser tab can hold, eviction stops running and the tab OOMs.
     check('full-photo cache cap stays small', num('IMAGE_PREFETCH_MAX') <= 256,
         String(num('IMAGE_PREFETCH_MAX')));
-    check('ref-crop cache cap stays bounded', num('REF_IMAGE_PREFETCH_MAX') <= 4000,
+    check('ref-crop cache cap stays bounded', num('REF_IMAGE_PREFETCH_MAX') <= 480,
         String(num('REF_IMAGE_PREFETCH_MAX')));
+    check('detect prefetch cache cap stays bounded', num('DETECT_PREFETCH_MAX') > 0 && num('DETECT_PREFETCH_MAX') <= 128,
+        String(num('DETECT_PREFETCH_MAX')));
+    check('pred cache cap stays bounded', num('PRED_CACHE_MAX') > 0 && num('PRED_CACHE_MAX') <= 256,
+        String(num('PRED_CACHE_MAX')));
+    check('sam mask image cache cap stays bounded', num('SAM_MASK_IMAGE_CACHE_MAX') > 0 && num('SAM_MASK_IMAGE_CACHE_MAX') <= 256,
+        String(num('SAM_MASK_IMAGE_CACHE_MAX')));
+    check('undo history cap stays bounded', num('HISTORY_MAX') > 0 && num('HISTORY_MAX') <= 100,
+        String(num('HISTORY_MAX')));
+    check('item context cache cap stays bounded', num('ITEM_CONTEXT_CACHE_MAX') > 0 && num('ITEM_CONTEXT_CACHE_MAX') <= 1000,
+        String(num('ITEM_CONTEXT_CACHE_MAX')));
+    check('item context attempted cap stays bounded', num('ITEM_CONTEXT_ATTEMPTED_MAX') > 0 && num('ITEM_CONTEXT_ATTEMPTED_MAX') <= 1000,
+        String(num('ITEM_CONTEXT_ATTEMPTED_MAX')));
     check('in-flight ref loads have a timeout', num('REF_IMAGE_LOAD_TIMEOUT_MS') > 0,
         String(num('REF_IMAGE_LOAD_TIMEOUT_MS')));
 
@@ -338,6 +350,368 @@ function testLoaderCeilings() {
         'no attempt ceiling in _scheduleRefImageRetry');
 }
 
+// --------------------------------------------------- cache caps & eviction
+function readConst(name) {
+    const m = SRC.match(new RegExp('const ' + name + ' = (\\d+);'));
+    if (!m) throw new Error('const not found in labeler.js: ' + name);
+    return Number(m[1]);
+}
+
+function testDetectAndPredCacheBounds() {
+    console.log('detectPrefetch and predCache bounds');
+    const DETECT_MAX = readConst('DETECT_PREFETCH_MAX');
+    const PRED_MAX = readConst('PRED_CACHE_MAX');
+
+    const detectPrefetch = new Map();
+    const detectExtraRefinedSerials = new Set();
+    const detectWarmFailures = new Map();
+    const detectPrefetchInFlight = new Set(['2']);
+    const detectWarmInFlight = new Set();
+    const detectRefineInFlight = new Set();
+    const detectAutoRefineInFlight = new Set();
+    const detectPrimeInFlight = new Set();
+
+    const predCache = new Map();
+    const prefetchInFlight = new Set(['2|b']);
+    const classifyWarmInFlight = new Set();
+    const classifyPrimeInFlight = new Set();
+    const classifyForegroundInFlight = new Map();
+
+    const api = new Function(
+        'DETECT_PREFETCH_MAX', 'PRED_CACHE_MAX',
+        'detectPrefetch', 'detectExtraRefinedSerials', 'detectWarmFailures',
+        'detectPrefetchInFlight', 'detectWarmInFlight', 'detectRefineInFlight',
+        'detectAutoRefineInFlight', 'detectPrimeInFlight',
+        'predCache', 'prefetchInFlight', 'classifyWarmInFlight',
+        'classifyPrimeInFlight', 'classifyForegroundInFlight',
+        'normalizeSamPolygons', 'normalizeSamMaskTiles', 'getPredCacheKey',
+        'let currentSerial = 1; let currentItem = { serial: 1, boxes: "b" };\n'
+        + extractFunction('_getDetectEntry') + '\n'
+        + extractFunction('_evictDetectPrefetchOverflow') + '\n'
+        + extractFunction('setDetectEntry') + '\n'
+        + extractFunction('_getPredCache') + '\n'
+        + extractFunction('_evictPredCacheOverflow') + '\n'
+        + extractFunction('_setPredCache') + '\n'
+        + 'return { setDetectEntry, getDetectEntry: _getDetectEntry, setPredCache: _setPredCache, getPredCache: _getPredCache };'
+    )(
+        DETECT_MAX, PRED_MAX,
+        detectPrefetch, detectExtraRefinedSerials, detectWarmFailures,
+        detectPrefetchInFlight, detectWarmInFlight, detectRefineInFlight,
+        detectAutoRefineInFlight, detectPrimeInFlight,
+        predCache, prefetchInFlight, classifyWarmInFlight,
+        classifyPrimeInFlight, classifyForegroundInFlight,
+        (v) => Array.isArray(v) ? v : [],
+        (v) => Array.isArray(v) ? v : [],
+        (item) => item ? `${item.serial}|${item.boxes}` : '',
+    );
+
+    let maxDetectSize = 0;
+    for (let i = 1; i <= DETECT_MAX + 30; i++) {
+        api.setDetectEntry(String(i), 'raw' + i, 'ref' + i, true, null, [], []);
+        if (i === DETECT_MAX) {
+            // Touch key 3 right before overflow so LRU keeps it over key 4.
+            api.getDetectEntry('3');
+        }
+        maxDetectSize = Math.max(maxDetectSize, detectPrefetch.size);
+    }
+    check('detectPrefetch never exceeds DETECT_PREFETCH_MAX',
+        maxDetectSize <= DETECT_MAX && detectPrefetch.size <= DETECT_MAX,
+        `max=${maxDetectSize} final=${detectPrefetch.size} cap=${DETECT_MAX}`);
+    check('detectPrefetch keeps active currentSerial', detectPrefetch.has('1'));
+    check('detectPrefetch keeps in-flight entry', detectPrefetch.has('2'));
+    check('detectPrefetch read refreshes recency', detectPrefetch.has('3') && !detectPrefetch.has('4'));
+
+    let maxPredSize = 0;
+    for (let i = 1; i <= PRED_MAX + 40; i++) {
+        api.setPredCache(`${i}|b`, [{ crop: i }]);
+        if (i === PRED_MAX) {
+            api.getPredCache('3|b');
+        }
+        maxPredSize = Math.max(maxPredSize, predCache.size);
+    }
+    check('predCache never exceeds PRED_CACHE_MAX',
+        maxPredSize <= PRED_MAX && predCache.size <= PRED_MAX,
+        `max=${maxPredSize} final=${predCache.size} cap=${PRED_MAX}`);
+    check('predCache keeps active currentItem key', predCache.has('1|b'));
+    check('predCache keeps in-flight entry', predCache.has('2|b'));
+    check('predCache read refreshes recency', predCache.has('3|b') && !predCache.has('4|b'));
+}
+
+function testItemContextCacheBounds() {
+    console.log('itemContextCache and itemContextFetchAttempted bounds');
+    const CTX_MAX = readConst('ITEM_CONTEXT_CACHE_MAX');
+    const ATT_MAX = readConst('ITEM_CONTEXT_ATTEMPTED_MAX');
+    const itemContextCache = new Map();
+    const itemContextInFlight = new Map([['2', Promise.resolve()]]);
+    const itemContextFetchAttempted = new Set();
+
+    const api = new Function(
+        'ITEM_CONTEXT_CACHE_MAX', 'ITEM_CONTEXT_ATTEMPTED_MAX',
+        'itemContextCache', 'itemContextInFlight', 'itemContextFetchAttempted',
+        'let currentSerial = 1;\n'
+        + extractFunction('_getItemContextCache') + '\n'
+        + extractFunction('_evictItemContextCacheOverflow') + '\n'
+        + extractFunction('_setItemContextCache') + '\n'
+        + extractFunction('_evictItemContextAttemptedOverflow') + '\n'
+        + extractFunction('_markItemContextFetchAttempted') + '\n'
+        + 'return { setCtx: _setItemContextCache, getCtx: _getItemContextCache, markAtt: _markItemContextFetchAttempted };'
+    )(CTX_MAX, ATT_MAX, itemContextCache, itemContextInFlight, itemContextFetchAttempted);
+
+    let maxCtx = 0;
+    for (let i = 1; i <= CTX_MAX + 80; i++) {
+        api.setCtx(String(i), { serial: i, author_display_name: 'u' + i });
+        maxCtx = Math.max(maxCtx, itemContextCache.size);
+    }
+    check('itemContextCache never exceeds cap',
+        maxCtx <= CTX_MAX && itemContextCache.size <= CTX_MAX,
+        `max=${maxCtx} final=${itemContextCache.size} cap=${CTX_MAX}`);
+    check('itemContextCache keeps active and in-flight serials',
+        itemContextCache.has('1') && itemContextCache.has('2'));
+
+    let maxAtt = 0;
+    for (let i = 1; i <= ATT_MAX + 80; i++) {
+        api.markAtt(String(i));
+        maxAtt = Math.max(maxAtt, itemContextFetchAttempted.size);
+    }
+    check('itemContextFetchAttempted never exceeds cap',
+        maxAtt <= ATT_MAX && itemContextFetchAttempted.size <= ATT_MAX,
+        `max=${maxAtt} final=${itemContextFetchAttempted.size} cap=${ATT_MAX}`);
+    check('itemContextFetchAttempted keeps active and in-flight serials',
+        itemContextFetchAttempted.has('1') && itemContextFetchAttempted.has('2'));
+}
+
+function testSamMaskImageCacheAndRefEviction() {
+    console.log('samMaskImageCache and refImagePrefetch handle cleanup');
+    const SAM_MAX = readConst('SAM_MASK_IMAGE_CACHE_MAX');
+    const REF_MAX = readConst('REF_IMAGE_PREFETCH_MAX');
+
+    class FakeImage {
+        constructor() {
+            this.decoding = '';
+            this.onload = null;
+            this.onerror = null;
+            this.src = '';
+        }
+    }
+
+    const samMaskImageCache = new Map();
+    const activePng = 'A'.repeat(2048) + '_active';
+    const currentSamMaskTiles = [{ png_b64: activePng }];
+    const createdSamImgs = [];
+    class TrackedImage extends FakeImage {
+        constructor() {
+            super();
+            createdSamImgs.push(this);
+        }
+    }
+
+    const samApi = new Function(
+        'SAM_MASK_IMAGE_CACHE_MAX', 'samMaskImageCache', 'currentSamMaskTiles', 'Image',
+        'let labelerActive = false; let labelerMode = "detect"; function drawCanvas() {}\n'
+        + extractFunction('_releaseImageHandle') + '\n'
+        + extractFunction('_samMaskImageKey') + '\n'
+        + extractFunction('_evictSamMaskImageOverflow') + '\n'
+        + extractFunction('_clearSamMaskImageCache') + '\n'
+        + extractFunction('getSamMaskImage') + '\n'
+        + 'return { getSamMaskImage, keyOf: _samMaskImageKey, clear: _clearSamMaskImageCache };'
+    )(SAM_MAX, samMaskImageCache, currentSamMaskTiles, TrackedImage);
+
+    const activeImg = samApi.getSamMaskImage({ png_b64: activePng });
+    const activeKey = samApi.keyOf(activePng);
+    check('samMaskImageCache uses compact fingerprint key rather than raw png_b64',
+        activeKey.length < 64 && samMaskImageCache.has(activeKey) && !samMaskImageCache.has(activePng),
+        `keyLen=${activeKey.length}`);
+
+    let maxSamSize = 0;
+    const evictedCandidates = [];
+    for (let i = 0; i < SAM_MAX + 30; i++) {
+        const img = samApi.getSamMaskImage({ png_b64: 'B'.repeat(1024) + '_' + i });
+        if (i < 10) evictedCandidates.push(img);
+        maxSamSize = Math.max(maxSamSize, samMaskImageCache.size);
+    }
+    check('samMaskImageCache never exceeds SAM_MASK_IMAGE_CACHE_MAX',
+        maxSamSize <= SAM_MAX && samMaskImageCache.size <= SAM_MAX,
+        `max=${maxSamSize} final=${samMaskImageCache.size} cap=${SAM_MAX}`);
+    check('samMaskImageCache preserves active tile image',
+        samMaskImageCache.get(activeKey) === activeImg);
+    check('evicted samMaskImageCache entries detach handlers and clear src',
+        evictedCandidates.every((img) => img.onload === null && img.onerror === null && img.src === ''));
+
+    // Test _evictRefImageOverflow clears img.src while keeping ready markers.
+    const refImagePrefetch = new Map();
+    const refImagePrefetchState = new Map();
+    const refImagePrefetchRetry = new Map();
+    const refImageFetchQueued = new Set();
+    const refEvictApi = new Function(
+        'REF_IMAGE_PREFETCH_MAX', 'REF_IMAGE_STATE_MAX',
+        'refImagePrefetch', 'refImagePrefetchState', 'refImagePrefetchRetry', 'refImageFetchQueued',
+        'Image', '_clearRefRetryTimer',
+        extractFunction('_releaseImageHandle') + '\n'
+        + extractFunction('_evictRefImageOverflow') + '\n'
+        + 'return _evictRefImageOverflow;'
+    )(REF_MAX, 20000, refImagePrefetch, refImagePrefetchState, refImagePrefetchRetry, refImageFetchQueued, FakeImage, () => {});
+
+    const refImgs = [];
+    for (let i = 0; i < REF_MAX + 25; i++) {
+        const key = 'ref_' + i;
+        const img = new FakeImage();
+        img.onload = () => {};
+        img.onerror = () => {};
+        img.src = 'https://example.test/' + key;
+        refImagePrefetch.set(key, img);
+        refImagePrefetchState.set(key, i === 0 ? 'loading' : 'ready');
+        refImgs.push({ key, img });
+    }
+    refEvictApi();
+    check('refImagePrefetch trims below REF_IMAGE_PREFETCH_MAX',
+        refImagePrefetch.size <= REF_MAX,
+        `size=${refImagePrefetch.size} cap=${REF_MAX}`);
+    check('refImagePrefetch skips loading entry', refImagePrefetch.has('ref_0'));
+    const evictedReady = refImgs.slice(1).filter(({ key }) => !refImagePrefetch.has(key));
+    check('evicted ref images detach handlers and clear src',
+        evictedReady.length > 0 && evictedReady.every(({ img }) => img.onload === null && img.onerror === null && img.src === ''));
+    check('evicted ready ref images keep ready state marker',
+        evictedReady.every(({ key }) => refImagePrefetchState.get(key) === 'ready'));
+}
+
+function testUndoHistoryBounds() {
+    console.log('undo history bounds and samMaskTiles pruning');
+    const HIST_MAX = readConst('HISTORY_MAX');
+    const MASK_KEEP = readConst('HISTORY_SAM_MASK_RETENTION');
+    const history = [];
+    const removedPending = [];
+    let pendingUndoRestore = null;
+
+    const api = new Function(
+        'HISTORY_MAX', 'HISTORY_SAM_MASK_RETENTION', 'history', 'removedPending',
+        'let saveInFlight = false; let labelerMode = "detect"; let currentSerial = 999; let queueIndex = 10;'
+        + 'let queue = Array.from({ length: 120 }, (_, i) => ({ serial: i + 1 }));'
+        + 'let modePositions = { detect: 10 };'
+        + 'let pendingUndoRestore = null; let lastRestored = null;'
+        + 'const pendingUpdates = { remove: (s) => removedPending.push(s) };'
+        + 'function setStatus() {} function releaseCurrentClaim() {} function updateInfo() {}'
+        + 'function loadCurrentItem() { lastRestored = pendingUndoRestore; pendingUndoRestore = null; }'
+        + 'function findQueueIndexBySerial(sn) { return queue.findIndex((q) => q.serial === sn); }\n'
+        + extractFunction('cloneSamMaskTiles') + '\n'
+        + extractFunction('_pushHistoryEntry') + '\n'
+        + extractFunction('undoLast') + '\n'
+        + 'return { push: _pushHistoryEntry, undoLast, getPendingRestore: () => lastRestored };'
+    )(HIST_MAX, MASK_KEEP, history, removedPending);
+
+    for (let i = 1; i <= HIST_MAX + 25; i++) {
+        api.push({
+            type: 'detect',
+            mode: 'detect',
+            serial: i,
+            queueIndex: i - 1,
+            boxes: [{ cx: 0.5, cy: 0.5, w: 0.2, h: 0.2 }],
+            samMaskTiles: [{ x1: 0, y1: 0, x2: 1, y2: 1, png_b64: 'mask_' + i }],
+        });
+    }
+    check('history length stays capped at HISTORY_MAX',
+        history.length === HIST_MAX,
+        `len=${history.length} cap=${HIST_MAX}`);
+    const recentSlice = history.slice(-MASK_KEEP);
+    const olderSlice = history.slice(0, history.length - MASK_KEEP);
+    check('newest detector entries retain samMaskTiles',
+        recentSlice.every((e) => Array.isArray(e.samMaskTiles) && e.samMaskTiles.length === 1));
+    check('older detector entries drop samMaskTiles while keeping boxes',
+        olderSlice.every((e) => !('samMaskTiles' in e) && Array.isArray(e.boxes) && e.boxes.length === 1));
+
+    // Undo newest entry (with mask tiles)
+    api.undoLast();
+    const recentRestore = api.getPendingRestore();
+    check('undoLast restores boxes and mask tiles for recent detector entry',
+        recentRestore && Array.isArray(recentRestore.boxes) && recentRestore.boxes.length === 1
+        && Array.isArray(recentRestore.samMaskTiles) && recentRestore.samMaskTiles.length === 1);
+
+    // Pop down to an older entry without samMaskTiles and undo it
+    while (history.length > 1) history.pop();
+    let threw = false;
+    try { api.undoLast(); } catch (e) { threw = true; }
+    const olderRestore = api.getPendingRestore();
+    check('undoLast restores boxes safely when older entry omits samMaskTiles',
+        !threw && olderRestore && Array.isArray(olderRestore.boxes) && olderRestore.boxes.length === 1
+        && Array.isArray(olderRestore.samMaskTiles) && olderRestore.samMaskTiles.length === 0);
+}
+
+function testTeardownAndResetCleanup() {
+    console.log('resetPredCache and teardownLabeler cleanup');
+    const history = [{ type: 'detect', serial: 1 }];
+    const samImg = { onload: () => {}, onerror: () => {}, src: 'data:image/png;base64,abc' };
+    const samMaskImageCache = new Map([['k1', samImg]]);
+    const itemContextCache = new Map([['1', { serial: 1 }]]);
+    const itemContextInFlight = new Map([['1', Promise.resolve()]]);
+    const itemContextFetchAttempted = new Set(['1']);
+    const detectPrefetch = new Map([['1', { raw: '0.5 0.5 0.1 0.1' }]]);
+    const predCache = new Map([['1|b', [{ crop: 0 }]]]);
+
+    const api = new Function(
+        'history', 'samMaskImageCache', 'itemContextCache', 'itemContextInFlight',
+        'itemContextFetchAttempted', 'detectPrefetch', 'predCache',
+        'let labelerActive = true; let labelerRequestController = { abort() {} };'
+        + 'let loadCurrentItemModeToken = 0; let imageLoadToken = 0; let activeImageLoadToken = 0;'
+        + 'let isPanning = false; let panMoved = false; let suppressClick = false;'
+        + 'let manualSearchDebounceTimer = null; let classifierWarmDisplayPct = 0;'
+        + 'let classifierWarmItemKey = ""; let classifierWarmStartedAt = 0;'
+        + 'let queueAdvanceStartedAt = 0; let queueAdvanceFromSerial = null;'
+        + 'let loadPredictionsBusy = false; let loadPredictionsQueuedForce = false;'
+        + 'let incorrectFlagMode = false; let flagRequestsInFlight = new Set();'
+        + 'let containerEl = null; let detectWarmInFlight = new Set();'
+        + 'let classifyWarmInFlight = new Set(); let classifyPrimeInFlight = new Set();'
+        + 'let classifyForegroundInFlight = new Map(); let classifyRefRefreshTs = new Map();'
+        + 'let classifyRefRefreshInFlight = new Map(); let classifyNextCropPrefetchTs = new Map();'
+        + 'let classifyPrefetchFailures = new Map(); let detectQueue = [1]; let classifyQueue = [1];'
+        + 'let manualQueue = [1]; let detectQueueTotal = 1; let classifyQueueTotal = 1;'
+        + 'let manualQueueTotal = 1; let queue = [1]; let queueTotal = 1;'
+        + 'let initialDetectWarmDone = true; let initialClassifyWarmDone = true;'
+        + 'let predCacheEpoch = 0; let prefetchInFlight = new Set(); let prefetchRunning = false;'
+        + 'let prefetchRequested = false; let imagePrefetch = new Map(); let imagePrefetchState = new Map();'
+        + 'let imagePrefetchQueue = []; let imagePrefetchQueued = new Set(); let imagePrefetchWorkerRunning = false;'
+        + 'let cachedImagePathByIntent = new Map(); let cachedImagePathLatest = new Map();'
+        + 'let cachedImagePathProbeInFlight = new Set(); let cachedImagePathProbeTs = new Map();'
+        + 'let imagePrefetchRetryTimers = new Map(); let refImagePrefetch = new Map();'
+        + 'let refImagePrefetchState = new Map(); let refImagePrefetchRetry = new Map();'
+        + 'let refImagesLoadingCount = 0; let refImageLoadingOrder = []; let refImageLoadingPriority = new Map();'
+        + 'let refImagePreempted = new Set(); let refImageRetryTimers = new Map(); let refRenderRefreshTimer = null;'
+        + 'let renderedRefSources = new Map(); let renderedRefListKind = ""; let detectPrefetchEpoch = 0;'
+        + 'let detectWarmFailures = new Map(); let detectPrefetchInFlight = new Set();'
+        + 'let detectPrefetchRunning = false; let detectPrefetchRequested = false;'
+        + 'let detectRefineInFlight = new Set(); let detectAutoRefineInFlight = new Set();'
+        + 'let detectPrimeInFlight = new Set(); let detectExtraRefinedSerials = new Set();'
+        + 'let manualCandidates = []; let manualReviewIndices = []; let manualReviewCursor = 0;'
+        + 'let manualCandidatesKey = ""; let manualCandidateCache = new Map();'
+        + 'let manualPrefetchInFlight = new Set(); let manualPrefetchRunning = false;'
+        + 'let manualPrefetchRequested = false; let pendingUndoRestore = null;'
+        + 'let prefetchedClaims = new Map(); let currentSamMaskTiles = [{ png_b64: "abc" }];'
+        + 'function _maybeReportRenderPerf() {} function releaseCurrentClaim() {} function stopMovementLoop() {}'
+        + 'function stopRetrainStatusPoll() {} function stopWarmLoop() {} function togglePrefetchTimer() {}'
+        + 'function resetAutoSkipStreak() {} function updateFlagButtonState() {} function setWarmOverlay() {}'
+        + 'function _refQueueReset() {} function _cancelClassifyItemLoadOverlayWait() {}\n'
+        + extractFunction('_releaseImageHandle') + '\n'
+        + extractFunction('_clearSamMaskImageCache') + '\n'
+        + extractFunction('resetPredCache') + '\n'
+        + extractFunction('teardownLabeler') + '\n'
+        + 'return { resetPredCache, teardownLabeler };'
+    )(history, samMaskImageCache, itemContextCache, itemContextInFlight, itemContextFetchAttempted, detectPrefetch, predCache);
+
+    api.teardownLabeler();
+    check('teardownLabeler empties history', history.length === 0);
+    check('teardownLabeler clears samMaskImageCache and releases Image handles',
+        samMaskImageCache.size === 0 && samImg.onload === null && samImg.onerror === null && samImg.src === '');
+    check('teardownLabeler clears itemContextCache and itemContextFetchAttempted',
+        itemContextCache.size === 0 && itemContextInFlight.size === 0 && itemContextFetchAttempted.size === 0);
+    check('teardownLabeler clears detectPrefetch and predCache',
+        detectPrefetch.size === 0 && predCache.size === 0);
+
+    // Also verify resetPredCache clears samMaskImageCache directly.
+    const samImg2 = { onload: () => {}, onerror: () => {}, src: 'data:image/png;base64,xyz' };
+    samMaskImageCache.set('k2', samImg2);
+    api.resetPredCache();
+    check('resetPredCache clears samMaskImageCache and releases Image handles',
+        samMaskImageCache.size === 0 && samImg2.onload === null && samImg2.onerror === null && samImg2.src === '');
+}
+
 console.log('labeler render/loader regression tests\n');
 testRefFetchQueue();
 testRefSourceChoice();
@@ -345,6 +719,11 @@ testIncrementalPatcher();
 testCatIdPrefix();
 testRenderPerfAccounting();
 testLoaderCeilings();
+testDetectAndPredCacheBounds();
+testItemContextCacheBounds();
+testSamMaskImageCacheAndRefEviction();
+testUndoHistoryBounds();
+testTeardownAndResetCleanup();
 
 if (FAILURES.length) {
     console.log('\n%d FAILED: %s', FAILURES.length, FAILURES.join(', '));

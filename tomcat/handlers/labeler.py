@@ -5906,7 +5906,7 @@ async def post_detect(request: web.Request) -> web.Response:
                         image_bytes,
                         passes=int(inline_sam_passes_requested),
                         include_boxed_image=False,
-                        detect_timeout_sec=detect_timeout,
+                        detect_deadline=time.monotonic() + detect_timeout,
                         sam_timeout_sec=sam_timeout,
                         on_detect_done=lambda: loop.call_soon_threadsafe(detect_done.set),
                         cancel_event=cancel_event,

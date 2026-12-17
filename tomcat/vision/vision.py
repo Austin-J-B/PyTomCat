@@ -1334,6 +1334,7 @@ def _budgeted_rgb_image(
     *,
     enforce_max_dim: bool = True,
     include_numpy_copy: bool = False,
+    crop_boxes=None,
 ) -> Iterator[Image.Image]:
     """Reserve decoded-image memory from image_budget.BUDGET, open RGB frame, and close on exit."""
     from ..services import image_budget
@@ -1341,10 +1342,27 @@ def _budgeted_rgb_image(
     try:
         with Image.open(io.BytesIO(image_bytes)) as probe:
             src_w, src_h = probe.size
+            can_draft = probe.format == "JPEG"
     except Exception:
         src_w, src_h = 0, 0
+        can_draft = False
     max_edge = int(getattr(settings, "cv_max_image_dim", 0) or 0)
-    cost = image_budget.estimate_decode_bytes(src_w, src_h, max_edge=max_edge)
+    cost = image_budget.estimate_decode_bytes(src_w, src_h, max_edge=max_edge if can_draft else 0)
+    # Admit the frame and all padded crops together, before allocating pixels.
+    # Allow rounding at both edges and either EXIF orientation.
+    if crop_boxes:
+        width, height = _max_dim_target(src_w, src_h, max_edge) or (src_w, src_h)
+        scale = 1 + 2 * max(0.0, float(settings.cv_pad_pct))
+        for box in crop_boxes:
+            try:
+                _, _, bw, bh = map(float, box)
+            except (ValueError, TypeError):
+                continue
+            if bw > 0 and bh > 0:
+                cost += max(image_budget.estimate_decode_bytes(
+                    math.ceil(min(1.0, bw * scale) * w) + 2,
+                    math.ceil(min(1.0, bh * scale) * h) + 2,
+                ) for w, h in ((width, height), (height, width)))
     if include_numpy_copy:
         #Account for both the PIL frame and the full RGB numpy array copy in one
         #reservation so concurrent workers cannot deadlock waiting on a second reserve().
@@ -1703,7 +1721,7 @@ def identify_boxes(
 
     tile_crops: List[Image.Image] = []
     valid_boxes: List[Tuple[int, int, int, int]] = []
-    with _budgeted_rgb_image(image_bytes) as img:
+    with _budgeted_rgb_image(image_bytes, crop_boxes=boxes) as img:
         preprocess_ms = (time.perf_counter() - t0_total) * 1000.0
         img_w, img_h = img.size
         tile_prep_t0 = time.perf_counter()
@@ -1720,22 +1738,20 @@ def identify_boxes(
             x2 = (cx + w / 2) * img_w
             y2 = (cy + h / 2) * img_h
             cx1, cy1, cx2, cy2 = _expand_box(x1, y1, x2, y2, settings.cv_pad_pct, img_w, img_h)
-            tile_crops.append(img.crop((cx1, cy1, cx2, cy2)).copy())
+            tile_crops.append(img.crop((cx1, cy1, cx2, cy2)))
             valid_boxes.append((int(cx1), int(cy1), int(cx2), int(cy2)))
+        # Transfer accounting while the combined reservation is still held.
+        # Never wait on space occupied by this same batch.
+        for tile in tile_crops:
+            image_budget.BUDGET.hold_for(
+                tile, image_budget.estimate_decode_bytes(*tile.size), wait=False
+            )
         tile_prep_ms = (time.perf_counter() - tile_prep_t0) * 1000.0
 
     if not tile_crops:
         return IdentifyResult(boxed_jpeg=b"", results=[])
 
     try:
-        for crop in tile_crops:
-            try:
-                image_budget.BUDGET.hold_for(
-                    crop, image_budget.estimate_decode_bytes(*crop.size)
-                )
-            except Exception:
-                pass
-
         embed_t0 = time.perf_counter()
         from .backend import get_backend
         query_embs = _as_embeddings(get_backend().embed_crops(tile_crops))
@@ -3347,7 +3363,7 @@ def detect_and_refine_with_diagnostics(
     *,
     passes: int = 1,
     include_boxed_image: bool = False,
-    detect_timeout_sec: Optional[float] = None,
+    detect_deadline: Optional[float] = None,
     sam_timeout_sec: Optional[float] = None,
     on_detect_done: Optional[Callable[[], None]] = None,
     cancel_event: Optional[threading.Event] = None,
@@ -3360,8 +3376,8 @@ def detect_and_refine_with_diagnostics(
         image_size = (int(img.size[0]), int(img.size[1]))
         t_detect = time.perf_counter()
         detect_ctx = (
-            remote_call_deadline(time.monotonic() + max(0.0, float(detect_timeout_sec)))
-            if detect_timeout_sec is not None
+            remote_call_deadline(detect_deadline)
+            if detect_deadline is not None
             else contextlib.nullcontext()
         )
         with detect_ctx:
@@ -3406,11 +3422,12 @@ def detect_and_refine_with_diagnostics(
                 refine=None,
             )
 
+        sam_started = time.monotonic()
         t_sam = time.perf_counter()
         img_array = np.array(img)
         try:
             sam_ctx = (
-                remote_call_deadline(time.monotonic() + max(0.0, float(sam_timeout_sec)))
+                remote_call_deadline(sam_started + max(0.0, float(sam_timeout_sec)))
                 if sam_timeout_sec is not None
                 else contextlib.nullcontext()
             )

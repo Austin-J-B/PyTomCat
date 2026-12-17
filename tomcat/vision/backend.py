@@ -76,6 +76,9 @@ def _can_passthrough_jpeg(
         with Image.open(io.BytesIO(raw_bytes)) as probe:
             if (probe.format or "").upper() != "JPEG":
                 return False
+            # Never forward embedded photo location or author metadata.
+            if probe.mode != "RGB" or any(tag != "APP0" for tag, _ in probe.applist):
+                return False
             if V._has_exif_orientation(probe):
                 return False
             w, h = int(probe.size[0]), int(probe.size[1])

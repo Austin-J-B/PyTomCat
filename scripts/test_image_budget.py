@@ -384,11 +384,18 @@ def test_full_frame_released_before_embed_crops():
                 jpeg_bytes, [(0.5, 0.5, 0.1, 0.1)],
                 rerank=False, include_ref_thumbs=False, refs_per=0,
             )),
+            ("multi_crop", lambda: V.identify_boxes(
+                jpeg_bytes, [(0.4, 0.4, 0.1, 0.1), (0.6, 0.6, 0.1, 0.1)],
+                rerank=False, include_ref_thumbs=False, refs_per=0,
+            )),
             ("_embed_query_from_box", lambda: V._embed_query_from_box(
                 jpeg_bytes, (0.5, 0.5, 0.1, 0.1),
             )),
         ):
             budget = IB.ImageMemoryBudget(budget_bytes=64 * MB)
+            if label == "multi_crop":
+                # A batch larger than the budget must be admitted as one unit.
+                budget._budget = 1
             opened = []
             observed = {}
 
@@ -413,6 +420,9 @@ def test_full_frame_released_before_embed_crops():
                     mock.patch.object(V, "_ensure_gallery", lambda: None):
                 runner()
 
+            if label == "multi_crop":
+                check("batch has two crops without nested waits",
+                      observed["crop_count"] == 2 and budget._waits == 0, str(observed))
             check(f"{label}: full-frame PIL image closed before embed_crops",
                   observed.get("frame_closed") is True, str(observed))
             check(f"{label}: full-frame reservation released and crop budget held during embed_crops",
@@ -573,6 +583,14 @@ def test_modal_detect_raw_bytes_passthrough():
         check("plain upright JPEG passes original bytes without re-encoding",
               len(captured) == 1 and captured[0] == plain_jpeg and len(dets) == 1,
               f"same={captured[0] == plain_jpeg if captured else None}")
+
+        metadata = Image.Exif()
+        metadata[315] = "private author"
+        tagged = _make_test_image(120, 80, exif=metadata)
+        with V._open_rgb_image(io.BytesIO(tagged)) as upright:
+            backend.detect(upright, raw_bytes=tagged)
+        with Image.open(io.BytesIO(captured[-1])) as sent:
+            check("upright JPEG metadata is stripped", 315 not in sent.getexif(), str(sent.getexif()))
 
         #2. EXIF-rotated JPEG -> re-encodes normalized pixels.
         exif = Image.Exif()

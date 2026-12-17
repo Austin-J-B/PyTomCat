@@ -673,6 +673,8 @@ def test_labeler_cv_endpoints_return_504_and_release_semaphores() -> None:
             name = getattr(fn, "__name__", str(fn))
             passed_timeouts.append((name, timeout_sec))
             if name == "detect_and_refine_with_diagnostics":
+                check("combined call has a SAM budget", kwargs["sam_timeout_sec"] > 0)
+                check("combined call has a detector deadline", kwargs["detect_deadline"] > 0)
                 on_detect_done = kwargs.get("on_detect_done")
                 if callable(on_detect_done):
                     on_detect_done()

@@ -672,6 +672,16 @@ def test_labeler_cv_endpoints_return_504_and_release_semaphores() -> None:
         async def run_cv_detect_ok_sam_timeout(fn, *args, timeout_sec=None, **kwargs):
             name = getattr(fn, "__name__", str(fn))
             passed_timeouts.append((name, timeout_sec))
+            if name == "detect_and_refine_with_diagnostics":
+                check("combined call has a SAM budget", kwargs["sam_timeout_sec"] > 0)
+                check("combined call has a detector deadline", kwargs["detect_deadline"] > 0)
+                on_detect_done = kwargs.get("on_detect_done")
+                if callable(on_detect_done):
+                    on_detect_done()
+                raise labeler.V.InlineSamRefineError(
+                    TimeoutError("synthetic sam budget exhausted"),
+                    timed_out=True,
+                )
             if name == "detect":
                 return SimpleNamespace(
                     boxed_jpeg=b"",
@@ -734,7 +744,7 @@ def test_labeler_cv_endpoints_return_504_and_release_semaphores() -> None:
                       labeler._detect_sem._value == detect_sem_before)
 
             check("all endpoint CV calls passed explicit timeout_sec",
-                  all(t is not None and float(t) > 0 for _name, t in passed_timeouts) and len(passed_timeouts) == 6,
+                  all(t is not None and float(t) > 0 for _name, t in passed_timeouts) and len(passed_timeouts) == 5,
                   f"passed={passed_timeouts!r}")
         finally:
             labeler._identify_prefetch_timeout_streak = orig_streak

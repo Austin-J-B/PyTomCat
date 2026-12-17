@@ -117,15 +117,21 @@
     const MANUAL_DISPLAY_PREFETCH_MAX_CANDIDATES = 18;
     const MANUAL_DISPLAY_PREFETCH_MAX_REFS = 3;
     const UI_DIAG_MIN_INTERVAL_MS = 1500;
-    //Retained-Image caps. These bound resident decoded-bitmap memory, which is
-    //what actually kills the tab: a full photo is multiple MB decoded and a ref
-    //crop is ~480x480. The old caps (12000 / 2000) were far past the point where
-    //the renderer OOMs, so eviction never ran and a long session grew without
-    //bound. Evicting a 'ready' entry only drops our Image handle - the bytes stay
-    //in the browser's HTTP cache, so a re-render is cheap.
-    const REF_IMAGE_PREFETCH_MAX = 2400;
+    //Retained-Image and session cache caps. These bound resident decoded-bitmap
+    //and payload memory, which is what actually kills the tab in long sessions:
+    //a full photo is multiple MB decoded and a ref crop is ~480x480. Evicting a
+    //'ready' ref entry only drops our Image handle - the bytes stay in the
+    //browser's HTTP cache, so a re-render is cheap.
+    const REF_IMAGE_PREFETCH_MAX = 480;
     const REF_IMAGE_STATE_MAX = 20000;
     const IMAGE_PREFETCH_MAX = 64;
+    const DETECT_PREFETCH_MAX = 64;
+    const PRED_CACHE_MAX = 120;
+    const HISTORY_MAX = 50;
+    const HISTORY_SAM_MASK_RETENTION = 10;
+    const SAM_MASK_IMAGE_CACHE_MAX = 128;
+    const ITEM_CONTEXT_CACHE_MAX = 500;
+    const ITEM_CONTEXT_ATTEMPTED_MAX = 500;
     //Hard ceiling on how long a single <img> load may sit in a concurrency slot.
     //Without it a socket that never completes pins the slot forever and the whole
     //ref queue stalls, which presents as a permanently frozen sidebar.
@@ -1074,15 +1080,67 @@
         return target;
     }
 
+    function _getItemContextCache(key) {
+        const k = String(key || '');
+        if (!k || !itemContextCache.has(k)) return undefined;
+        const val = itemContextCache.get(k);
+        itemContextCache.delete(k);
+        itemContextCache.set(k, val);
+        return val;
+    }
+
+    function _evictItemContextCacheOverflow() {
+        if (itemContextCache.size <= ITEM_CONTEXT_CACHE_MAX) return;
+        const keepKey = currentSerial != null ? String(currentSerial) : '';
+        let overflow = itemContextCache.size - Math.floor(ITEM_CONTEXT_CACHE_MAX * 0.85);
+        for (const evictKey of itemContextCache.keys()) {
+            if (overflow <= 0) break;
+            if (evictKey === keepKey) continue;
+            if (itemContextInFlight.has(evictKey)) continue;
+            itemContextCache.delete(evictKey);
+            overflow -= 1;
+        }
+    }
+
+    function _setItemContextCache(key, value) {
+        const k = String(key || '');
+        if (!k || !value) return;
+        itemContextCache.delete(k);
+        itemContextCache.set(k, value);
+        _evictItemContextCacheOverflow();
+    }
+
+    function _evictItemContextAttemptedOverflow() {
+        if (itemContextFetchAttempted.size <= ITEM_CONTEXT_ATTEMPTED_MAX) return;
+        const keepKey = currentSerial != null ? String(currentSerial) : '';
+        let overflow = itemContextFetchAttempted.size - Math.floor(ITEM_CONTEXT_ATTEMPTED_MAX * 0.85);
+        for (const evictKey of itemContextFetchAttempted.keys()) {
+            if (overflow <= 0) break;
+            if (evictKey === keepKey) continue;
+            if (itemContextInFlight.has(evictKey)) continue;
+            itemContextFetchAttempted.delete(evictKey);
+            overflow -= 1;
+        }
+    }
+
+    function _markItemContextFetchAttempted(key) {
+        const k = String(key || '');
+        if (!k) return;
+        itemContextFetchAttempted.delete(k);
+        itemContextFetchAttempted.add(k);
+        _evictItemContextAttemptedOverflow();
+    }
+
     function seedItemContextCacheFromItems(items) {
         if (!Array.isArray(items)) return;
         items.forEach((item) => {
             const ctx = normalizeItemContext(item, item?.serial);
             if (!ctx) return;
             const key = String(ctx.serial);
-            const existing = itemContextCache.get(key) || {};
-            itemContextCache.set(key, { ...existing, ...ctx });
-            mergeItemContext(item, itemContextCache.get(key));
+            const existing = _getItemContextCache(key) || {};
+            const merged = { ...existing, ...ctx };
+            _setItemContextCache(key, merged);
+            mergeItemContext(item, merged);
         });
     }
 
@@ -1090,8 +1148,8 @@
         const sn = Number.parseInt(String(serial || ''), 10);
         if (!Number.isInteger(sn) || sn <= 0 || !ctx) return;
         const key = String(sn);
-        const merged = { ...(itemContextCache.get(key) || {}), ...ctx, serial: sn };
-        itemContextCache.set(key, merged);
+        const merged = { ...(_getItemContextCache(key) || {}), ...ctx, serial: sn };
+        _setItemContextCache(key, merged);
         [detectQueue, classifyQueue, manualQueue].forEach((items) => {
             if (!Array.isArray(items)) return;
             items.forEach((item) => {
@@ -1167,9 +1225,9 @@
             try {
                 const data = await apiGet(`/api/labeler/context/${sn}${suffix}`);
                 const ctx = normalizeItemContext(data, sn) || { serial: sn, has_context: !!data?.has_context };
-                itemContextFetchAttempted.add(key);
+                _markItemContextFetchAttempted(key);
                 applyItemContextToKnownItems(sn, ctx);
-                return itemContextCache.get(key) || ctx;
+                return _getItemContextCache(key) || ctx;
             } finally {
                 itemContextInFlight.delete(key);
             }
@@ -1182,7 +1240,7 @@
         const sn = Number.parseInt(String(item?.serial || ''), 10);
         if (!Number.isInteger(sn) || sn <= 0) return;
         const key = String(sn);
-        const cached = itemContextCache.get(key);
+        const cached = _getItemContextCache(key);
         if (cached) {
             mergeItemContext(item, cached);
         }
@@ -2205,6 +2263,74 @@
         return (now - ts) < cooldown;
     }
 
+    function _getDetectEntry(key) {
+        const k = String(key || '');
+        if (!k || !detectPrefetch.has(k)) return undefined;
+        const entry = detectPrefetch.get(k);
+        detectPrefetch.delete(k);
+        detectPrefetch.set(k, entry);
+        return entry;
+    }
+
+    function _evictDetectPrefetchOverflow() {
+        if (detectPrefetch.size <= DETECT_PREFETCH_MAX) return;
+        const keepKey = currentSerial != null ? String(currentSerial) : '';
+        let overflow = detectPrefetch.size - Math.floor(DETECT_PREFETCH_MAX * 0.85);
+        for (const evictKey of detectPrefetch.keys()) {
+            if (overflow <= 0) break;
+            if (evictKey === keepKey) continue;
+            if (
+                detectPrefetchInFlight.has(evictKey)
+                || detectWarmInFlight.has(evictKey)
+                || detectRefineInFlight.has(evictKey)
+                || detectAutoRefineInFlight.has(evictKey)
+                || detectPrimeInFlight.has(evictKey)
+            ) {
+                continue;
+            }
+            detectPrefetch.delete(evictKey);
+            detectExtraRefinedSerials.delete(evictKey);
+            overflow -= 1;
+        }
+    }
+
+    function _getPredCache(key) {
+        const k = String(key || '');
+        if (!k || !predCache.has(k)) return undefined;
+        const val = predCache.get(k);
+        predCache.delete(k);
+        predCache.set(k, val);
+        return val;
+    }
+
+    function _evictPredCacheOverflow() {
+        if (predCache.size <= PRED_CACHE_MAX) return;
+        const keepKey = currentItem ? getPredCacheKey(currentItem) : '';
+        let overflow = predCache.size - Math.floor(PRED_CACHE_MAX * 0.85);
+        for (const evictKey of predCache.keys()) {
+            if (overflow <= 0) break;
+            if (evictKey === keepKey) continue;
+            if (
+                prefetchInFlight.has(evictKey)
+                || classifyWarmInFlight.has(evictKey)
+                || classifyPrimeInFlight.has(evictKey)
+                || classifyForegroundInFlight.has(evictKey)
+            ) {
+                continue;
+            }
+            predCache.delete(evictKey);
+            overflow -= 1;
+        }
+    }
+
+    function _setPredCache(key, value) {
+        const k = String(key || '');
+        if (!k) return;
+        predCache.delete(k);
+        predCache.set(k, value);
+        _evictPredCacheOverflow();
+    }
+
     function setDetectEntry(key, raw = '', refined = '', ready = false, meta = null, samOverlay = null, samMaskTiles = null) {
         const k = String(key || '');
         const nextRaw = String(raw || '');
@@ -2222,6 +2348,7 @@
         const nextMaskTiles = (samMaskTiles === null)
             ? prevMaskTiles
             : normalizeSamMaskTiles(samMaskTiles);
+        detectPrefetch.delete(k);
         detectPrefetch.set(k, {
             raw: nextRaw,
             refined: nextRefined,
@@ -2230,6 +2357,7 @@
             samOverlay: nextOverlay,
             samMaskTiles: nextMaskTiles,
         });
+        _evictDetectPrefetchOverflow();
         if (
             !prev
             || String(prev.raw || '') !== nextRaw
@@ -2267,7 +2395,7 @@
     function isDetectItemWarmReady(item) {
         const key = String(item?.serial || '');
         if (!key) return false;
-        const entry = detectPrefetch.get(key);
+        const entry = _getDetectEntry(key);
         if (!isDetectEntryReady(entry)) return false;
         const boxes = parseYoloBoxes(String(entry?.refined || entry?.raw || ''));
         return boxes.length === 0 || detectExtraRefinedSerials.has(key);
@@ -2276,7 +2404,7 @@
     function _classifyItemWarmReady(item) {
         const key = getPredCacheKey(item);
         if (!key) return false;
-        const rows = predCache.get(key);
+        const rows = _getPredCache(key);
         if (!Array.isArray(rows) || !rows.length) return false;
         const idx = _targetCropIdxForItem(item);
         return _predictionHasOptionsForCrop(rows, idx);
@@ -2285,7 +2413,7 @@
     function _classifyItemRefsReady(item) {
         const key = getPredCacheKey(item);
         if (!key) return false;
-        const rows = predCache.get(key);
+        const rows = _getPredCache(key);
         if (!Array.isArray(rows) || !rows.length) return false;
         const idx = _targetCropIdxForItem(item);
         return _predictionLoadedRefsAtTargetForCrop(rows, idx);
@@ -2402,7 +2530,7 @@
                 const focusKey = getPredFocusCacheKey(currentItem, cropIdx);
                 if (!focusKey) return;
 
-                const existingRows = predCache.get(requestKey) || currentPredictions || [];
+                const existingRows = _getPredCache(requestKey) || currentPredictions || [];
                 if (_predictionRefsAtTargetForCrop(existingRows, cropIdx)) {
                     prefetchDisplayRefsForCrop(existingRows, cropIdx, priority);
                     return;
@@ -2424,9 +2552,9 @@
                             focusCropIdx: cropIdx,
                         },
                     );
-                    const latestRows = predCache.get(requestKey) || existingRows;
+                    const latestRows = _getPredCache(requestKey) || existingRows;
                     const mergedPreds = mergePredictionResults(latestRows, retry?.results || [], cropIdx);
-                    predCache.set(requestKey, mergedPreds);
+                    _setPredCache(requestKey, mergedPreds);
                     prefetchDisplayRefsForCrop(mergedPreds, cropIdx, priority);
                     if (
                         requestSerial === Number(currentSerial || 0)
@@ -3087,7 +3215,7 @@
                     currentBoxes = [];
                     currentSamMaskTiles = [];
                     if (labelerMode === 'detect') {
-                        const cachedDet = detectPrefetch.get(String(currentSerial));
+                        const cachedDet = _getDetectEntry(String(currentSerial));
                         if (isDetectItemWarmReady({ serial: currentSerial })) {
                             currentBoxes = parseYoloBoxes(cachedDet?.refined || cachedDet?.raw || '');
                             currentSamMaskTiles = cloneSamMaskTiles(cachedDet?.samMaskTiles || []);
@@ -3142,7 +3270,7 @@
                 if (labelerMode === 'classify' && currentBoxes.length) {
                     const firstUnlabeled = currentLabels.findIndex(lbl => !lbl || !lbl.trim());
                     if (firstUnlabeled >= 0) currentCropIdx = firstUnlabeled;
-                    const cached = predCache.get(getPredCacheKey(currentItem));
+                    const cached = _getPredCache(getPredCacheKey(currentItem));
                     if (cached) {
                         currentPredictions = cached;
                         prefetchDisplayRefsForCrop(currentPredictions, currentCropIdx, 'high');
@@ -3376,6 +3504,7 @@
         renderedRefListKind = '';
         detectPrefetchEpoch += 1;
         detectPrefetch.clear();
+        _clearSamMaskImageCache();
         detectWarmFailures.clear();
         detectPrefetchInFlight.clear();
         detectPrefetchRunning = false;
@@ -3731,13 +3860,64 @@
         });
     }
 
+    function _releaseImageHandle(img) {
+        if (!img) return;
+        img.onload = null;
+        img.onerror = null;
+        try { img.src = ''; } catch (e) { /* best effort */ }
+    }
+
+    function _samMaskImageKey(png) {
+        const str = String(png || '');
+        if (!str) return '';
+        let h1 = 0x811c9dc5;
+        let h2 = 0x01000193;
+        for (let i = 0; i < str.length; i++) {
+            const c = str.charCodeAt(i);
+            h1 = Math.imul(h1 ^ c, 0x01000193);
+            h2 = Math.imul(h2 ^ ((c + i) & 0xff), 0x85ebca6b);
+        }
+        return `${str.length}:${(h1 >>> 0).toString(36)}:${(h2 >>> 0).toString(36)}`;
+    }
+
+    function _evictSamMaskImageOverflow() {
+        if (samMaskImageCache.size <= SAM_MASK_IMAGE_CACHE_MAX) return;
+        const keepKeys = new Set();
+        if (Array.isArray(currentSamMaskTiles)) {
+            for (const tile of currentSamMaskTiles) {
+                const p = String(tile?.png_b64 || '').trim();
+                if (p) keepKeys.add(_samMaskImageKey(p));
+            }
+        }
+        let overflow = samMaskImageCache.size - Math.floor(SAM_MASK_IMAGE_CACHE_MAX * 0.85);
+        for (const oldKey of samMaskImageCache.keys()) {
+            if (overflow <= 0) break;
+            if (keepKeys.has(oldKey)) continue;
+            const oldImg = samMaskImageCache.get(oldKey);
+            _releaseImageHandle(oldImg);
+            samMaskImageCache.delete(oldKey);
+            overflow -= 1;
+        }
+    }
+
+    function _clearSamMaskImageCache() {
+        for (const img of samMaskImageCache.values()) {
+            _releaseImageHandle(img);
+        }
+        samMaskImageCache.clear();
+    }
+
     function getSamMaskImage(tile) {
         if (!tile || typeof tile !== 'object') return null;
         const png = String(tile.png_b64 || '').trim();
         if (!png) return null;
-        const key = png;
+        const key = _samMaskImageKey(png);
         const cached = samMaskImageCache.get(key);
-        if (cached) return cached;
+        if (cached) {
+            samMaskImageCache.delete(key);
+            samMaskImageCache.set(key, cached);
+            return cached;
+        }
         const img = new Image();
         img.decoding = 'async';
         img.onload = () => {
@@ -3745,17 +3925,10 @@
                 drawCanvas();
             }
         };
+        img.onerror = null;
         img.src = `data:image/png;base64,${png}`;
         samMaskImageCache.set(key, img);
-        if (samMaskImageCache.size > 1200) {
-            const overflow = samMaskImageCache.size - 1200;
-            const keys = samMaskImageCache.keys();
-            for (let i = 0; i < overflow; i++) {
-                const oldKey = keys.next().value;
-                if (!oldKey) break;
-                samMaskImageCache.delete(oldKey);
-            }
-        }
+        _evictSamMaskImageOverflow();
         return img;
     }
 
@@ -4462,9 +4635,8 @@
                 const state = String(refImagePrefetchState.get(oldKey) || '');
                 if (state === 'loading' || state === 'queued') continue;
                 const img = refImagePrefetch.get(oldKey);
-                if (img instanceof Image) {
-                    img.onload = null;
-                    img.onerror = null;
+                if (img && ((typeof Image !== 'undefined' && img instanceof Image) || 'src' in img || 'onload' in img || 'onerror' in img)) {
+                    _releaseImageHandle(img);
                 }
                 refImagePrefetch.delete(oldKey);
                 if (state !== 'ready') {
@@ -4846,7 +5018,7 @@
         const key = getPredCacheKey(item);
         if (!key) return false;
         if (predCache.has(key)) {
-            const rows = predCache.get(key) || [];
+            const rows = _getPredCache(key) || [];
             if (Array.isArray(rows) && rows.length) {
                 if (usePrefetch) {
                     if (waitForInFlight) {
@@ -4911,8 +5083,8 @@
                 if (!recovered || !data) return false;
             }
             const nextResults = data?.results || [];
-            const mergedResults = mergePredictionResults(predCache.get(key), nextResults, focusCropIdx);
-            predCache.set(key, mergedResults);
+            const mergedResults = mergePredictionResults(_getPredCache(key), nextResults, focusCropIdx);
+            _setPredCache(key, mergedResults);
             if (usePrefetch) {
                 prefetchWarmRefsForItem(item, mergedResults, 'normal');
             } else {
@@ -5102,6 +5274,12 @@
         loadPredictionsBusy = false;
         loadPredictionsQueuedForce = false;
         resetPredCache();
+        history.length = 0;
+        _clearSamMaskImageCache();
+        itemContextCache.clear();
+        itemContextInFlight.clear();
+        itemContextFetchAttempted.clear();
+        currentSamMaskTiles = [];
         incorrectFlagMode = false;
         flagRequestsInFlight.clear();
         containerEl?.classList?.remove('labeler-flag-mode');
@@ -5231,7 +5409,7 @@
         if (labelerMode === 'detect' && currentBoxes.length === 0) {
             //Draw image first so there's no blank delay, then run detection
             drawCanvas();
-            const cached = detectPrefetch.get(String(currentSerial));
+            const cached = _getDetectEntry(String(currentSerial));
             if (isDetectItemWarmReady({ serial: currentSerial })) {
                 currentBoxes = parseYoloBoxes(cached?.refined || cached?.raw || '');
                 drawCanvas();
@@ -5415,7 +5593,7 @@
                 currentSamMaskTiles = currentSamMaskTiles.concat(new Array(currentBoxes.length - currentSamMaskTiles.length).fill(null));
             }
             selectedBoxIdx = Math.min(selectedBoxIdx, Math.max(0, currentBoxes.length - 1));
-            const prevRaw = String(detectPrefetch.get(String(currentSerial))?.raw || data.boxes_yolo || '');
+            const prevRaw = String(_getDetectEntry(String(currentSerial))?.raw || data.boxes_yolo || '');
             const refineOk = detectRefineSucceeded(data?.refine_diag || null, currentBoxes.length);
             setDetectEntry(
                 String(currentSerial),
@@ -5457,7 +5635,7 @@
                 if (currentSamMaskTiles.length < currentBoxes.length) {
                     currentSamMaskTiles = currentSamMaskTiles.concat(new Array(currentBoxes.length - currentSamMaskTiles.length).fill(null));
                 }
-                const prevRaw = String(detectPrefetch.get(String(serial))?.raw || refined || '');
+                const prevRaw = String(_getDetectEntry(String(serial))?.raw || refined || '');
                 const refineOk = detectRefineSucceeded(data?.refine_diag || null, currentBoxes.length);
                 setDetectEntry(
                     String(serial),
@@ -5892,6 +6070,23 @@
         return -1;
     }
 
+    function _pushHistoryEntry(entry) {
+        if (!entry || typeof entry !== 'object') return;
+        history.push(entry);
+        if (history.length > HISTORY_MAX) {
+            history.splice(0, history.length - HISTORY_MAX);
+        }
+        let detectSeen = 0;
+        for (let i = history.length - 1; i >= 0; i--) {
+            const rec = history[i];
+            if (!rec || rec.type !== 'detect') continue;
+            detectSeen += 1;
+            if (detectSeen > HISTORY_SAM_MASK_RETENTION && 'samMaskTiles' in rec) {
+                delete rec.samMaskTiles;
+            }
+        }
+    }
+
     function pushCropLabelUndo(nextLabel) {
         if (labelerMode !== 'classify' && labelerMode !== 'manual') return;
         if (currentSerial == null || !currentBoxes.length) return;
@@ -5899,7 +6094,7 @@
         const prevLabel = String(currentLabels[cropIdx] || '');
         const next = String(nextLabel || '');
         if (prevLabel === next) return;
-        history.push({
+        _pushHistoryEntry({
             type: 'crop_label',
             mode: labelerMode,
             serial: Number(currentSerial),
@@ -5929,7 +6124,7 @@
             // Prime the immediate next detect item with pre-display SAM refine.
             primeHotNextDetectItem();
 
-            history.push({
+            _pushHistoryEntry({
                 type: 'detect',
                 mode: labelerMode,
                 serial: currentSerial,
@@ -5952,7 +6147,7 @@
             initialClassifyWarmDone = true;
             setWarmOverlay(false);
 
-            history.push({
+            _pushHistoryEntry({
                 type: 'classify',
                 mode: labelerMode,
                 serial: currentSerial,
@@ -5978,7 +6173,7 @@
             box_coords: 'Rejected',
         });
 
-        history.push({
+        _pushHistoryEntry({
             type: 'reject',
             mode: labelerMode,
             serial: currentSerial,
@@ -6087,7 +6282,7 @@
 
         if (last && last.mode && String(last.mode) !== String(labelerMode || '')) {
             // Keep current behavior simple/safe across modes.
-            history.push(last);
+            _pushHistoryEntry(last);
             pendingUndoRestore = null;
             setStatus(`Switch to ${last.mode} mode to undo that action`);
             return;
@@ -6558,7 +6753,7 @@
                     if (improved) {
                         currentPredictions = mergedPreds;
                         clampPredictionCropIdx(currentPredictions);
-                        if (requestKey) predCache.set(requestKey, currentPredictions);
+                        if (requestKey) _setPredCache(requestKey, currentPredictions);
                         renderPredictions();
                     }
                 } catch (e) {
@@ -6626,7 +6821,7 @@
                         return;
                     }
                 }
-                const cached = predCache.get(activeKey);
+                const cached = _getPredCache(activeKey);
                 if (cached) {
                     currentPredictions = cached;
                     prefetchDisplayRefsForCrop(currentPredictions, currentCropIdx, 'high');
@@ -6653,7 +6848,7 @@
                     return predCache.has(activeKey);
                 }, CLASSIFY_WARM_JOIN_TIMEOUT_MS, 70);
                 if (joined && activeKey === getPredCacheKey(currentItem)) {
-                    const warmed = predCache.get(activeKey);
+                    const warmed = _getPredCache(activeKey);
                     if (Array.isArray(warmed) && warmed.length) {
                         currentPredictions = warmed;
                         prefetchDisplayRefsForCrop(currentPredictions, currentCropIdx, 'high');
@@ -6715,7 +6910,7 @@
                     return;
                 }
                 const incomingPredictions = data.results || [];
-                const cachedPredictions = requestKey ? predCache.get(requestKey) : [];
+                const cachedPredictions = requestKey ? _getPredCache(requestKey) : [];
                 currentPredictions = mergePredictionResults(
                     cachedPredictions,
                     incomingPredictions,
@@ -6738,7 +6933,7 @@
                 clampPredictionCropIdx(currentPredictions);
                 const key = getPredCacheKey(currentItem);
                 if (key) {
-                    predCache.set(key, currentPredictions);
+                    _setPredCache(key, currentPredictions);
                     clearClassifyPrefetchFailure(key);
                 }
                 const cov = _predictionLoadedRefCoverageForCrop(currentPredictions, currentCropIdx);
@@ -7312,7 +7507,7 @@
 
     function deferManualPhoto() {
         if (labelerMode !== 'manual') return;
-        history.push({
+        _pushHistoryEntry({
             type: 'manual_defer',
             mode: labelerMode,
             serial: Number(currentSerial),

@@ -16,10 +16,12 @@ Run: python scripts/test_open_subs.py
 
 from __future__ import annotations
 
+import asyncio
 import os
 import sys
 from datetime import date
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any, Dict, List, Optional
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
@@ -186,6 +188,84 @@ def main() -> int:
           bucket(requested("r1")))
     check("an empty log yields empty lists",
           {"available": [], "upcoming_filled": [], "past": []}, bucket())
+
+    print("\n[10] scoped sub log selection and bucket filtering")
+    keys = tomcat_main._upcoming_sub_month_keys(
+        ["2025-12", "2026-04", "2026-05", "2026-06", "2027-01", "legacy", "bad"],
+        TODAY,
+    )
+    check("upcoming month keys include current and future only",
+          ["2026-05", "2026-06", "2027-01"], keys)
+
+    load_calls: List[Dict[str, Any]] = []
+    stub_feed = SimpleNamespace(
+        SUBS_LEGACY_FILE=SimpleNamespace(exists=lambda: True),
+        _all_sub_month_keys=lambda: ["2025-11", "2026-04", "2026-05", "2026-06", "legacy"],
+        _load_sub_files=lambda month_keys=None, include_legacy=True: (
+            load_calls.append({"month_keys": month_keys, "include_legacy": include_legacy}) or []
+        ),
+    )
+    tomcat_main._load_sub_files_for_scope(stub_feed, "upcoming", TODAY)
+    check("upcoming scope loads only current+future months and skips legacy",
+          {"month_keys": ["2026-05", "2026-06"], "include_legacy": False},
+          load_calls[-1])
+    tomcat_main._load_sub_files_for_scope(stub_feed, "past", TODAY)
+    check("past scope loads all months including legacy",
+          {"month_keys": None, "include_legacy": True},
+          load_calls[-1])
+    tomcat_main._load_sub_files_for_scope(stub_feed, "", TODAY)
+    check("omitted scope loads all months including legacy",
+          {"month_keys": None, "include_legacy": True},
+          load_calls[-1])
+
+    from tomcat.handlers import feeding as feed_mod
+    check("empty month_keys list does not fall back to recent months",
+          [], feed_mod._load_sub_files(month_keys=[], include_legacy=False))
+
+    full_buckets = bucket(
+        requested("r1", station="Lot 50", when=FUTURE),
+        requested("r2", station="West Hall", when=FUTURE),
+        accepted("r2", station="West Hall", when=FUTURE),
+        requested("r3", station="HOP", when=PAST),
+    )
+    up_only = tomcat_main._filter_sub_buckets_for_scope(full_buckets, "upcoming")
+    check("upcoming filter keeps available", ["Lot 50"], stations_in(up_only, "available"))
+    check("upcoming filter keeps upcoming_filled", ["West Hall"], stations_in(up_only, "upcoming_filled"))
+    check("upcoming filter clears past", [], stations_in(up_only, "past"))
+
+    past_only = tomcat_main._filter_sub_buckets_for_scope(full_buckets, "past")
+    check("past filter clears available", [], stations_in(past_only, "available"))
+    check("past filter clears upcoming_filled", [], stations_in(past_only, "upcoming_filled"))
+    check("past filter keeps past", ["HOP"], stations_in(past_only, "past"))
+
+    default_all = tomcat_main._filter_sub_buckets_for_scope(full_buckets, "")
+    check("omitted scope preserves all three buckets",
+          (["Lot 50"], ["West Hall"], ["HOP"]),
+          (stations_in(default_all, "available"),
+           stations_in(default_all, "upcoming_filled"),
+           stations_in(default_all, "past")))
+
+    print("\n[11] concurrent display name resolution")
+    async def test_concurrent_names() -> Dict[int, str]:
+        active = 0
+        peak = 0
+
+        async def fake_resolve(uid: int) -> str:
+            nonlocal active, peak
+            active += 1
+            peak = max(peak, active)
+            await asyncio.sleep(0.01)
+            active -= 1
+            if uid == 303:
+                raise RuntimeError("transient discord error")
+            return f"User-{uid}"
+
+        resolved = await tomcat_main._resolve_sub_display_names({101, 202, 303}, fake_resolve)
+        check("display names resolve concurrently", True, peak >= 2)
+        return resolved
+
+    resolved_map = asyncio.run(test_concurrent_names())
+    check("resolved names skip failures cleanly", {101: "User-101", 202: "User-202"}, resolved_map)
 
     print("\n" + "=" * 70)
     if FAILURES:

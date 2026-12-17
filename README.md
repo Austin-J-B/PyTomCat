@@ -149,11 +149,7 @@ python -m pip install -r requirements-droplet.txt
 python -m pip install -r requirements.txt
 ```
 
-Local DINOv3 inference also needs `timm`, which is installed in the Modal image but is currently missing from the host requirements files:
-
-```bash
-python -m pip install "timm>=1.0.11"
-```
+The Windows CUDA requirements include `timm` for local DINOv3 inference. For local CPU inference, also install `timm==1.0.32`. The Modal GPU image uses its own dependencies in `cloud/modal/cv_inference.py`.
 
 1. Copy [`.env TEMPLATE`](.env%20TEMPLATE) to `.env` and fill in the Discord token, channel and role IDs, spreadsheet IDs, and Google credential paths. Review [the settings](tomcat/config.py) for the full configuration surface.
 2. Enable the Discord application's message-content intent. Share the relevant Google Sheets with your service account and configure Gmail OAuth for the club mailbox if using payment processing.

@@ -2013,6 +2013,7 @@ async def start_web_server(bot):
         "labeler-save-queue.js", "application/javascript"
     )
     get_labeler_api_js = _static_asset_route("labeler-api.js", "application/javascript")
+    get_labeler_base_css = _static_asset_route("labeler-base.css", "text/css")
     get_labeler_theme_css = _static_asset_route("labeler-theme.css", "text/css")
 
     async def get_members(request):
@@ -2437,6 +2438,7 @@ async def start_web_server(bot):
         web.get('/', get_index),
         web.get('/privacy', get_privacy),
         web.get('/about', get_about),
+        web.get('/labeler-base.css', get_labeler_base_css),
         web.get('/labeler-theme.css', get_labeler_theme_css),
         web.get('/labeler-api.js', get_labeler_api_js),
         web.get('/labeler-save-queue.js', get_labeler_save_queue_js),

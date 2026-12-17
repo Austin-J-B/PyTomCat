@@ -428,7 +428,7 @@ def _load_sub_files(
 ) -> List[Tuple[str, List[dict]]]:
     files: List[Tuple[str, List[dict]]] = []
     seen: set[str] = set()
-    keys = month_keys or _recent_month_keys()
+    keys = _recent_month_keys() if month_keys is None else month_keys
     for key in keys:
         try:
             path = _sub_log_path_from_key(key)

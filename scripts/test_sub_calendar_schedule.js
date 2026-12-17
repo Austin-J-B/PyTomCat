@@ -4,7 +4,7 @@ const fs = require('fs');
 const path = require('path');
 
 const root = path.resolve(__dirname, '..');
-const source = fs.readFileSync(path.join(root, 'index.html'), 'utf8');
+const source = fs.readFileSync(path.join(root, 'app.js'), 'utf8');
 
 function check(condition, message) {
     if (!condition) throw new Error(message);
@@ -12,7 +12,7 @@ function check(condition, message) {
 
 const start = source.indexOf('function dayOfWeekFromISO(');
 const end = source.indexOf('function generateWeekRange(');
-check(start > 0 && end > start, 'schedule date resolver is missing from index.html');
+check(start > 0 && end > start, 'schedule date resolver is missing from app.js');
 
 const factory = new Function(`
     let scheduleVersions = [];

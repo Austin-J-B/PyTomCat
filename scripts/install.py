@@ -27,15 +27,6 @@ CONFIG_PATH = ROOT / "config.yml"
 
 REQUIRED_WEIGHTS = ["R4_cat_DINOv3_encoder.pth", "sam2_s.pt"]
 
-#PyTorch specifications for CPU and GPU (CUDA 12.1)
-TORCH_CPU_SPEC = ["torch==2.4.1", "torchvision==0.19.1"]
-TORCH_GPU_SPEC = [
-    "--extra-index-url",
-    "https://download.pytorch.org/whl/cu121",
-    "torch==2.4.1+cu121",
-    "torchvision==0.19.1+cu121",
-]
-
 # Template content used when scaffolding a fresh .env file.
 ENV_TEMPLATE_CONTENT = """# ===== Discord =====
 DISCORD_TOKEN=
@@ -318,29 +309,16 @@ def _pip(args: Iterable[str]) -> None:
     clean_args = [a for a in args if a != "install"]
     _run(base_cmd + clean_args)
 
-def _install_base_dependencies(force_reinstall: bool = False) -> None:
+def _install_base_dependencies(*, gpu: bool, force_reinstall: bool = False) -> None:
     _print_header("Installing Python dependencies")
     _pip(["--upgrade", "pip", "setuptools", "wheel"])
-
-    req_path = ROOT / "requirements.txt"
-    base_packages: List[str] = []
-    with req_path.open("r", encoding="utf-8") as handle:
-        for raw in handle:
-            line = raw.strip()
-            if not line or line.startswith("#"):
-                continue
-            lower = line.lower()
-            #Torch handled in a separate dedicated step
-            if "torch" in lower or lower.startswith("--extra-index-url"):
-                continue
-            base_packages.append(line)
-
-    if base_packages:
-        args = []
-        if force_reinstall:
-            args.extend(["--upgrade", "--force-reinstall"])
-        args.extend(base_packages)
-        _pip(args)
+    filename = "requirements.txt" if gpu else "requirements-droplet.txt"
+    args = ["--force-reinstall"] if force_reinstall else []
+    args.extend(["-r", str(ROOT / filename)])
+    if not gpu:
+        # The interactive installer also supports local inference without CUDA.
+        args.append("timm==1.0.32")
+    _pip(args)
 
 def _detect_cuda() -> bool:
     _print_header("Hardware Detection")
@@ -349,27 +327,6 @@ def _detect_cuda() -> bool:
         return True
     print("ℹNo NVIDIA GPU found; using CPU wheels.")
     return False
-
-def _install_torch(force: str | None = None) -> None:
-    wants_gpu: bool
-    if force == "gpu":
-        wants_gpu = True
-    elif force == "cpu":
-        wants_gpu = False
-    else:
-        wants_gpu = _detect_cuda()
-
-    spec = TORCH_GPU_SPEC if wants_gpu else TORCH_CPU_SPEC
-    
-    _print_header(f"Installing PyTorch ({'GPU/CUDA 12.1' if wants_gpu else 'CPU'})")
-    try:
-        _pip(spec)
-    except subprocess.CalledProcessError:
-        if wants_gpu:
-            print("⚠️ GPU install failed; falling back to CPU...")
-            _pip(TORCH_CPU_SPEC)
-            return
-        raise
 
 def _download_large_file(url: str, dest: Path) -> None:
     """Stream a large file download with simple MB progress logging."""
@@ -481,11 +438,15 @@ def main() -> None:
     has_gpu = args.gpu or (not args.cpu and _detect_cuda())
 
     _create_or_reuse_venv(python_exe)
-    torch_force = "gpu" if args.gpu else "cpu" if args.cpu else None
-    _install_torch(torch_force)
-
     try:
-        _install_base_dependencies(force_reinstall=args.reinstall)
+        try:
+            _install_base_dependencies(gpu=has_gpu, force_reinstall=args.reinstall)
+        except subprocess.CalledProcessError:
+            if not has_gpu or args.gpu:
+                raise
+            print("Automatic CUDA installation failed. Retrying with CPU wheels.")
+            has_gpu = False
+            _install_base_dependencies(gpu=False, force_reinstall=args.reinstall)
     except subprocess.CalledProcessError:
         print("\nDependency install failed. Recreating .venv...")
         if VENV_DIR.exists():
@@ -497,8 +458,7 @@ def main() -> None:
                 print("Close them and run this script again.")
                 sys.exit(1)
         _create_or_reuse_venv(python_exe)
-        _install_torch(torch_force)
-        _install_base_dependencies(force_reinstall=True)
+        _install_base_dependencies(gpu=has_gpu, force_reinstall=True)
 
     _check_yolo_weights()
     _maybe_create_env_template()

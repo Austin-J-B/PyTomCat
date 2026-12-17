@@ -380,6 +380,8 @@ async def _resolve_member_once(
     if not member and guild:
         try:
             member = await guild.fetch_member(user_id)
+        except (discord.NotFound, discord.Forbidden):
+            raise
         except Exception:
             member = None
     return guild, member
@@ -402,7 +404,12 @@ async def _resolve_member(user_id: int) -> tuple[Optional[discord.Guild], Option
                     )
             except Exception:
                 pass
-        guild, member = await _resolve_member_once(user_id)
+        try:
+            guild, member = await _resolve_member_once(user_id)
+        except (discord.NotFound, discord.Forbidden):
+            guild_id = int(UI_GUILD_ID or YOUR_GUILD_ID or 0)
+            guild = bot.get_guild(guild_id) if ("bot" in globals() and guild_id > 0) else None
+            return guild, None
         if member:
             return guild, member
         if attempt < 2:
@@ -427,7 +434,7 @@ async def _get_live_session(
     request: web.Request,
 ) -> tuple[Optional[dict], Optional[web.Response]]:
     """Re-resolve the session user against Discord so role revocations take effect immediately."""
-    session = _get_session_from_request(request)
+    session = request["tc_verified_session"] if "tc_verified_session" in request else _get_session_from_request(request)
     if not session:
         _debug("live-session missing session")
         return None, _with_cors(web.Response(status=401, text="Missing or invalid session"), request)
@@ -441,6 +448,7 @@ async def _get_live_session(
     if not guild or not member:
         return None, _with_cors(web.Response(status=403, text="Guild membership required"), request)
 
+    request["tc_member"] = member
     live_session = dict(session)
     live_session["permissions"] = _build_permissions([r.id for r in member.roles])
     live_session["username"] = session.get("username") or getattr(member, "name", "")
@@ -909,6 +917,82 @@ def _bucket_sub_requests(
         else:
             buckets["available"].append(out)
     return buckets
+
+
+_SUB_MONTH_KEY_RE = re.compile(r"^\d{4}-\d{2}$")
+
+
+def _upcoming_sub_month_keys(all_keys: List[str], today: date) -> List[str]:
+    """Return sorted YYYY-MM keys for the current month and any future months."""
+    current_key = f"{today.year:04d}-{today.month:02d}"
+    return sorted(
+        key for key in (all_keys or [])
+        if isinstance(key, str) and _SUB_MONTH_KEY_RE.match(key) and key >= current_key
+    )
+
+
+def _load_sub_files_for_scope(
+    feed_mod: Any,
+    scope: str,
+    today: date,
+    *,
+    copy: Optional[bool] = None,
+) -> List[Tuple[str, List[dict]]]:
+    """Load substitute log files scoped to the requested tab ('upcoming', 'past', or all)."""
+    norm_scope = (scope or "").strip().lower()
+    extra_kwargs: Dict[str, Any] = {} if copy is None else {"copy": copy}
+    if norm_scope == "upcoming":
+        month_keys = _upcoming_sub_month_keys(feed_mod._all_sub_month_keys(), today)
+        return feed_mod._load_sub_files(
+            month_keys=month_keys,
+            include_legacy=False,
+            **extra_kwargs,
+        )
+    return feed_mod._load_sub_files(
+        month_keys=None,
+        include_legacy=feed_mod.SUBS_LEGACY_FILE.exists(),
+        **extra_kwargs,
+    )
+
+
+def _filter_sub_buckets_for_scope(
+    buckets: Dict[str, List[dict]],
+    scope: str,
+) -> Dict[str, List[dict]]:
+    """Trim bucketed sub requests to the requested scope while preserving the 3-key shape."""
+    norm_scope = (scope or "").strip().lower()
+    if norm_scope == "upcoming":
+        return {
+            "available": buckets.get("available", []),
+            "upcoming_filled": buckets.get("upcoming_filled", []),
+            "past": [],
+        }
+    if norm_scope == "past":
+        return {
+            "available": [],
+            "upcoming_filled": [],
+            "past": buckets.get("past", []),
+        }
+    return buckets
+
+
+async def _resolve_sub_display_names(
+    user_ids: Any,
+    resolver: Callable[[int], Any],
+) -> Dict[int, str]:
+    """Resolve missing Discord display names concurrently."""
+    unique_ids = sorted({int(uid) for uid in (user_ids or [])})
+    if not unique_ids:
+        return {}
+    results = await asyncio.gather(
+        *(resolver(uid) for uid in unique_ids),
+        return_exceptions=True,
+    )
+    resolved: Dict[int, str] = {}
+    for uid, display in zip(unique_ids, results):
+        if isinstance(display, str) and display:
+            resolved[uid] = display
+    return resolved
 
 
 def _record_stations(record: dict) -> List[str]:
@@ -1715,6 +1799,117 @@ def _static_asset_route(
     return handler
 
 
+_LOCAL_ASSET_TAG_RE = re.compile(
+    r'(<(?:link|script|meta)\b[^>]*?\b(?:href|src|data-asset)=)(["\'])'
+    r'(/?[A-Za-z0-9._-]+\.(?:css|js))'
+    r'(?:\?[^"\']*)?'
+    r'\2',
+    re.IGNORECASE,
+)
+
+#Rendered HTML cache keyed by (filename, sorted asset prefixes) ->
+#(html stamp, referenced local assets, asset stamps, rendered bytes, ETag).
+_stamped_html_cache: Dict[
+    tuple[str, tuple[tuple[str, bytes], ...]],
+    tuple[
+        tuple[float, int],
+        tuple[str, ...],
+        tuple[Optional[tuple[float, int]], ...],
+        bytes,
+        str,
+    ],
+] = {}
+
+
+def _file_stamp(filename: str) -> Optional[tuple[float, int]]:
+    try:
+        stat = os.stat(filename)
+        return (stat.st_mtime, stat.st_size)
+    except OSError:
+        return None
+
+
+def _stamped_html_asset(
+    filename: str,
+    asset_prefixes: Optional[Dict[str, bytes]] = None,
+) -> tuple[bytes, str]:
+    """Repo-root HTML with ?v=<sha256> stamped onto local stylesheet/script tags.
+
+    Cached against the mtime and size of both the HTML file and every local
+    asset it references, so edits to any CSS/JS asset automatically bust caches
+    on the next request without restarting the server or editing index.html.
+    """
+    html_stat = os.stat(filename)
+    html_stamp = (html_stat.st_mtime, html_stat.st_size)
+    prefixes = asset_prefixes or {}
+    key = (filename, tuple(sorted(prefixes.items())))
+    cached = _stamped_html_cache.get(key)
+    if cached is not None and cached[0] == html_stamp:
+        current_stamps = tuple(_file_stamp(name) for name in cached[1])
+        if current_stamps == cached[2]:
+            return cached[3], cached[4]
+
+    with open(filename, "r", encoding="utf-8") as handle:
+        html_text = handle.read()
+
+    referenced: list[str] = []
+    stamps_by_name: Dict[str, Optional[tuple[float, int]]] = {}
+    hashes_by_name: Dict[str, Optional[str]] = {}
+
+    def _stamp_tag(match: re.Match[str]) -> str:
+        lead, quote, raw_path = match.group(1), match.group(2), match.group(3)
+        asset_name = raw_path.lstrip("/")
+        if asset_name not in stamps_by_name:
+            referenced.append(asset_name)
+            try:
+                asset_stat = os.stat(asset_name)
+                _, asset_etag = _static_asset(asset_name, prefixes.get(asset_name, b""))
+                stamps_by_name[asset_name] = (asset_stat.st_mtime, asset_stat.st_size)
+                hashes_by_name[asset_name] = asset_etag.strip('"')[:12]
+            except OSError:
+                stamps_by_name[asset_name] = None
+                hashes_by_name[asset_name] = None
+        short_hash = hashes_by_name[asset_name]
+        if short_hash is None:
+            return match.group(0)
+        return f"{lead}{quote}{raw_path}?v={short_hash}{quote}"
+
+    stamped = _LOCAL_ASSET_TAG_RE.sub(_stamp_tag, html_text)
+    body = stamped.encode("utf-8")
+    etag = f'"{hashlib.sha256(body).hexdigest()[:32]}"'
+    ref_tuple = tuple(referenced)
+    stamp_tuple = tuple(stamps_by_name[name] for name in ref_tuple)
+    _stamped_html_cache[key] = (html_stamp, ref_tuple, stamp_tuple, body, etag)
+    return body, etag
+
+
+def _stamped_html_route(
+    filename: str,
+    asset_prefixes: Optional[Dict[str, bytes]] = None,
+    *,
+    missing_text: Optional[str] = None,
+):
+    """Build a revalidating HTML handler that stamps local asset content hashes."""
+    not_found = missing_text or f"{filename} not found"
+    prefixes = dict(asset_prefixes) if asset_prefixes else None
+
+    async def handler(request: web.Request) -> web.Response:
+        try:
+            body, etag = _stamped_html_asset(filename, prefixes)
+        except OSError:
+            return web.Response(text=not_found, status=404)
+        if _if_none_match_has(request, etag):
+            resp = web.Response(status=304)
+        else:
+            resp = web.Response(body=body, content_type="text/html", charset="utf-8")
+        resp.headers["ETag"] = etag
+        resp.headers["Cache-Control"] = "no-cache"
+        return _with_cors(resp, request)
+
+    handler.__name__ = "get_" + filename.replace("-", "_").replace(".", "_")
+    return handler
+
+
 def _labeler_feature_prefix() -> bytes:
     """Frontend feature flags, so rollouts can be toggled without editing JS."""
     flags = {
@@ -1780,23 +1975,55 @@ async def rate_limit_middleware(request: web.Request, handler):
         ]
         for k in stale_keys:
             _rate_limit_counters.pop(k, None)
-    #Evict expired spam alerts while we are already doing periodic work.
-    _evict_stale_spam_alerts()
+        #Evict expired spam alerts while we are already doing periodic work.
+        _evict_stale_spam_alerts()
+    client_ip = _trusted_client_ip(request)
+    if client_ip == "unknown":
+        peername = request.transport.get_extra_info("peername") if request.transport else None
+        if isinstance(peername, (tuple, list)) and peername:
+            client_ip = peername[0]
+        elif isinstance(peername, str):
+            client_ip = peername
+    client_id = client_ip or "unknown"
     is_labeler_api = request.path.startswith("/api/labeler") and request.method != "OPTIONS"
     labeler_session: dict | None = None
     if is_labeler_api:
+        # A signed session gets its own failure bucket even on shared campus Wi-Fi.
+        # Live membership, permissions and CSRF are still checked below.
+        signed = _get_session_from_request(request)
+        request["tc_verified_session"] = signed
+        signed_id = (signed or {}).get("user_id")
+        unauth_key = (f"labeler:failed-user:{signed_id}" if signed_id
+                      else f"labeler:unauth:{client_id}")
+        now_auth = time.time()
+        unauth_bucket = _rate_limit_counters.get(unauth_key)
+        if unauth_bucket is not None:
+            while unauth_bucket and now_auth - unauth_bucket[0] > RATE_LIMIT_WINDOW_SECONDS:
+                unauth_bucket.popleft()
+            if len(unauth_bucket) >= RATE_LIMIT_MAX_REQUESTS:
+                route_resource = getattr(getattr(request.match_info, "route", None), "resource", None)
+                route = str(getattr(route_resource, "canonical", "") or request.path)
+                log_action(
+                    "labeler_http_rate_limited",
+                    f"{request.method} {route}; uid=; session=",
+                    f"status=429; limit={RATE_LIMIT_MAX_REQUESTS}",
+                )
+                return _with_cors(web.Response(status=429, text="Too many requests"), request)
         session, error = await _get_live_session(request)
         if error:
+            _rate_limit_counters.setdefault(unauth_key, deque()).append(time.time())
             return error
         request["tc_session"] = session
         labeler_session = session
         perms = session.get("permissions", {}) or {}
         if not (perms.get("is_officer") or perms.get("can_label_photos")):
+            _rate_limit_counters.setdefault(unauth_key, deque()).append(time.time())
             return _with_cors(web.Response(status=403, text="Not authorized for labeler"), request)
         if request.method not in {"GET", "HEAD", "OPTIONS"}:
             expected = str(session.get("csrf") or "")
             provided = request.headers.get("X-CSRF-Token") or request.headers.get("X-TC-CSRF") or ""
             if not expected or not provided or not hmac.compare_digest(expected, str(provided)):
+                _rate_limit_counters.setdefault(unauth_key, deque()).append(time.time())
                 return _with_cors(web.Response(status=403, text="Missing or invalid CSRF token"), request)
 
     labeler_payload: dict = {}
@@ -1806,25 +2033,22 @@ async def rate_limit_middleware(request: web.Request, handler):
         if request.method not in {"GET", "HEAD"} and request.content_type == "application/json":
             try:
                 payload = await request.json()
+                request["labeler_json_parsed"] = True
+                request["labeler_json_body"] = payload
+                request["labeler_json_error"] = None
                 if isinstance(payload, dict):
                     labeler_payload = payload
                     labeler_session_id = str(
                         payload.get("labeler_session_id") or labeler_session_id
                     ).strip()
-            except Exception:
+            except Exception as exc:
                 #The endpoint keeps ownership of malformed request handling.
-                pass
+                request["labeler_json_parsed"] = True
+                request["labeler_json_body"] = None
+                request["labeler_json_error"] = exc
         if not re.fullmatch(r"[A-Za-z0-9_-]{12,64}", labeler_session_id):
             labeler_session_id = ""
 
-    client_ip = _trusted_client_ip(request)
-    if client_ip == "unknown":
-        peername = request.transport.get_extra_info("peername") if request.transport else None
-        if isinstance(peername, (tuple, list)) and peername:
-            client_ip = peername[0]
-        elif isinstance(peername, str):
-            client_ip = peername
-    client_id = client_ip or "unknown"
     max_requests = RATE_LIMIT_MAX_REQUESTS
     if is_labeler_api:
         user_id = str((labeler_session or {}).get("user_id") or "").strip() or client_id
@@ -1981,8 +2205,10 @@ def _build_web_app(bot) -> web.Application:
         if h.strip()
     }
 
-    _serve_index = _static_asset_route(
-        "index.html", "text/html",
+    _labeler_prefix = _labeler_feature_prefix()
+    _serve_index = _stamped_html_route(
+        "index.html",
+        asset_prefixes={"labeler.js": _labeler_prefix},
         missing_text="index.html not found. Please upload it to the bot root.",
     )
 
@@ -2021,17 +2247,19 @@ def _build_web_app(bot) -> web.Application:
         the app exactly as the consent screen does and states its purpose."""
         return _render_doc(request, "ABOUT.md", "TomCatBot", "About page")
 
-    #The labeler UI's own assets: the bundle, its save queue, its HTTP client
-    #and its theme.
-    get_labeler_js = _static_asset_route(
-        "labeler.js", "application/javascript", prefix=_labeler_feature_prefix()
-    )
+    #The UI and labeler's own assets: styles, app scripts, and labeler modules.
+    get_app_css = _static_asset_route("app.css", "text/css")
+    get_labeler_base_css = _static_asset_route("labeler-base.css", "text/css")
+    get_labeler_theme_css = _static_asset_route("labeler-theme.css", "text/css")
+    get_labeler_api_js = _static_asset_route("labeler-api.js", "application/javascript")
     get_labeler_save_queue_js = _static_asset_route(
         "labeler-save-queue.js", "application/javascript"
     )
-    get_labeler_api_js = _static_asset_route("labeler-api.js", "application/javascript")
-    get_labeler_base_css = _static_asset_route("labeler-base.css", "text/css")
-    get_labeler_theme_css = _static_asset_route("labeler-theme.css", "text/css")
+    get_labeler_js = _static_asset_route(
+        "labeler.js", "application/javascript", prefix=_labeler_prefix
+    )
+    get_app_js = _static_asset_route("app.js", "application/javascript")
+    get_app_auth_js = _static_asset_route("app-auth.js", "application/javascript")
 
     async def get_members(request):
         """Return JSON list of members allowed to be scheduled."""
@@ -2301,8 +2529,10 @@ def _build_web_app(bot) -> web.Application:
         if not user_id:
             return _with_cors(web.Response(status=400, text="No user"), request)
 
-        #Find the member in the guild
-        guild, member = await _resolve_member(int(user_id))
+        #Reuse the member already resolved by _authorized/_get_live_session.
+        member = request.get("tc_member")
+        if member is None:
+            _, member = await _resolve_member(int(user_id))
         
         if member and member.voice:
             try:
@@ -2320,25 +2550,24 @@ def _build_web_app(bot) -> web.Application:
         if error:
             return error
         today = datetime.now().date()
+        scope = (request.query.get("scope") or "").strip().lower()
 
         #Load using the shared feeding helpers so paths match the bot's.
+        #When scope=upcoming, only current and future monthly logs are read.
         async with _feed._SUBS_LOCK:
             accepted_map, requested_items, missing_requester_ids, missing_assignee_ids = (
-                _collect_sub_request_items(_feed._load_sub_files(
-                    month_keys=None,
-                    include_legacy=_feed.SUBS_LEGACY_FILE.exists(),
-                    copy=False,
-                ))
+                _collect_sub_request_items(
+                    _load_sub_files_for_scope(_feed, scope, today, copy=False)
+                )
             )
 
         #Resolve display names via the process-wide username cache with bounded
         #concurrency so repeat lookups don't burn through Discord rate limits.
         resolved_names = await _resolve_display_names(
             missing_requester_ids | missing_assignee_ids,
-            bot,
+            bot if "bot" in globals() else None,
             guild_id=YOUR_GUILD_ID,
         )
-
         buckets = _bucket_sub_requests(
             requested_items,
             accepted_map,
@@ -2346,6 +2575,7 @@ def _build_web_app(bot) -> web.Application:
             requester_names=resolved_names,
             assignee_names=resolved_names,
         )
+        buckets = _filter_sub_buckets_for_scope(buckets, scope)
 
         resp = web.json_response(buckets)
         resp.headers["Cache-Control"] = "no-store, no-cache, must-revalidate"
@@ -2438,11 +2668,14 @@ def _build_web_app(bot) -> web.Application:
         web.get('/', get_index),
         web.get('/privacy', get_privacy),
         web.get('/about', get_about),
+        web.get('/app.css', get_app_css),
         web.get('/labeler-base.css', get_labeler_base_css),
         web.get('/labeler-theme.css', get_labeler_theme_css),
         web.get('/labeler-api.js', get_labeler_api_js),
         web.get('/labeler-save-queue.js', get_labeler_save_queue_js),
         web.get('/labeler.js', get_labeler_js),
+        web.get('/app.js', get_app_js),
+        web.get('/app-auth.js', get_app_auth_js),
         web.get('/api/members', get_members),
         web.options('/api/members', _options_preflight),
         web.post('/api/auth/token', auth_token_exchange),

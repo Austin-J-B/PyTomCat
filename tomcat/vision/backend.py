@@ -62,6 +62,34 @@ def remote_call_deadline(deadline: float):
         _remote_call_state.deadline = previous
 
 
+def _can_passthrough_jpeg(
+    raw_bytes: Optional[bytes],
+    img: Image.Image,
+    max_dim: int,
+) -> bool:
+    """True when raw_bytes can be sent to Modal without JPEG re-encoding."""
+    if not raw_bytes:
+        return False
+    from . import vision as V
+
+    try:
+        with Image.open(io.BytesIO(raw_bytes)) as probe:
+            if (probe.format or "").upper() != "JPEG":
+                return False
+            if V._has_exif_orientation(probe):
+                return False
+            w, h = int(probe.size[0]), int(probe.size[1])
+            if w <= 0 or h <= 0:
+                return False
+            if max_dim > 0 and max(w, h) > max_dim:
+                return False
+            if (w, h) != (int(img.size[0]), int(img.size[1])):
+                return False
+            return True
+    except Exception:
+        return False
+
+
 class CVBackend(ABC):
     @property
     def supports_local_tensor_embed(self) -> bool:
@@ -379,15 +407,20 @@ class ModalBackend(CVBackend):
             pad_pct=pad_pct,
         )
 
-    def detect(self, img: Image.Image) -> List["Det"]:
+    def detect(self, img: Image.Image, *, raw_bytes: Optional[bytes] = None) -> List["Det"]:
         from . import vision as V
         from ..config import settings
 
-        buf = io.BytesIO()
-        img.convert("RGB").save(buf, format="JPEG", quality=92)
-        image_bytes = buf.getvalue()
+        max_dim = int(settings.cv_max_image_dim or 0)
+        if _can_passthrough_jpeg(raw_bytes, img, max_dim):
+            image_bytes = bytes(raw_bytes)
+        else:
+            buf = io.BytesIO()
+            img.convert("RGB").save(buf, format="JPEG", quality=92)
+            image_bytes = buf.getvalue()
         conf = float(settings.cv_conf or V._DEFAULT_CONF)
         detect_imgsz = int(settings.cv_detect_imgsz)
+
 
         self._ensure_connected()
         # Newer Modal deployments expose a YOLO-only method. Keep compatibility

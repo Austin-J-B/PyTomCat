@@ -1,4 +1,4 @@
-﻿"""API endpoints for the web-based image labeling tool.
+"""API endpoints for the web-based image labeling tool.
 
 Routes:
   GET  /api/labeler/queue/detect    - Serials needing detector labels
@@ -5747,58 +5747,96 @@ async def post_detect(request: web.Request) -> web.Response:
 
             # Run YOLO once, then finish the same request with SAM before returning boxes.
             detect_timeout = _DETECT_PREFETCH_TIMEOUT_SEC if prefetch else _DETECT_TIMEOUT_SEC
-            t_detect = time.perf_counter()
-            detect_result = await asyncio.wait_for(
-                _run_labeler_cv(V.detect, image_bytes, include_boxed_image=False),
-                timeout=detect_timeout,
-            )
-            detect_ms = (time.perf_counter() - t_detect) * 1000.0
-            boxed_jpeg = detect_result.boxed_jpeg or b""
-            working_image_size = tuple(getattr(detect_result, "image_size", ()) or ())
-            raw_boxes_abs = []
-            for r in getattr(detect_result, "results", []) or []:
-                box = (r or {}).get("box")
-                if not box or len(box) != 4:
-                    continue
-                try:
-                    x1, y1, x2, y2 = [float(v) for v in box]
-                except Exception:
-                    continue
-                raw_boxes_abs.append((x1, y1, x2, y2))
-
-            # Always finish detect items with SAM before surfacing boxes.
-            refined_boxes_abs = list(raw_boxes_abs)
-            if len(working_image_size) != 2 or int(working_image_size[0]) <= 0 or int(working_image_size[1]) <= 0:
-                working_image_size = await asyncio.to_thread(_vision_working_image_size, image_bytes)
-            if (not fast) and raw_boxes_abs:
-                iw, ih = [int(v) for v in working_image_size]
-                yolo_boxes: List[Tuple[float, float, float, float]] = []
-                for (x1, y1, x2, y2) in raw_boxes_abs:
-                    cx = (x1 + x2) / 2 / iw
-                    cy = (y1 + y2) / 2 / ih
-                    w = (x2 - x1) / iw
-                    h = (y2 - y1) / ih
-                    yolo_boxes.append((cx, cy, w, h))
-                try:
-                    sam_timeout = max(1.0, float(_DETECT_INLINE_SAM_TIMEOUT_SEC))
-                    t_sam = time.perf_counter()
-                    refine_result = await asyncio.wait_for(
-                        _run_labeler_cv(
-                            V.refine_boxes_with_diagnostics,
-                            image_bytes,
-                            yolo_boxes,
-                            passes=int(inline_sam_passes_requested),
-                        ),
-                        timeout=sam_timeout,
+            if fast:
+                t_detect = time.perf_counter()
+                detect_result = await asyncio.wait_for(
+                    _run_labeler_cv(V.detect, image_bytes, include_boxed_image=False),
+                    timeout=detect_timeout,
+                )
+                detect_ms = (time.perf_counter() - t_detect) * 1000.0
+                boxed_jpeg = detect_result.boxed_jpeg or b""
+                working_image_size = tuple(getattr(detect_result, "image_size", ()) or ())
+                raw_boxes_abs = []
+                for r in getattr(detect_result, "results", []) or []:
+                    box = (r or {}).get("box")
+                    if not box or len(box) != 4:
+                        continue
+                    try:
+                        x1, y1, x2, y2 = [float(v) for v in box]
+                    except Exception:
+                        continue
+                    raw_boxes_abs.append((x1, y1, x2, y2))
+                refined_boxes_abs = list(raw_boxes_abs)
+            else:
+                sam_timeout = max(1.0, float(_DETECT_INLINE_SAM_TIMEOUT_SEC))
+                loop = asyncio.get_running_loop()
+                detect_done = asyncio.Event()
+                cancel_event = threading.Event()
+                t_combined = time.perf_counter()
+                combined_task = asyncio.ensure_future(
+                    _run_labeler_cv(
+                        V.detect_and_refine_with_diagnostics,
+                        image_bytes,
+                        passes=int(inline_sam_passes_requested),
+                        include_boxed_image=False,
+                        detect_timeout_sec=detect_timeout,
+                        sam_timeout_sec=sam_timeout,
+                        on_detect_done=lambda: loop.call_soon_threadsafe(detect_done.set),
+                        cancel_event=cancel_event,
                     )
-                    sam_ms = (time.perf_counter() - t_sam) * 1000.0
-                    refined_boxes_abs = list(refine_result.boxes or raw_boxes_abs)
-                    refined_polygons_abs = list(refine_result.polygons or [])
-                    refined_mask_tiles_abs = list(refine_result.mask_tiles or [])
-                    sam_summary = dict(refine_result.summary or {})
-                    sam_refined = True
-                except Exception as e:
-                    error_kind, error_text = _compact_exception_diag(e)
+                )
+                detect_done_task = asyncio.create_task(detect_done.wait())
+                combined_result = None
+                sam_error: Optional[Exception] = None
+                try:
+                    done, _pending = await asyncio.wait(
+                        {combined_task, detect_done_task},
+                        timeout=detect_timeout,
+                        return_when=asyncio.FIRST_COMPLETED,
+                    )
+                finally:
+                    if not detect_done_task.done():
+                        detect_done_task.cancel()
+                        try:
+                            await detect_done_task
+                        except asyncio.CancelledError:
+                            pass
+
+                if not done:
+                    cancel_event.set()
+                    combined_task.add_done_callback(
+                        lambda t: t.exception() if not t.cancelled() else None
+                    )
+                    raise asyncio.TimeoutError()
+
+                if combined_task in done:
+                    try:
+                        combined_result = combined_task.result()
+                    except V.InlineSamRefineError as e:
+                        sam_error = e
+                else:
+                    try:
+                        combined_result = await asyncio.wait_for(
+                            combined_task,
+                            timeout=sam_timeout,
+                        )
+                    except (asyncio.TimeoutError, TimeoutError) as e:
+                        cancel_event.set()
+                        combined_task.add_done_callback(
+                            lambda t: t.exception() if not t.cancelled() else None
+                        )
+                        sam_error = e
+                    except Exception as e:
+                        sam_error = e
+
+                if sam_error is not None:
+                    cause = sam_error.cause if isinstance(sam_error, V.InlineSamRefineError) else sam_error
+                    timed_out = (
+                        bool(sam_error.timed_out)
+                        if isinstance(sam_error, V.InlineSamRefineError)
+                        else isinstance(sam_error, (asyncio.TimeoutError, TimeoutError))
+                    )
+                    error_kind, error_text = _compact_exception_diag(cause)
                     log_action(
                         "labeler_detect_inline_sam_error",
                         f"rid={req_id}; serial={serial_i}; prefetch={prefetch}; fast={fast}",
@@ -5807,27 +5845,53 @@ async def post_detect(request: web.Request) -> web.Response:
                             f"passes={int(inline_sam_passes_requested)}; timeout_sec={sam_timeout:.1f}"
                         ),
                     )
-                    if isinstance(e, asyncio.TimeoutError):
+                    if timed_out:
                         raise web.HTTPGatewayTimeout(text="Detect SAM refine timed out")
                     raise web.HTTPServiceUnavailable(text="Detect SAM refine failed")
-            elif not fast:
-                # No boxes to refine still counts as full detect path.
-                sam_refined = True
-                sam_summary = {
-                    "passes": int(inline_sam_passes_requested),
-                    "boxes": 0,
-                    "accepted_boxes": 0,
-                    "fallback_boxes": 0,
-                    "clipped_boxes": 0,
-                    "guard_reject_boxes": 0,
-                    "candidate_masks": 0,
-                    "accepted_masks": 0,
-                    "selected": {"tight": 0, "iou": 0, "fallback": 0},
-                    "max_outside_guard_ratio": 0.0,
-                    "max_detector_coverage": 0.0,
-                    "max_area_ratio": 1.0,
-                    "samples": [],
-                }
+
+                detect_ms = float(getattr(combined_result, "detect_ms", 0.0) or 0.0)
+                sam_ms = float(getattr(combined_result, "sam_ms", 0.0) or 0.0)
+                if detect_ms <= 0.0:
+                    detect_ms = (time.perf_counter() - t_combined) * 1000.0
+                boxed_jpeg = combined_result.boxed_jpeg or b""
+                working_image_size = tuple(getattr(combined_result, "image_size", ()) or ())
+                raw_boxes_abs = []
+                for r in getattr(combined_result, "results", []) or []:
+                    box = (r or {}).get("box")
+                    if not box or len(box) != 4:
+                        continue
+                    try:
+                        x1, y1, x2, y2 = [float(v) for v in box]
+                    except Exception:
+                        continue
+                    raw_boxes_abs.append((x1, y1, x2, y2))
+
+                refined_boxes_abs = list(raw_boxes_abs)
+                if raw_boxes_abs and combined_result.refine is not None:
+                    refine_result = combined_result.refine
+                    refined_boxes_abs = list(refine_result.boxes or raw_boxes_abs)
+                    refined_polygons_abs = list(refine_result.polygons or [])
+                    refined_mask_tiles_abs = list(refine_result.mask_tiles or [])
+                    sam_summary = dict(refine_result.summary or {})
+                    sam_refined = True
+                else:
+                    # No boxes to refine still counts as full detect path.
+                    sam_refined = True
+                    sam_summary = {
+                        "passes": int(inline_sam_passes_requested),
+                        "boxes": 0,
+                        "accepted_boxes": 0,
+                        "fallback_boxes": 0,
+                        "clipped_boxes": 0,
+                        "guard_reject_boxes": 0,
+                        "candidate_masks": 0,
+                        "accepted_masks": 0,
+                        "selected": {"tight": 0, "iou": 0, "fallback": 0},
+                        "max_outside_guard_ratio": 0.0,
+                        "max_detector_coverage": 0.0,
+                        "max_area_ratio": 1.0,
+                        "samples": [],
+                    }
         finally:
             if acquired:
                 _detect_sem.release()

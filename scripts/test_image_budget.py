@@ -226,6 +226,405 @@ def test_rss_reader():
                   IB.process_rss_bytes() == 0)
 
 
+def _is_pil_closed(img) -> bool:
+    im = getattr(img, "_im", None)
+    if im is None:
+        return True
+    return isinstance(getattr(im, "ex", None), Exception)
+
+
+def _make_test_image(w: int = 320, h: int = 240, *, fmt: str = "JPEG", exif=None) -> bytes:
+    from PIL import Image
+
+    img = Image.new("RGB", (w, h), color=(90, 140, 200))
+    buf = io.BytesIO()
+    save_kw = {"format": fmt}
+    if fmt == "JPEG":
+        save_kw["quality"] = 90
+    if exif is not None:
+        save_kw["exif"] = exif
+    img.save(buf, **save_kw)
+    img.close()
+    return buf.getvalue()
+
+
+def test_vision_reservation_lifecycle():
+    print("\n[9] vision entrypoints reserve from image_budget.BUDGET and release before return")
+    import numpy as np
+    from PIL import Image
+    from tomcat.config import settings
+    from tomcat.vision import backend as B
+    from tomcat.vision import vision as V
+
+    jpeg_bytes = _make_test_image(400, 300)
+    expected_single = IB.estimate_decode_bytes(
+        400, 300, max_edge=int(getattr(settings, "cv_max_image_dim", 0) or 0)
+    )
+
+    class StubBackend:
+        supports_local_tensor_embed = False
+
+        def detect(self, img):
+            return [V.Det((40.0, 30.0, 200.0, 180.0), 0.91)]
+
+        def embed_crops(self, crops):
+            return np.ones((len(crops), 4), dtype=np.float32)
+
+        def sam_refine_crop(self, crop_bytes, prompt_box):
+            with Image.open(io.BytesIO(crop_bytes)) as crop:
+                cw, ch = crop.size
+            mask = np.zeros((1, ch, cw), dtype=bool)
+            x1 = max(0, int(prompt_box[0]))
+            y1 = max(0, int(prompt_box[1]))
+            x2 = min(cw, max(x1 + 2, int(prompt_box[2])))
+            y2 = min(ch, max(y1 + 2, int(prompt_box[3])))
+            mask[0, y1:y2, x1:x2] = True
+            return mask
+
+    stub = StubBackend()
+    real_gallery = (V._gallery_emb, V._gallery_names, V._gallery_cat_indices)
+    try:
+        V._gallery_emb = V._l2_normalize(np.array([[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0]], dtype=np.float32))
+        V._gallery_names = ["Miso", "Twix"]
+        V._rebuild_gallery_cat_indices()
+
+        with mock.patch.object(B, "get_backend", lambda: stub), \
+                mock.patch.object(V, "_ensure_gallery", lambda: None):
+            #detect()
+            budget = IB.ImageMemoryBudget(budget_bytes=64 * MB)
+            with mock.patch.object(IB, "BUDGET", budget):
+                res = V.detect(jpeg_bytes, include_boxed_image=False)
+            check("detect returns detections", len(res.results) == 1, str(res.results))
+            check("detect reserves decoded frame bytes", budget._peak >= expected_single,
+                  f"peak={budget._peak} expected>={expected_single}")
+            check("detect releases reservation on return", budget._in_use == 0,
+                  f"in_use={budget._in_use}")
+
+            #identify_boxes()
+            budget = IB.ImageMemoryBudget(budget_bytes=64 * MB)
+            with mock.patch.object(IB, "BUDGET", budget):
+                res = V.identify_boxes(
+                    jpeg_bytes,
+                    [(0.5, 0.5, 0.2, 0.2)],
+                    rerank=False,
+                    include_ref_thumbs=False,
+                    refs_per=0,
+                )
+            check("identify_boxes returns candidates", len(res.results) == 1, str(len(res.results)))
+            check("identify_boxes reserves decoded frame bytes", budget._peak >= expected_single,
+                  f"peak={budget._peak} expected>={expected_single}")
+            check("identify_boxes releases reservation on return", budget._in_use == 0,
+                  f"in_use={budget._in_use}")
+
+            #manual_review_candidates() -> _embed_query_from_box()
+            budget = IB.ImageMemoryBudget(budget_bytes=64 * MB)
+            with mock.patch.object(IB, "BUDGET", budget):
+                rows = V.manual_review_candidates(
+                    jpeg_bytes,
+                    (0.5, 0.5, 0.2, 0.2),
+                    refs_per=0,
+                    rerank=False,
+                )
+            check("manual_review_candidates returns rows", len(rows) == 2, str(len(rows)))
+            check("manual_review_candidates reserves decoded frame bytes", budget._peak >= expected_single,
+                  f"peak={budget._peak} expected>={expected_single}")
+            check("manual_review_candidates releases reservation on return", budget._in_use == 0,
+                  f"in_use={budget._in_use}")
+
+            #refine_boxes_with_diagnostics()
+            budget = IB.ImageMemoryBudget(budget_bytes=64 * MB)
+            opened_imgs = []
+            real_open = V._open_rgb_image
+
+            def tracking_open(src):
+                im = real_open(src)
+                opened_imgs.append(im)
+                return im
+
+            with mock.patch.object(IB, "BUDGET", budget), \
+                    mock.patch.object(V, "_open_rgb_image", tracking_open):
+                ref = V.refine_boxes_with_diagnostics(
+                    jpeg_bytes,
+                    [(0.5, 0.5, 0.4, 0.4)],
+                    passes=1,
+                )
+            check("refine_boxes_with_diagnostics returns refined box", len(ref.boxes) == 1, str(ref.boxes))
+            check("refine_boxes_with_diagnostics accounts for PIL + numpy copy",
+                  budget._peak >= expected_single * 2,
+                  f"peak={budget._peak} expected>={expected_single * 2}")
+            check("refine_boxes_with_diagnostics closes PIL image",
+                  len(opened_imgs) == 1 and _is_pil_closed(opened_imgs[0]),
+                  f"opened={len(opened_imgs)} closed={_is_pil_closed(opened_imgs[0]) if opened_imgs else None}")
+            check("refine_boxes_with_diagnostics releases reservation on return",
+                  budget._in_use == 0, f"in_use={budget._in_use}")
+    finally:
+        V._gallery_emb, V._gallery_names, V._gallery_cat_indices = real_gallery
+
+
+def test_full_frame_released_before_embed_crops():
+    print("\n[10] identify_boxes and _embed_query_from_box release full frame before embed_crops")
+    import numpy as np
+    from tomcat.config import settings
+    from tomcat.vision import backend as B
+    from tomcat.vision import vision as V
+
+    jpeg_bytes = _make_test_image(600, 400)
+    full_frame_cost = IB.estimate_decode_bytes(
+        600, 400, max_edge=int(getattr(settings, "cv_max_image_dim", 0) or 0)
+    )
+    real_open = V._open_rgb_image
+    real_gallery = (V._gallery_emb, V._gallery_names, V._gallery_cat_indices)
+    try:
+        V._gallery_emb = V._l2_normalize(np.array([[1.0, 0.0, 0.0, 0.0]], dtype=np.float32))
+        V._gallery_names = ["Miso"]
+        V._rebuild_gallery_cat_indices()
+
+        for label, runner in (
+            ("identify_boxes", lambda: V.identify_boxes(
+                jpeg_bytes, [(0.5, 0.5, 0.1, 0.1)],
+                rerank=False, include_ref_thumbs=False, refs_per=0,
+            )),
+            ("_embed_query_from_box", lambda: V._embed_query_from_box(
+                jpeg_bytes, (0.5, 0.5, 0.1, 0.1),
+            )),
+        ):
+            budget = IB.ImageMemoryBudget(budget_bytes=64 * MB)
+            opened = []
+            observed = {}
+
+            def tracking_open(src):
+                im = real_open(src)
+                opened.append(im)
+                return im
+
+            class ObservingBackend:
+                supports_local_tensor_embed = False
+
+                def embed_crops(self, crops):
+                    observed["frame_closed"] = bool(opened and _is_pil_closed(opened[-1]))
+                    observed["in_use_during_embed"] = int(budget._in_use)
+                    observed["crop_count"] = len(crops)
+                    observed["crop_cost"] = sum(IB.estimate_decode_bytes(*c.size) for c in crops)
+                    return np.ones((len(crops), 4), dtype=np.float32)
+
+            with mock.patch.object(IB, "BUDGET", budget), \
+                    mock.patch.object(V, "_open_rgb_image", tracking_open), \
+                    mock.patch.object(B, "get_backend", lambda: ObservingBackend()), \
+                    mock.patch.object(V, "_ensure_gallery", lambda: None):
+                runner()
+
+            check(f"{label}: full-frame PIL image closed before embed_crops",
+                  observed.get("frame_closed") is True, str(observed))
+            check(f"{label}: full-frame reservation released and crop budget held during embed_crops",
+                  0 < observed.get("in_use_during_embed", 0) < full_frame_cost
+                  and observed.get("in_use_during_embed") == observed.get("crop_cost"),
+                  f"in_use={observed.get('in_use_during_embed')} crop={observed.get('crop_cost')} full={full_frame_cost}")
+            check(f"{label}: crop budget released after return",
+                  budget._in_use == 0, f"in_use={budget._in_use}")
+    finally:
+        V._gallery_emb, V._gallery_names, V._gallery_cat_indices = real_gallery
+
+
+def test_single_pass_detect_refine_and_post_detect():
+    print("\n[11] single-pass detect-and-refine decodes once with output and error parity")
+    import asyncio
+    import json
+    import numpy as np
+    from PIL import Image
+    from tomcat.handlers import labeler
+    from tomcat.vision import backend as B
+    from tomcat.vision import vision as V
+
+    jpeg_bytes = _make_test_image(320, 240)
+    raw_det = V.Det((40.0, 30.0, 200.0, 180.0), 0.92)
+
+    class DeterministicBackend:
+        supports_local_tensor_embed = False
+
+        def detect(self, img):
+            return [raw_det]
+
+        def sam_refine_crop(self, crop_bytes, prompt_box):
+            with Image.open(io.BytesIO(crop_bytes)) as crop:
+                cw, ch = crop.size
+            mask = np.zeros((1, ch, cw), dtype=bool)
+            x1 = max(0, int(round(prompt_box[0])) + 2)
+            y1 = max(0, int(round(prompt_box[1])) + 2)
+            x2 = min(cw, max(x1 + 10, int(round(prompt_box[2])) - 2))
+            y2 = min(ch, max(y1 + 10, int(round(prompt_box[3])) - 2))
+            mask[0, y1:y2, x1:x2] = True
+            return mask
+
+    stub = DeterministicBackend()
+    with mock.patch.object(B, "get_backend", lambda: stub), \
+            mock.patch.object(V, "_ensure_sam", lambda: None), \
+            mock.patch.object(V, "_sam", object()):
+        ref_detect = V.detect(jpeg_bytes, include_boxed_image=False)
+        iw, ih = ref_detect.image_size
+        x1, y1, x2, y2 = ref_detect.results[0]["box"]
+        yolo_box = ((x1 + x2) / 2 / iw, (y1 + y2) / 2 / ih, (x2 - x1) / iw, (y2 - y1) / ih)
+        ref_refine = V.refine_boxes_with_diagnostics(jpeg_bytes, [yolo_box], passes=1)
+
+    expected_raw = [f"{yolo_box[0]:.6f} {yolo_box[1]:.6f} {yolo_box[2]:.6f} {yolo_box[3]:.6f}"]
+    rx1, ry1, rx2, ry2 = ref_refine.boxes[0]
+    expected_refined = [
+        f"{(rx1 + rx2) / 2 / iw:.6f} {(ry1 + ry2) / 2 / ih:.6f} {(rx2 - rx1) / iw:.6f} {(ry2 - ry1) / ih:.6f}"
+    ]
+    expected_polygons = labeler._normalize_abs_polygons(list(ref_refine.polygons or []), iw, ih)
+    expected_tiles = labeler._normalize_abs_mask_tiles(list(ref_refine.mask_tiles or []), iw, ih)
+
+    class FakeRequest:
+        def __init__(self, body):
+            self._body = body
+            self.headers = {}
+
+        async def json(self):
+            return dict(self._body)
+
+    async def fake_fetch(*_a, **_kw):
+        return jpeg_bytes
+
+    open_calls = {"n": 0}
+    real_open = V._open_rgb_image
+
+    def counting_open(src):
+        open_calls["n"] += 1
+        return real_open(src)
+
+    budget = IB.ImageMemoryBudget(budget_bytes=64 * MB)
+    labeler._detect_result_cache.clear()
+    with mock.patch.object(IB, "BUDGET", budget), \
+            mock.patch.object(B, "get_backend", lambda: stub), \
+            mock.patch.object(V, "_ensure_sam", lambda: None), \
+            mock.patch.object(V, "_sam", object()), \
+            mock.patch.object(V, "_open_rgb_image", counting_open), \
+            mock.patch.object(labeler, "_fetch_image_bytes_for_labeler", fake_fetch):
+        resp = asyncio.run(labeler.post_detect(FakeRequest({"url": "https://example.invalid/cat.jpg", "fast": False})))
+
+    payload = json.loads(resp.text)
+    check("post_detect fast=False returns 200", resp.status == 200, f"status={resp.status}")
+    check("post_detect fast=False invokes _open_rgb_image once", open_calls["n"] == 1,
+          f"open_calls={open_calls['n']}")
+    check("post_detect releases budget after return", budget._in_use == 0, f"in_use={budget._in_use}")
+    check("raw boxes match two-call path", payload.get("raw_boxes") == expected_raw,
+          f"{payload.get('raw_boxes')} != {expected_raw}")
+    check("refined boxes match two-call path", payload.get("boxes") == expected_refined,
+          f"{payload.get('boxes')} != {expected_refined}")
+    check("polygons match two-call path", payload.get("sam_polygons") == expected_polygons,
+          f"got={payload.get('sam_polygons')} expected={expected_polygons}")
+    check("mask tiles match two-call path", payload.get("sam_mask_tiles") == expected_tiles,
+          f"got={payload.get('sam_mask_tiles')} expected={expected_tiles}")
+
+    #Preserve SAM error status codes: TimeoutError -> 504, other error -> 503.
+    def raising_timeout(*_a, **_kw):
+        raise TimeoutError("sam timed out")
+
+    def raising_runtime(*_a, **_kw):
+        raise RuntimeError("sam exploded")
+
+    labeler._detect_result_cache.clear()
+    with mock.patch.object(B, "get_backend", lambda: stub), \
+            mock.patch.object(V, "_refine_absolute_boxes_with_diagnostics", raising_timeout), \
+            mock.patch.object(labeler, "_fetch_image_bytes_for_labeler", fake_fetch):
+        resp_timeout = asyncio.run(labeler.post_detect(FakeRequest({"url": "https://example.invalid/t.jpg", "fast": False})))
+    check("inline SAM timeout returns HTTP 504", resp_timeout.status == 504, f"status={resp_timeout.status}")
+
+    labeler._detect_result_cache.clear()
+    with mock.patch.object(B, "get_backend", lambda: stub), \
+            mock.patch.object(V, "_refine_absolute_boxes_with_diagnostics", raising_runtime), \
+            mock.patch.object(labeler, "_fetch_image_bytes_for_labeler", fake_fetch):
+        resp_fail = asyncio.run(labeler.post_detect(FakeRequest({"url": "https://example.invalid/f.jpg", "fast": False})))
+    check("inline SAM failure returns HTTP 503", resp_fail.status == 503, f"status={resp_fail.status}")
+
+
+def test_modal_detect_raw_bytes_passthrough():
+    print("\n[12] ModalBackend.detect raw-bytes pass-through parity")
+    from PIL import Image
+    from tomcat.config import settings
+    from tomcat.vision import vision as V
+    from tomcat.vision.backend import ModalBackend
+
+    class RemoteMethod:
+        def __init__(self, fn):
+            self.remote = fn
+
+    class Instance:
+        pass
+
+    captured = []
+    backend = ModalBackend()
+    backend._instance = Instance()
+    backend._instance.detect_only = RemoteMethod(
+        lambda image_bytes, **kwargs: captured.append(image_bytes) or {
+            "detections": [{"box": (1.0, 2.0, 30.0, 40.0), "conf": 0.9}]
+        }
+    )
+
+    prev_max_dim = settings.cv_max_image_dim
+    try:
+        settings.cv_max_image_dim = 160
+
+        #1. Plain upright JPEG within cv_max_image_dim -> exact pass-through.
+        plain_jpeg = _make_test_image(120, 80, fmt="JPEG")
+        plain_img = V._enforce_max_dim(V._open_rgb_image(io.BytesIO(plain_jpeg)))
+        captured.clear()
+        dets = backend.detect(plain_img, raw_bytes=plain_jpeg)
+        plain_img.close()
+        check("plain upright JPEG passes original bytes without re-encoding",
+              len(captured) == 1 and captured[0] == plain_jpeg and len(dets) == 1,
+              f"same={captured[0] == plain_jpeg if captured else None}")
+
+        #2. EXIF-rotated JPEG -> re-encodes normalized pixels.
+        exif = Image.Exif()
+        exif[V._EXIF_ORIENTATION_TAG] = 6
+        rotated_jpeg = _make_test_image(120, 80, fmt="JPEG", exif=exif)
+        rotated_img = V._enforce_max_dim(V._open_rgb_image(io.BytesIO(rotated_jpeg)))
+        captured.clear()
+        backend.detect(rotated_img, raw_bytes=rotated_jpeg)
+        rotated_img.close()
+        with Image.open(io.BytesIO(captured[0])) as sent:
+            sent_size = sent.size
+            sent_rotated = V._has_exif_orientation(sent)
+        check("EXIF-rotated JPEG is re-encoded upright",
+              captured[0] != rotated_jpeg and sent_size == (80, 120) and not sent_rotated,
+              f"size={sent_size} rotated={sent_rotated}")
+
+        #3. PNG input -> re-encodes to JPEG.
+        png_bytes = _make_test_image(120, 80, fmt="PNG")
+        png_img = V._enforce_max_dim(V._open_rgb_image(io.BytesIO(png_bytes)))
+        captured.clear()
+        backend.detect(png_img, raw_bytes=png_bytes)
+        png_img.close()
+        with Image.open(io.BytesIO(captured[0])) as sent:
+            sent_fmt = sent.format
+            sent_size = sent.size
+        check("PNG input falls back to normalized JPEG encode",
+              captured[0] != png_bytes and sent_fmt == "JPEG" and sent_size == (120, 80),
+              f"fmt={sent_fmt} size={sent_size}")
+
+        #4. Oversized JPEG (> cv_max_image_dim) -> re-encodes clamped dimensions.
+        big_jpeg = _make_test_image(300, 200, fmt="JPEG")
+        big_img = V._enforce_max_dim(V._open_rgb_image(io.BytesIO(big_jpeg)))
+        captured.clear()
+        backend.detect(big_img, raw_bytes=big_jpeg)
+        big_img.close()
+        with Image.open(io.BytesIO(captured[0])) as sent:
+            sent_size = sent.size
+        check("oversized JPEG falls back to clamped JPEG encode",
+              captured[0] != big_jpeg and max(sent_size) <= 160,
+              f"size={sent_size}")
+
+        #5. Legacy call without raw_bytes still works.
+        captured.clear()
+        legacy_img = Image.new("RGB", (64, 48))
+        backend.detect(legacy_img)
+        legacy_img.close()
+        check("legacy detect(img) without raw_bytes still encodes JPEG",
+              len(captured) == 1 and len(captured[0]) > 0)
+    finally:
+        settings.cv_max_image_dim = prev_max_dim
+
+
 def main():
     print("=" * 70)
     print("image budget regression tests")
@@ -236,6 +635,10 @@ def main():
     test_env_overrides()
     test_rss_tracking()
     test_rss_reader()
+    test_vision_reservation_lifecycle()
+    test_full_frame_released_before_embed_crops()
+    test_single_pass_detect_refine_and_post_detect()
+    test_modal_detect_raw_bytes_passthrough()
     print("\n" + "=" * 70)
     if FAILURES:
         print("FAILED (%d): %s" % (len(FAILURES), ", ".join(FAILURES)))

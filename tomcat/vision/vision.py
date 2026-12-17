@@ -1,4 +1,4 @@
-﻿"""Utilities for running YOLO detection and DINOv3 ReID similarity for TomCat."""
+"""Utilities for running YOLO detection and DINOv3 ReID similarity for TomCat."""
 
 from __future__ import annotations
 from concurrent.futures import ThreadPoolExecutor, as_completed
@@ -10,11 +10,12 @@ import threading
 import time
 import base64
 import asyncio
+import contextlib
 import random
 import re
 from pathlib import Path
 from dataclasses import dataclass, field
-from typing import Dict, List, Tuple, Optional, Any, Callable, TYPE_CHECKING
+from typing import Dict, Iterator, List, Tuple, Optional, Any, Callable, TYPE_CHECKING
 
 import numpy as np
 from PIL import Image, ImageDraw, ImageFont, ImageOps
@@ -1326,6 +1327,50 @@ def _open_rgb_image(source: Any) -> Image.Image:
     img.load()
     return img
 
+
+@contextlib.contextmanager
+def _budgeted_rgb_image(
+    image_bytes: bytes,
+    *,
+    enforce_max_dim: bool = True,
+    include_numpy_copy: bool = False,
+) -> Iterator[Image.Image]:
+    """Reserve decoded-image memory from image_budget.BUDGET, open RGB frame, and close on exit."""
+    from ..services import image_budget
+
+    try:
+        with Image.open(io.BytesIO(image_bytes)) as probe:
+            src_w, src_h = probe.size
+    except Exception:
+        src_w, src_h = 0, 0
+    max_edge = int(getattr(settings, "cv_max_image_dim", 0) or 0)
+    cost = image_budget.estimate_decode_bytes(src_w, src_h, max_edge=max_edge)
+    if include_numpy_copy:
+        #Account for both the PIL frame and the full RGB numpy array copy in one
+        #reservation so concurrent workers cannot deadlock waiting on a second reserve().
+        cost = int(cost * 2)
+
+    img: Optional[Image.Image] = None
+    with image_budget.BUDGET.reserve(cost):
+        try:
+            opened = _open_rgb_image(io.BytesIO(image_bytes))
+            img = opened
+            if enforce_max_dim:
+                resized = _enforce_max_dim(opened)
+                if resized is not opened:
+                    try:
+                        opened.close()
+                    except Exception:
+                        pass
+                    img = resized
+            yield img
+        finally:
+            if img is not None:
+                try:
+                    img.close()
+                except Exception:
+                    pass
+
 def _make_collage(crops: List[Image.Image]) -> Image.Image:
     """Combine multiple crops into a single grid image."""
     if not crops: return Image.new('RGB', (100, 100), color='gray')
@@ -1347,9 +1392,13 @@ def _make_collage(crops: List[Image.Image]) -> Image.Image:
     return grid
 
 #---------- Core Logic ----------
-def _run_yolo(img: Image.Image) -> List[Det]:
-    from .backend import get_backend
-    return get_backend().detect(img)
+def _run_yolo(img: Image.Image, *, raw_bytes: Optional[bytes] = None) -> List[Det]:
+    from .backend import ModalBackend, get_backend
+
+    backend = get_backend()
+    if raw_bytes is not None and isinstance(backend, ModalBackend):
+        return backend.detect(img, raw_bytes=raw_bytes)
+    return backend.detect(img)
 
 
 def _embed_batch(batch: "Tensor") -> "Tensor":
@@ -1359,16 +1408,21 @@ def _embed_batch(batch: "Tensor") -> "Tensor":
 
 def detect(image_bytes: bytes, *, include_boxed_image: bool = True) -> IdentifyResult:
     """Run detection only and return the boxed image."""
-    img = _open_rgb_image(io.BytesIO(image_bytes))
-    img = _enforce_max_dim(img)
-    image_size = (int(img.size[0]), int(img.size[1]))
-    dets = _run_yolo(img)
-    boxed_jpeg = b""
-    if include_boxed_image:
-        annotated = _draw_boxes(img.copy(), dets)
-        buf = io.BytesIO()
-        annotated.save(buf, format="JPEG")
-        boxed_jpeg = buf.getvalue()
+    with _budgeted_rgb_image(image_bytes) as img:
+        image_size = (int(img.size[0]), int(img.size[1]))
+        dets = _run_yolo(img, raw_bytes=image_bytes)
+        boxed_jpeg = b""
+        if include_boxed_image:
+            annotated = _draw_boxes(img.copy(), dets)
+            try:
+                buf = io.BytesIO()
+                annotated.save(buf, format="JPEG")
+                boxed_jpeg = buf.getvalue()
+            finally:
+                try:
+                    annotated.close()
+                except Exception:
+                    pass
     results = [{"box": d.xyxy, "conf": d.conf} for d in dets]
     return IdentifyResult(boxed_jpeg=boxed_jpeg, results=results, image_size=image_size)
 
@@ -1640,63 +1694,79 @@ def identify_boxes(
     trace_tag: Optional[str] = None,
 ) -> IdentifyResult:
     """Run DINOv3 identification on specific normalized boxes (cx, cy, w, h)."""
-    t0_total = time.perf_counter()
-    img = _open_rgb_image(io.BytesIO(image_bytes))
-    img = _enforce_max_dim(img)
-    _ensure_gallery()
-    preprocess_ms = (time.perf_counter() - t0_total) * 1000.0
+    from ..services import image_budget
 
+    t0_total = time.perf_counter()
+    _ensure_gallery()
     if _gallery_emb is None or not boxes:
         return IdentifyResult(boxed_jpeg=b"", results=[])
 
-    img_w, img_h = img.size
     tile_crops: List[Image.Image] = []
     valid_boxes: List[Tuple[int, int, int, int]] = []
-    tile_prep_t0 = time.perf_counter()
+    with _budgeted_rgb_image(image_bytes) as img:
+        preprocess_ms = (time.perf_counter() - t0_total) * 1000.0
+        img_w, img_h = img.size
+        tile_prep_t0 = time.perf_counter()
 
-    for box in boxes:
-        try:
-            cx, cy, w, h = [float(x) for x in box]
-        except Exception:
-            continue
-        if w <= 0 or h <= 0:
-            continue
-        x1 = (cx - w / 2) * img_w
-        y1 = (cy - h / 2) * img_h
-        x2 = (cx + w / 2) * img_w
-        y2 = (cy + h / 2) * img_h
-        cx1, cy1, cx2, cy2 = _expand_box(x1, y1, x2, y2, settings.cv_pad_pct, img_w, img_h)
-        tile_crops.append(img.crop((cx1, cy1, cx2, cy2)))
-        valid_boxes.append((int(cx1), int(cy1), int(cx2), int(cy2)))
-    tile_prep_ms = (time.perf_counter() - tile_prep_t0) * 1000.0
+        for box in boxes:
+            try:
+                cx, cy, w, h = [float(x) for x in box]
+            except Exception:
+                continue
+            if w <= 0 or h <= 0:
+                continue
+            x1 = (cx - w / 2) * img_w
+            y1 = (cy - h / 2) * img_h
+            x2 = (cx + w / 2) * img_w
+            y2 = (cy + h / 2) * img_h
+            cx1, cy1, cx2, cy2 = _expand_box(x1, y1, x2, y2, settings.cv_pad_pct, img_w, img_h)
+            tile_crops.append(img.crop((cx1, cy1, cx2, cy2)).copy())
+            valid_boxes.append((int(cx1), int(cy1), int(cx2), int(cy2)))
+        tile_prep_ms = (time.perf_counter() - tile_prep_t0) * 1000.0
 
     if not tile_crops:
         return IdentifyResult(boxed_jpeg=b"", results=[])
 
-    embed_t0 = time.perf_counter()
-    from .backend import get_backend
-    query_embs = _as_embeddings(get_backend().embed_crops(tile_crops))
-    #The scoring is numpy on the CPU, so there is no device to come back from.
-    #This used to matmul on the GPU and then copy the result down, because each
-    #.item() in the ranking loop below blocked on pending GPU work.
-    similarities_cpu = query_embs @ _gallery_emb.T
-    embed_ms = (time.perf_counter() - embed_t0) * 1000.0
+    try:
+        for crop in tile_crops:
+            try:
+                image_budget.BUDGET.hold_for(
+                    crop, image_budget.estimate_decode_bytes(*crop.size)
+                )
+            except Exception:
+                pass
 
-    rank_t0 = time.perf_counter()
-    candidate_rows_by_crop = [
-        _rank_unique_candidates_for_similarity(
-            similarities_cpu[i],
-            crop=tile_crops[i] if i < len(tile_crops) else None,
-            rerank=bool(rerank),
+        embed_t0 = time.perf_counter()
+        from .backend import get_backend
+        query_embs = _as_embeddings(get_backend().embed_crops(tile_crops))
+        #The scoring is numpy on the CPU, so there is no device to come back from.
+        #This used to matmul on the GPU and then copy the result down, because each
+        #.item() in the ranking loop below blocked on pending GPU work.
+        similarities_cpu = query_embs @ _gallery_emb.T
+        embed_ms = (time.perf_counter() - embed_t0) * 1000.0
+
+        rank_t0 = time.perf_counter()
+        candidate_rows_by_crop = [
+            _rank_unique_candidates_for_similarity(
+                similarities_cpu[i],
+                crop=tile_crops[i] if i < len(tile_crops) else None,
+                rerank=bool(rerank),
+            )
+            for i in range(similarities_cpu.shape[0])
+        ]
+        assigned_names = (
+            _assign_unique_cat_names(candidate_rows_by_crop)
+            if bool(enforce_unique_across_crops)
+            else []
         )
-        for i in range(similarities_cpu.shape[0])
-    ]
-    assigned_names = (
-        _assign_unique_cat_names(candidate_rows_by_crop)
-        if bool(enforce_unique_across_crops)
-        else []
-    )
-    rank_ms = (time.perf_counter() - rank_t0) * 1000.0
+        rank_ms = (time.perf_counter() - rank_t0) * 1000.0
+    finally:
+        for crop in tile_crops:
+            try:
+                crop.close()
+            except Exception:
+                pass
+        tile_crops.clear()
 
     results: List[dict] = []
     focus_idx: Optional[int] = None
@@ -2275,25 +2345,44 @@ def _embed_query_from_box(
     image_bytes: bytes,
     box: Tuple[float, float, float, float],
 ) -> Optional[np.ndarray]:
-    try:
-        img = _open_rgb_image(io.BytesIO(image_bytes))
-    except Exception:
-        return None
-    img = _enforce_max_dim(img)
-    img_w, img_h = img.size
+    from ..services import image_budget
+
     try:
         cx, cy, w, h = [float(x) for x in box]
     except Exception:
         return None
     if w <= 0 or h <= 0:
         return None
-    x1 = (cx - w / 2) * img_w
-    y1 = (cy - h / 2) * img_h
-    x2 = (cx + w / 2) * img_w
-    y2 = (cy + h / 2) * img_h
-    cx1, cy1, cx2, cy2 = _expand_box(x1, y1, x2, y2, settings.cv_pad_pct, img_w, img_h)
-    crop = img.crop((cx1, cy1, cx2, cy2))
-    emb = _embed_crops([crop])
+
+    crop: Optional[Image.Image] = None
+    try:
+        with _budgeted_rgb_image(image_bytes) as img:
+            img_w, img_h = img.size
+            x1 = (cx - w / 2) * img_w
+            y1 = (cy - h / 2) * img_h
+            x2 = (cx + w / 2) * img_w
+            y2 = (cy + h / 2) * img_h
+            cx1, cy1, cx2, cy2 = _expand_box(x1, y1, x2, y2, settings.cv_pad_pct, img_w, img_h)
+            crop = img.crop((cx1, cy1, cx2, cy2)).copy()
+    except Exception:
+        return None
+
+    if crop is None:
+        return None
+    try:
+        try:
+            image_budget.BUDGET.hold_for(
+                crop, image_budget.estimate_decode_bytes(*crop.size)
+            )
+        except Exception:
+            pass
+        emb = _embed_crops([crop])
+    finally:
+        try:
+            crop.close()
+        except Exception:
+            pass
+        crop = None
     if emb.size == 0:
         return None
     return emb[0]
@@ -2385,6 +2474,26 @@ class RefineBoxesResult:
     summary: Dict[str, Any]
     polygons: List[List[Tuple[float, float]]] = field(default_factory=list)
     mask_tiles: List[Dict[str, Any]] = field(default_factory=list)
+
+
+@dataclass
+class DetectAndRefineResult:
+    """Single-pass YOLO detection + optional inline SAM refinement output."""
+    boxed_jpeg: bytes
+    results: List[dict]
+    image_size: Tuple[int, int] = (0, 0)
+    detect_ms: float = 0.0
+    sam_ms: float = 0.0
+    refine: Optional[RefineBoxesResult] = None
+
+
+class InlineSamRefineError(RuntimeError):
+    """Wraps a failure during the inline SAM refinement stage of detect_and_refine."""
+
+    def __init__(self, cause: Exception, *, timed_out: bool = False) -> None:
+        super().__init__(str(cause))
+        self.cause = cause
+        self.timed_out = bool(timed_out)
 
 
 def _box_area(box: Tuple[float, float, float, float] | List[float]) -> float:
@@ -3199,34 +3308,134 @@ def refine_boxes_with_diagnostics(
         return RefineBoxesResult(boxes=[], summary=_fallback_sam_box_diag(0, "no_boxes", passes=passes))
 
     import numpy as np
-    img = _open_rgb_image(io.BytesIO(image_bytes))
-    img = _enforce_max_dim(img)
-    img_array = np.array(img)
-    img_w, img_h = img.size
-
-    absolute_boxes: List[Tuple[float, float, float, float]] = []
-    for box in boxes:
+    with _budgeted_rgb_image(image_bytes, include_numpy_copy=True) as img:
+        img_array = np.array(img)
         try:
-            cx, cy, w, h = [float(x) for x in box]
-        except Exception:
-            continue
-        if w <= 0 or h <= 0:
-            continue
-        x1 = (cx - w / 2) * img_w
-        y1 = (cy - h / 2) * img_h
-        x2 = (cx + w / 2) * img_w
-        y2 = (cy + h / 2) * img_h
-        absolute_boxes.append((x1, y1, x2, y2))
+            img_w, img_h = img.size
 
-    if not absolute_boxes:
-        return RefineBoxesResult(boxes=[], summary=_fallback_sam_box_diag(0, "invalid_boxes", passes=passes))
+            absolute_boxes: List[Tuple[float, float, float, float]] = []
+            for box in boxes:
+                try:
+                    cx, cy, w, h = [float(x) for x in box]
+                except Exception:
+                    continue
+                if w <= 0 or h <= 0:
+                    continue
+                x1 = (cx - w / 2) * img_w
+                y1 = (cy - h / 2) * img_h
+                x2 = (cx + w / 2) * img_w
+                y2 = (cy + h / 2) * img_h
+                absolute_boxes.append((x1, y1, x2, y2))
 
-    return _refine_absolute_boxes_with_diagnostics(
-        img,
-        img_array,
-        absolute_boxes,
-        passes=passes,
-    )
+            if not absolute_boxes:
+                return RefineBoxesResult(boxes=[], summary=_fallback_sam_box_diag(0, "invalid_boxes", passes=passes))
+
+            return _refine_absolute_boxes_with_diagnostics(
+                img,
+                img_array,
+                absolute_boxes,
+                passes=passes,
+            )
+        finally:
+            del img_array
+
+
+def detect_and_refine_with_diagnostics(
+    image_bytes: bytes,
+    *,
+    passes: int = 1,
+    include_boxed_image: bool = False,
+    detect_timeout_sec: Optional[float] = None,
+    sam_timeout_sec: Optional[float] = None,
+    on_detect_done: Optional[Callable[[], None]] = None,
+    cancel_event: Optional[threading.Event] = None,
+) -> DetectAndRefineResult:
+    """Decode once under image_budget.BUDGET, run YOLO detection, then inline SAM refine."""
+    import numpy as np
+    from .backend import remote_call_deadline
+
+    with _budgeted_rgb_image(image_bytes, include_numpy_copy=True) as img:
+        image_size = (int(img.size[0]), int(img.size[1]))
+        t_detect = time.perf_counter()
+        detect_ctx = (
+            remote_call_deadline(time.monotonic() + max(0.0, float(detect_timeout_sec)))
+            if detect_timeout_sec is not None
+            else contextlib.nullcontext()
+        )
+        with detect_ctx:
+            dets = _run_yolo(img, raw_bytes=image_bytes)
+        detect_ms = (time.perf_counter() - t_detect) * 1000.0
+
+        boxed_jpeg = b""
+        if include_boxed_image:
+            annotated = _draw_boxes(img.copy(), dets)
+            try:
+                buf = io.BytesIO()
+                annotated.save(buf, format="JPEG")
+                boxed_jpeg = buf.getvalue()
+            finally:
+                try:
+                    annotated.close()
+                except Exception:
+                    pass
+
+        results = [{"box": d.xyxy, "conf": d.conf} for d in dets]
+        if on_detect_done is not None:
+            try:
+                on_detect_done()
+            except Exception:
+                pass
+
+        raw_boxes_abs: List[Tuple[float, float, float, float]] = []
+        for d in dets:
+            try:
+                x1, y1, x2, y2 = [float(v) for v in d.xyxy]
+            except Exception:
+                continue
+            raw_boxes_abs.append((x1, y1, x2, y2))
+
+        if not raw_boxes_abs or (cancel_event is not None and cancel_event.is_set()):
+            return DetectAndRefineResult(
+                boxed_jpeg=boxed_jpeg,
+                results=results,
+                image_size=image_size,
+                detect_ms=detect_ms,
+                sam_ms=0.0,
+                refine=None,
+            )
+
+        t_sam = time.perf_counter()
+        img_array = np.array(img)
+        try:
+            sam_ctx = (
+                remote_call_deadline(time.monotonic() + max(0.0, float(sam_timeout_sec)))
+                if sam_timeout_sec is not None
+                else contextlib.nullcontext()
+            )
+            with sam_ctx:
+                refine_result = _refine_absolute_boxes_with_diagnostics(
+                    img,
+                    img_array,
+                    raw_boxes_abs,
+                    passes=passes,
+                )
+        except Exception as e:
+            raise InlineSamRefineError(
+                e,
+                timed_out=isinstance(e, (TimeoutError, asyncio.TimeoutError)),
+            ) from e
+        finally:
+            del img_array
+        sam_ms = (time.perf_counter() - t_sam) * 1000.0
+
+        return DetectAndRefineResult(
+            boxed_jpeg=boxed_jpeg,
+            results=results,
+            image_size=image_size,
+            detect_ms=detect_ms,
+            sam_ms=sam_ms,
+            refine=refine_result,
+        )
 
 
 def warm_labeler_detector() -> dict:

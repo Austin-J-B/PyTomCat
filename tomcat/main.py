@@ -999,6 +999,54 @@ def _drop_duplicate_requests(
     return kept, skipped
 
 
+def _claim_month_keys(picks: Any) -> Optional[List[str]]:
+    """Distinct month keys referenced by submitted claim picks.
+
+    Returns None (triggering a full load) if any pick is malformed or has no
+    parseable date so validation sees the complete log and reports the exact
+    expected error.
+    """
+    if not isinstance(picks, list) or not picks:
+        return None
+    keys: List[str] = []
+    for pick in picks:
+        if not isinstance(pick, dict):
+            return None
+        date_iso = _coerce_iso_date(pick.get("date") or "")
+        if not date_iso:
+            return None
+        key = _feed._sub_month_key_from_date(date_iso)
+        if not key:
+            return None
+        if key not in keys:
+            keys.append(key)
+    return keys or None
+
+
+async def _resolve_display_names(
+    uids: Any,
+    bot_obj: Any,
+    *,
+    guild_id: Optional[int] = None,
+    max_concurrency: int = 8,
+) -> Dict[int, str]:
+    """Resolve missing Discord display names concurrently with bounded concurrency."""
+    unique_ids = list(dict.fromkeys(uids))
+    if not unique_ids or bot_obj is None:
+        return {}
+    from .utils.username_cache import get_display_name as _get_display_name
+
+    sem = asyncio.Semaphore(max(1, int(max_concurrency)))
+
+    async def _lookup(uid: int) -> Tuple[int, str]:
+        async with sem:
+            display = await _get_display_name(uid, bot_obj, guild_id=guild_id)
+            return uid, display or ""
+
+    results = await asyncio.gather(*(_lookup(uid) for uid in unique_ids))
+    return {uid: display for uid, display in results if display}
+
+
 def _validate_sub_claims(
     picks: Any,
     requested: Dict[str, dict],
@@ -1878,8 +1926,8 @@ async def rate_limit_middleware(request: web.Request, handler):
             reset_log_context(context_token)
 
 
-async def start_web_server(bot):
-    """Simple web server to serve the UI and API."""
+def _build_web_app(bot) -> web.Application:
+    """Build the aiohttp Application serving the UI and API routes."""
     app = web.Application(middlewares=[security_headers_middleware, rate_limit_middleware])
 
     async def _cleanup_cv_temp_dir_startup(_app: web.Application) -> None:
@@ -2112,59 +2160,55 @@ async def start_web_server(bot):
         if not parsed_requests:
             return _with_cors(web.Response(status=400, text="Missing required fields"), request)
 
-        #Nothing awaits between this read and the appends below, so a second
-        #copy of the same submission cannot slip in between them.
-        from .handlers.feeding import _sub_month_key_from_date
         month_keys = list(dict.fromkeys(
-            key for key in (_sub_month_key_from_date(req["date"]) for req in parsed_requests) if key
+            key for key in (_feed._sub_month_key_from_date(req["date"]) for req in parsed_requests) if key
         ))
-        parsed_requests, skipped = _drop_duplicate_requests(
-            parsed_requests,
-            req_user_id,
-            _feed._load_sub_files(
-                month_keys=month_keys or None,
-                include_legacy=_feed.SUBS_LEGACY_FILE.exists(),
-            ),
-        )
-        if not parsed_requests:
-            return _with_cors(web.Response(
-                status=409, text="You already asked for a sub for that shift",
-            ), request)
-
-        batch_id = f"sub-{int(datetime.now().timestamp()*1000)}"
-        created_ts = datetime.now().isoformat()
         records_written = []
+        skipped = []
+        async with _feed._SUBS_LOCK:
+            parsed_requests, skipped = _drop_duplicate_requests(
+                parsed_requests,
+                req_user_id,
+                _feed._load_sub_files(
+                    month_keys=month_keys or None,
+                    include_legacy=_feed.SUBS_LEGACY_FILE.exists(),
+                    copy=False,
+                ),
+            )
+            if not parsed_requests:
+                return _with_cors(web.Response(
+                    status=409, text="You already asked for a sub for that shift",
+                ), request)
 
-        #Append each date as its own record so the claim UI stays simple
-        try:
-            from .handlers.feeding import _sub_month_key_from_date, _sub_log_path_from_key
-            for idx, req in enumerate(parsed_requests, start=1):
-                date_iso = req["date"]
-                stations = req["stations"]
-                month_key = _sub_month_key_from_date(date_iso) or datetime.now().strftime("%Y-%m")
-                path = _sub_log_path_from_key(month_key)
-                os.makedirs(os.path.dirname(path), exist_ok=True)
+            batch_id = f"sub-{int(datetime.now().timestamp()*1000)}"
+            created_ts = datetime.now().isoformat()
 
-                record = {
-                    "kind": "sub_request",
-                    "id": f"{batch_id}-{idx}",
-                    "parent_id": batch_id,
-                    "station": ", ".join(stations),
-                    "stations": stations,
-                    "dates": [date_iso],
-                    "requester": str(req_user_id),  #Force string to future-proof
-                    "requester_name": req_user_name,
-                    "assignee": None,
-                    "status": "requested",
-                    "created_at": created_ts,
-                    "trigger_phrase": "ui_sub_request",
-                }
-                with open(path, "a", encoding="utf-8") as f:
-                    f.write(json.dumps(record) + "\n")
-                records_written.append(record)
-        except Exception as e:
-            logging.exception("Exception occurred while writing sub request log")
-            return _with_cors(web.Response(status=500, text="An internal error occurred"), request)
+            #Append each date as its own record so the claim UI stays simple
+            try:
+                for idx, req in enumerate(parsed_requests, start=1):
+                    date_iso = req["date"]
+                    stations = req["stations"]
+                    month_key = _feed._sub_month_key_from_date(date_iso) or datetime.now().strftime("%Y-%m")
+
+                    record = {
+                        "kind": "sub_request",
+                        "id": f"{batch_id}-{idx}",
+                        "parent_id": batch_id,
+                        "station": ", ".join(stations),
+                        "stations": stations,
+                        "dates": [date_iso],
+                        "requester": str(req_user_id),  #Force string to future-proof
+                        "requester_name": req_user_name,
+                        "assignee": None,
+                        "status": "requested",
+                        "created_at": created_ts,
+                        "trigger_phrase": "ui_sub_request",
+                    }
+                    _feed._append_sub_record(record, month_key)
+                    records_written.append(record)
+            except Exception:
+                logging.exception("Exception occurred while writing sub request log")
+                return _with_cors(web.Response(status=500, text="An internal error occurred"), request)
 
         #Notify Discord once for the batch
         try:
@@ -2207,32 +2251,34 @@ async def start_web_server(bot):
         except ValueError:
             return _with_cors(web.Response(status=400, text="Invalid date format"), request)
 
-        from .handlers.feeding import _sub_month_key_from_date, _sub_log_path_from_key
-        month_key = _sub_month_key_from_date(date_iso)
-        path = _sub_log_path_from_key(month_key)
-
-        if not os.path.exists(path):
-            return _with_cors(web.Response(status=404, text="Record not found"), request)
+        month_key = _feed._sub_month_key_from_date(date_iso)
+        path = _feed._sub_log_path_from_key(month_key)
 
         user_id_str = str(session.get("user_id") or "")
         is_officer = bool((session.get("permissions") or {}).get("is_officer"))
 
+        async with _feed._SUBS_LOCK:
+            if not os.path.exists(path):
+                return _with_cors(web.Response(status=404, text="Record not found"), request)
+            try:
+                with open(path, "r", encoding="utf-8") as handle:
+                    deleted_item, new_lines, forbidden = _remove_sub_record(
+                        handle, target_id, user_id=user_id_str, is_officer=is_officer
+                    )
+                if forbidden:
+                    return _with_cors(
+                        web.Response(status=403, text="You can only delete your own items."),
+                        request,
+                    )
+                if not deleted_item:
+                    return _with_cors(web.Response(status=404, text="Item ID not found in log"), request)
+
+                _feed._write_sub_lines(path, new_lines)
+            except Exception:
+                logging.exception("Error deleting subrequest")
+                return _with_cors(web.Response(status=500, text="An internal error has occurred."), request)
+
         try:
-            with open(path, "r", encoding="utf-8") as handle:
-                deleted_item, new_lines, forbidden = _remove_sub_record(
-                    handle, target_id, user_id=user_id_str, is_officer=is_officer
-                )
-            if forbidden:
-                return _with_cors(
-                    web.Response(status=403, text="You can only delete your own items."),
-                    request,
-                )
-            if not deleted_item:
-                return _with_cors(web.Response(status=404, text="Item ID not found in log"), request)
-
-            with open(path, "w", encoding="utf-8") as handle:
-                handle.writelines(new_lines)
-
             ch_id = getattr(settings, "ch_feeding_team", None)
             if ch_id:
                 ch = bot.get_channel(int(ch_id))
@@ -2240,12 +2286,10 @@ async def start_web_server(bot):
                     actor_id = session.get("user_id")
                     actor_label = f"<@{actor_id}>" if actor_id else session.get("username", "Unknown")
                     await ch.send(_deletion_announcement(deleted_item, date_iso, actor_label))
-
-            return _with_cors(web.json_response({"status": "ok"}), request)
-
         except Exception:
-            logging.exception("Error deleting subrequest")
-            return _with_cors(web.Response(status=500, text="An internal error has occurred."), request)
+            pass
+
+        return _with_cors(web.json_response({"status": "ok"}), request)
 
     async def leave_activity(request):
         """Disconnects the requesting user from their voice channel."""
@@ -2275,42 +2319,32 @@ async def start_web_server(bot):
         _, error = await _require_permissions(request, require_view=True)
         if error:
             return error
-        from .handlers import feeding as _feed
         today = datetime.now().date()
 
         #Load using the shared feeding helpers so paths match the bot's.
-        accepted_map, requested_items, missing_requester_ids, missing_assignee_ids = (
-            _collect_sub_request_items(_feed._load_sub_files(
-                month_keys=None,
-                include_legacy=_feed.SUBS_LEGACY_FILE.exists(),
-            ))
+        async with _feed._SUBS_LOCK:
+            accepted_map, requested_items, missing_requester_ids, missing_assignee_ids = (
+                _collect_sub_request_items(_feed._load_sub_files(
+                    month_keys=None,
+                    include_legacy=_feed.SUBS_LEGACY_FILE.exists(),
+                    copy=False,
+                ))
+            )
+
+        #Resolve display names via the process-wide username cache with bounded
+        #concurrency so repeat lookups don't burn through Discord rate limits.
+        resolved_names = await _resolve_display_names(
+            missing_requester_ids | missing_assignee_ids,
+            bot,
+            guild_id=YOUR_GUILD_ID,
         )
-
-        #Resolve display names via the process-wide username cache so repeat
-        #lookups across boot sync / catabase sync don't burn through the
-        #Discord per-route rate limit. See tomcat/utils/username_cache.py.
-        from .utils.username_cache import get_display_name as _get_display_name
-
-        name_cache: Dict[int, str] = {}
-        if missing_requester_ids and "bot" in globals():
-            for uid in list(missing_requester_ids):
-                display = await _get_display_name(uid, bot, guild_id=YOUR_GUILD_ID)
-                if display:
-                    name_cache[uid] = display
-
-        assignee_name_cache: Dict[int, str] = {}
-        if missing_assignee_ids and "bot" in globals():
-            for uid in list(missing_assignee_ids):
-                display = await _get_display_name(uid, bot, guild_id=YOUR_GUILD_ID)
-                if display:
-                    assignee_name_cache[uid] = display
 
         buckets = _bucket_sub_requests(
             requested_items,
             accepted_map,
             today=today,
-            requester_names=name_cache,
-            assignee_names=assignee_name_cache,
+            requester_names=resolved_names,
+            assignee_names=resolved_names,
         )
 
         resp = web.json_response(buckets)
@@ -2331,53 +2365,52 @@ async def start_web_server(bot):
 
         now_iso = datetime.now().isoformat()
         messages_by_date = {}  #date_iso -> list of (station, requester_id, requester_name)
+        month_keys = _claim_month_keys(picks)
 
-        requested_by_id, accepted_keys = _index_sub_records(_feed._load_sub_files(
-            month_keys=None,
-            include_legacy=_feed.SUBS_LEGACY_FILE.exists(),
-        ))
-        validated_picks, claim_error = _validate_sub_claims(
-            picks, requested_by_id, accepted_keys
-        )
-        if claim_error:
-            status, message = claim_error
-            return _with_cors(web.Response(status=status, text=message), request)
+        async with _feed._SUBS_LOCK:
+            requested_by_id, accepted_keys = _index_sub_records(_feed._load_sub_files(
+                month_keys=month_keys,
+                include_legacy=_feed.SUBS_LEGACY_FILE.exists(),
+                copy=False,
+            ))
+            validated_picks, claim_error = _validate_sub_claims(
+                picks, requested_by_id, accepted_keys
+            )
+            if claim_error:
+                status, message = claim_error
+                return _with_cors(web.Response(status=status, text=message), request)
 
-        # Only append after every submitted claim has passed validation so a
-        # malformed later item cannot leave a partially applied request.
-        for pick_idx, (parent_id, station, date_iso, requester, requester_name) in enumerate(
-            validated_picks,
-            start=1,
-        ):
+            # Only append after every submitted claim has passed validation so a
+            # malformed later item cannot leave a partially applied request.
             try:
-                #Locate log file by month
-                from .handlers.feeding import _sub_month_key_from_date, _sub_log_path_from_key
-                key = _sub_month_key_from_date(date_iso) or datetime.now().strftime("%Y-%m")
-                path = _sub_log_path_from_key(key)
-                os.makedirs(os.path.dirname(path), exist_ok=True)
-                rec = {
-                    "kind": "sub_accept",
-                    "id": f"sub-accept-{int(datetime.now().timestamp()*1000)}-{pick_idx}",
-                    "parent_id": parent_id,
-                    "station": station,
-                    "stations": [station],
-                    "dates": [date_iso],
-                    "requester": str(requester) if requester else "", #Ensure string
-                    "assignee": str(user_id), #Ensure string
-                    "status": "accepted",
-                    "channel_id": 0,
-                    "message_id": 0,
-                    "created_at": now_iso,
-                    "log_month": key,
-                    "message_preview": "",
-                    "trigger_phrase": "ui_sub_claim",
-                    "requester_name": requester_name,
-                }
-                with open(path, "a", encoding="utf-8") as f:
-                    f.write(json.dumps(rec) + "\n")
-                messages_by_date.setdefault(date_iso, []).append((station, requester, requester_name))
+                for pick_idx, (parent_id, station, date_iso, requester, requester_name) in enumerate(
+                    validated_picks,
+                    start=1,
+                ):
+                    key = _feed._sub_month_key_from_date(date_iso) or datetime.now().strftime("%Y-%m")
+                    rec = {
+                        "kind": "sub_accept",
+                        "id": f"sub-accept-{int(datetime.now().timestamp()*1000)}-{pick_idx}",
+                        "parent_id": parent_id,
+                        "station": station,
+                        "stations": [station],
+                        "dates": [date_iso],
+                        "requester": str(requester) if requester else "", #Ensure string
+                        "assignee": str(user_id), #Ensure string
+                        "status": "accepted",
+                        "channel_id": 0,
+                        "message_id": 0,
+                        "created_at": now_iso,
+                        "log_month": key,
+                        "message_preview": "",
+                        "trigger_phrase": "ui_sub_claim",
+                        "requester_name": requester_name,
+                    }
+                    _feed._append_sub_record(rec, key)
+                    messages_by_date.setdefault(date_iso, []).append((station, requester, requester_name))
             except Exception:
-                continue
+                logging.exception("Exception occurred while writing sub claim log")
+                return _with_cors(web.Response(status=500, text="An internal error occurred"), request)
 
         #Notify the feeding team channel, once for the whole batch.
         try:
@@ -2439,7 +2472,12 @@ async def start_web_server(bot):
         #Labeler API routes
         *get_labeler_routes(),
     ])
+    return app
 
+
+async def start_web_server(bot):
+    """Simple web server to serve the UI and API."""
+    app = _build_web_app(bot)
     runner = web.AppRunner(app)
     try:
         await runner.setup()

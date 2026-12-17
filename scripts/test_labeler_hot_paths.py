@@ -525,11 +525,238 @@ def test_rendered_crop_cache_has_a_byte_budget() -> None:
     check("expired entries are still pruned", "old" not in cache and "new" in cache)
 
 
+def test_labeler_cv_deadline_frees_worker() -> None:
+    """_run_labeler_cv propagates remote_call_deadline and frees the worker on timeout."""
+    from types import SimpleNamespace
+    from unittest.mock import patch
+    from tomcat.handlers import labeler
+    from tomcat.vision.backend import ModalBackend, _remote_call_state
+
+    release = threading.Event()
+    started = threading.Event()
+
+    class ModalTimeout(Exception):
+        pass
+
+    class Call:
+        object_id = "fc-labeler-timeout"
+
+        def get(self, timeout=None):
+            if not release.wait(timeout):
+                raise ModalTimeout("no remote result")
+            return {"detections": []}
+
+    class Method:
+        def remote(self, *args, **kwargs):
+            started.set()
+            release.wait()
+            return {"detections": []}
+
+        def spawn(self, *args, **kwargs):
+            started.set()
+            return Call()
+
+    async def run() -> None:
+        executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="test-labeler-cv")
+        backend = ModalBackend()
+        backend._instance = SimpleNamespace(detect_and_embed=Method())
+        try:
+            with patch.object(labeler, "_LABELER_CV_EXECUTOR", executor), \
+                    patch.dict(sys.modules, {"modal.exception": SimpleNamespace(TimeoutError=ModalTimeout)}):
+                seen_deadline = await labeler._run_labeler_cv(
+                    lambda: getattr(_remote_call_state, "deadline", None),
+                    timeout_sec=1.5,
+                )
+                after_deadline = await labeler._run_labeler_cv(
+                    lambda: getattr(_remote_call_state, "deadline", None),
+                )
+                check("worker thread receives a remote_call_deadline when timeout_sec is set",
+                      isinstance(seen_deadline, float) and seen_deadline > time.monotonic())
+                check("worker thread clears deadline after the call finishes",
+                      after_deadline is None, f"after={after_deadline!r}")
+
+                timed_out = False
+                try:
+                    await asyncio.wait_for(
+                        labeler._run_labeler_cv(
+                            lambda: backend.detect_and_embed(b"img", conf=0.5, detect_imgsz=640, pad_pct=0.1),
+                            timeout_sec=0.1,
+                        ),
+                        timeout=0.5,
+                    )
+                except (asyncio.TimeoutError, TimeoutError):
+                    timed_out = True
+                check("stalled Modal call times out within labeler budget", timed_out)
+                check("stalled Modal call started via spawn", started.is_set())
+
+                try:
+                    next_result = await asyncio.wait_for(
+                        labeler._run_labeler_cv(lambda: "next-labeler-call", timeout_sec=1.0),
+                        timeout=1.0,
+                    )
+                except (asyncio.TimeoutError, TimeoutError):
+                    next_result = "worker-wedged"
+                check("next labeler CV call runs on the freed worker",
+                      next_result == "next-labeler-call", f"got={next_result!r}")
+        finally:
+            release.set()
+            executor.shutdown(wait=True, cancel_futures=True)
+
+    asyncio.run(run())
+
+
+def test_detector_warm_task_uses_bounded_timeout() -> None:
+    """Startup detector warmup passes a bounded timeout to _run_labeler_cv."""
+    from unittest.mock import patch
+    from tomcat.handlers import labeler
+
+    seen: list[object] = []
+
+    async def fake_run_cv(fn, *args, timeout_sec=None, **kwargs):
+        seen.append((fn, timeout_sec))
+        raise TimeoutError("warm timed out")
+
+    async def run() -> None:
+        orig_done = labeler._detector_warm_done
+        orig_task = labeler._detector_warm_task
+        try:
+            labeler._detector_warm_done = False
+            labeler._detector_warm_task = None
+            with patch.object(labeler, "_run_labeler_cv", side_effect=fake_run_cv):
+                labeler._kick_detector_warm_task()
+                task = labeler._detector_warm_task
+                check("detector warm task was scheduled", task is not None)
+                if task is not None:
+                    await asyncio.wait_for(task, timeout=1.0)
+            check("detector warm passes a positive bounded timeout",
+                  len(seen) == 1 and seen[0][1] == labeler._DETECTOR_WARM_TIMEOUT_SEC and float(seen[0][1]) > 0,
+                  f"seen={seen!r}")
+            check("detector warm marks done after timeout", labeler._detector_warm_done is True)
+        finally:
+            labeler._detector_warm_done = orig_done
+            labeler._detector_warm_task = orig_task
+
+    asyncio.run(run())
+
+
+def test_labeler_cv_endpoints_return_504_and_release_semaphores() -> None:
+    """All four labeler CV endpoints return HTTP 504 on TimeoutError and free semaphores."""
+    import io
+    from types import SimpleNamespace
+    from unittest.mock import patch
+    from PIL import Image
+    from tomcat.handlers import labeler
+
+    buf = io.BytesIO()
+    Image.new("RGB", (64, 64), color=(128, 128, 128)).save(buf, format="JPEG")
+    jpeg_bytes = buf.getvalue()
+
+    class FakeRequest:
+        def __init__(self, payload: dict):
+            self._payload = payload
+            self.headers: dict[str, str] = {}
+
+        async def json(self):
+            return dict(self._payload)
+
+    async def fake_cached_image(_serial: int):
+        return jpeg_bytes
+
+    async def run() -> None:
+        passed_timeouts: list[tuple[str, object]] = []
+
+        async def run_cv_timeout(fn, *args, timeout_sec=None, **kwargs):
+            passed_timeouts.append((getattr(fn, "__name__", str(fn)), timeout_sec))
+            raise TimeoutError("synthetic modal budget exhausted")
+
+        async def run_cv_detect_ok_sam_timeout(fn, *args, timeout_sec=None, **kwargs):
+            name = getattr(fn, "__name__", str(fn))
+            passed_timeouts.append((name, timeout_sec))
+            if name == "detect":
+                return SimpleNamespace(
+                    boxed_jpeg=b"",
+                    image_size=(64, 64),
+                    results=[{"box": (4.0, 4.0, 40.0, 40.0), "conf": 0.9}],
+                )
+            raise TimeoutError("synthetic sam budget exhausted")
+
+        orig_streak = labeler._identify_prefetch_timeout_streak
+        orig_backoff = labeler._identify_prefetch_backoff_until_mono
+        labeler._detect_result_cache.clear()
+        labeler._refine_result_cache.clear()
+        labeler._identify_result_cache.clear()
+        try:
+            labeler._identify_prefetch_timeout_streak = 0
+            labeler._identify_prefetch_backoff_until_mono = 0.0
+
+            with patch.object(labeler.labeler_cache, "get_cached_image_async", side_effect=fake_cached_image), \
+                    patch.object(labeler, "_run_labeler_cv", side_effect=run_cv_timeout):
+                detect_sem_before = labeler._detect_sem._value
+                resp = await labeler.post_detect(FakeRequest({"serial": 1001, "fast": True}))
+                check("post_detect returns 504 on detect TimeoutError", resp.status == 504, f"status={resp.status}")
+                check("post_detect releases _detect_sem on TimeoutError",
+                      labeler._detect_sem._value == detect_sem_before)
+
+                refine_sem_before = labeler._refine_sem._value
+                resp = await labeler.post_refine(FakeRequest({"serial": 1002, "boxes": ["0.5 0.5 0.4 0.4"]}))
+                check("post_refine returns 504 on TimeoutError", resp.status == 504, f"status={resp.status}")
+                check("post_refine releases _refine_sem on TimeoutError",
+                      labeler._refine_sem._value == refine_sem_before)
+
+                identify_sem_before = labeler._identify_sem._value
+                resp = await labeler.post_identify(FakeRequest({
+                    "serial": 1003,
+                    "boxes": ["0.5 0.5 0.4 0.4"],
+                    "prefetch": True,
+                }))
+                check("post_identify returns 504 on TimeoutError", resp.status == 504, f"status={resp.status}")
+                check("post_identify releases _identify_sem on TimeoutError",
+                      labeler._identify_sem._value == identify_sem_before)
+                check("post_identify prefetch timeout increments backoff streak",
+                      labeler._identify_prefetch_timeout_streak == 1
+                      and labeler._identify_prefetch_backoff_until_mono > time.monotonic())
+
+                manual_sem_before = labeler._manual_sem._value
+                resp = await labeler.post_manual_candidates(FakeRequest({
+                    "serial": 1004,
+                    "box": "0.5 0.5 0.4 0.4",
+                }))
+                check("post_manual_candidates returns 504 on TimeoutError", resp.status == 504, f"status={resp.status}")
+                check("post_manual_candidates releases _manual_sem on TimeoutError",
+                      labeler._manual_sem._value == manual_sem_before)
+
+            with patch.object(labeler.labeler_cache, "get_cached_image_async", side_effect=fake_cached_image), \
+                    patch.object(labeler, "_run_labeler_cv", side_effect=run_cv_detect_ok_sam_timeout):
+                detect_sem_before = labeler._detect_sem._value
+                resp = await labeler.post_detect(FakeRequest({"serial": 1005, "fast": False}))
+                check("post_detect returns 504 on inline SAM TimeoutError", resp.status == 504, f"status={resp.status}")
+                check("post_detect releases _detect_sem on inline SAM TimeoutError",
+                      labeler._detect_sem._value == detect_sem_before)
+
+            check("all endpoint CV calls passed explicit timeout_sec",
+                  all(t is not None and float(t) > 0 for _name, t in passed_timeouts) and len(passed_timeouts) == 6,
+                  f"passed={passed_timeouts!r}")
+        finally:
+            labeler._identify_prefetch_timeout_streak = orig_streak
+            labeler._identify_prefetch_backoff_until_mono = orig_backoff
+            labeler._detect_result_cache.clear()
+            labeler._refine_result_cache.clear()
+            labeler._identify_result_cache.clear()
+
+    asyncio.run(run())
+
+
 def main() -> int:
     print("labeler hot paths")
     print("=" * 70)
     print("executor isolation")
     test_labeler_work_does_not_wait_for_default_executor()
+    print("labeler CV deadline propagation")
+    test_labeler_cv_deadline_frees_worker()
+    print("detector warm timeout")
+    test_detector_warm_task_uses_bounded_timeout()
+    print("labeler CV endpoint 504 handling")
+    test_labeler_cv_endpoints_return_504_and_release_semaphores()
     print("reference-cache memory bound")
     test_reference_cache_builds_in_bounded_batches()
     print("crop index rebuild")

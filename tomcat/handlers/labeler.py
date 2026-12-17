@@ -1,4 +1,4 @@
-﻿"""API endpoints for the web-based image labeling tool.
+"""API endpoints for the web-based image labeling tool.
 
 Routes:
   GET  /api/labeler/queue/detect    - Serials needing detector labels
@@ -1163,6 +1163,9 @@ _PHOTO_METADATA_CACHE_REFRESH_COOLDOWN_SEC = max(
 )
 _photo_metadata_cache_refresh_task: Optional[asyncio.Task] = None
 _photo_metadata_cache_refresh_next_allowed_mono: float = 0.0
+_photo_metadata_cache_refresh_pending: bool = False
+_photo_metadata_cache_refresh_pending_reason: str = ""
+_photo_metadata_cache_refresh_timer_task: Optional[asyncio.Task] = None
 _QUEUE_CACHE_WARM_COOLDOWN_SEC = max(
     1.0,
     float(os.getenv("LABELER_QUEUE_CACHE_WARM_COOLDOWN_SEC", "8") or "8"),
@@ -4055,34 +4058,87 @@ def _hash_cache_key(*parts: Any) -> str:
     return h.hexdigest()
 
 
+def _schedule_trailing_photo_metadata_cache_refresh() -> None:
+    """Schedule one trailing metadata cache refresh for when the cooldown ends."""
+    global _photo_metadata_cache_refresh_timer_task
+    timer = _photo_metadata_cache_refresh_timer_task
+    if timer is not None and not timer.done():
+        return
+
+    async def _wait_and_kick() -> None:
+        global _photo_metadata_cache_refresh_timer_task
+        try:
+            while True:
+                remaining = float(_photo_metadata_cache_refresh_next_allowed_mono) - time.monotonic()
+                if remaining <= 0.0:
+                    break
+                await asyncio.sleep(remaining)
+        finally:
+            _photo_metadata_cache_refresh_timer_task = None
+        if not _photo_metadata_cache_refresh_pending:
+            return
+        pending_reason = _photo_metadata_cache_refresh_pending_reason or "trailing"
+        _kickoff_photo_metadata_cache_refresh(pending_reason)
+
+    try:
+        _photo_metadata_cache_refresh_timer_task = asyncio.create_task(_wait_and_kick())
+    except Exception:
+        _photo_metadata_cache_refresh_timer_task = None
+
+
 def _kickoff_photo_metadata_cache_refresh(reason: str = "") -> None:
-    """Refresh the local photo metadata cache in a worker thread."""
+    """Refresh the local photo metadata cache in a worker thread.
+
+    If a refresh is already running or within the cooldown window, mark a
+    trailing refresh pending so rapid consecutive saves always converge to
+    fresh metadata rows and reference caches without waiting for TTL expiry.
+    """
     global _photo_metadata_cache_refresh_task, _photo_metadata_cache_refresh_next_allowed_mono
+    global _photo_metadata_cache_refresh_pending, _photo_metadata_cache_refresh_pending_reason
     now_mono = time.monotonic()
+    clean_reason = str(reason or "").strip()
     active = _photo_metadata_cache_refresh_task
     if active is not None and not active.done():
+        _photo_metadata_cache_refresh_pending = True
+        if clean_reason:
+            _photo_metadata_cache_refresh_pending_reason = clean_reason
         return
     if now_mono < float(_photo_metadata_cache_refresh_next_allowed_mono):
+        _photo_metadata_cache_refresh_pending = True
+        if clean_reason:
+            _photo_metadata_cache_refresh_pending_reason = clean_reason
+        _schedule_trailing_photo_metadata_cache_refresh()
         return
+    _photo_metadata_cache_refresh_pending = False
+    _photo_metadata_cache_refresh_pending_reason = ""
+    prev_next_allowed = _photo_metadata_cache_refresh_next_allowed_mono
     _photo_metadata_cache_refresh_next_allowed_mono = now_mono + float(_PHOTO_METADATA_CACHE_REFRESH_COOLDOWN_SEC)
 
     async def _run() -> None:
         global _photo_metadata_cache_refresh_task
+        global _manual_metadata_ref_built_mono, _photo_crop_index_built_mono
         try:
             await asyncio.to_thread(force_refresh_photo_rows_cache)
+            # Mark reference caches stale only after fresh rows are loaded so
+            # readers keep serving warm entries until new metadata is ready.
+            _manual_metadata_ref_built_mono = 0.0
+            _photo_crop_index_built_mono = 0.0
         except Exception as e:
             log_action(
                 "labeler_photo_metadata_cache_refresh_error",
-                f"reason={str(reason or '').strip() or 'unknown'}",
+                f"reason={clean_reason or 'unknown'}",
                 f"{type(e).__name__}: {e!r}",
             )
         finally:
             _photo_metadata_cache_refresh_task = None
+            if _photo_metadata_cache_refresh_pending:
+                _schedule_trailing_photo_metadata_cache_refresh()
 
     try:
         _photo_metadata_cache_refresh_task = asyncio.create_task(_run())
     except Exception:
         _photo_metadata_cache_refresh_task = None
+        _photo_metadata_cache_refresh_next_allowed_mono = prev_next_allowed
 
 
 def _identify_should_trace(prefetch: bool) -> bool:
@@ -6725,11 +6781,27 @@ def _apply_save_updates_sync(updates: List[Dict[str, Any]], actor_name: str) -> 
     return local_photos.update_metadata_annotations(updates, actor_name, refresh=False)
 
 
+def _evict_photo_crop_index_serials(serials: Optional[List[int]] = None) -> int:
+    """Remove only the specified serials from _photo_crop_index_cache."""
+    target_serials: Set[int] = set()
+    for item in serials or []:
+        try:
+            sn = int(item)
+        except Exception:
+            continue
+        if sn > 0:
+            target_serials.add(sn)
+    if not target_serials or not _photo_crop_index_cache:
+        return 0
+    stale_keys = [key for key in list(_photo_crop_index_cache.keys()) if int(key[0]) in target_serials]
+    for key in stale_keys:
+        _photo_crop_index_cache.pop(key, None)
+    return len(stale_keys)
+
+
 async def post_save(request: web.Request) -> web.Response:
     """Batch save annotations to the local metadata CSV."""
     try:
-        global _manual_metadata_ref_cache, _manual_metadata_ref_built_mono
-        global _photo_crop_index_cache, _photo_crop_index_built_mono
         data = await request.json()
         if not isinstance(data, dict):
             return _with_cors(web.Response(status=400, text="Invalid request"), request)
@@ -6757,19 +6829,14 @@ async def post_save(request: web.Request) -> web.Response:
             except Exception as e:
                 log_action("labeler_flag_incorrect_queue_drop_error", "error", f"{type(e).__name__}: {e!r}")
 
-    # Refresh local photo metadata cache in background to avoid blocking the event loop
-        # (gspread/requests is synchronous and can stall Discord heartbeats).
-        _kickoff_photo_metadata_cache_refresh("post_save")
-        _manual_metadata_ref_cache = {}
-        _manual_metadata_ref_built_mono = 0.0
-        _photo_crop_index_cache = {}
-        _photo_crop_index_built_mono = 0.0
-        #Saving happens constantly while labeling. Clearing every rendered ref
-        #crop each time forced the UI (which fetches ref crops 12 at a time) to
-        #re-render the whole gallery from disk after every save, so evict only
-        #the serials this save actually touched.
+        # Saving happens constantly while labeling. Evict only the serials this
+        # save touched from the crop index and rendered crop cache, and let the
+        # background metadata refresh mark the full reference caches stale once
+        # fresh rows have actually been loaded.
         saved_serials = [int(sn) for sn in save_outcome.get("saved_serials", [])]
+        _evict_photo_crop_index_serials(saved_serials)
         _drop_ref_crop_renders_for_serials(saved_serials)
+        _kickoff_photo_metadata_cache_refresh("post_save")
 
         saved_count = int(save_outcome.get("saved", len(saved_serials)) or 0)
         requested_count = int(save_outcome.get("requested", len(updates)) or 0)

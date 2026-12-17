@@ -11,7 +11,10 @@ from typing import Any
 import asyncio
 import csv
 import json
+import os
 import random
+import tempfile
+import threading
 import time
 from .sheets_client import sheets_client
 from . import local_photos
@@ -35,10 +38,11 @@ COL_BOX_CAT_IDS = 9
 _CAT_PREFIX_RE = re.compile(r"^\s*\d+\s*[.)\-:]?\s*")
 _LABEL_SPLIT_RE = re.compile(r"[|,;/]+")
 
+_PHOTO_METADATA_CACHE_LOCK = threading.Lock()
 _PHOTO_METADATA_ROWS_CACHE: list[list[str]] | None = None
 _PHOTO_METADATA_ROWS_TS: float = 0.0  # monotonic for in-memory cache
 #(mtime_ns, size) of the metadata CSV the cached rows were built from, or None
-#when the rows came from the on-disk snapshot and the source state is unknown.
+#when the rows came from an older on-disk snapshot without a signature.
 _PHOTO_METADATA_ROWS_SIG: tuple[int, int] | None = None
 _PHOTO_METADATA_SNAPSHOT = Path("cache") / "sheets" / "photo_metadata_rows.json"
 _PHOTO_METADATA_INDEX_CACHE: dict[str, list[list[str]]] | None = None
@@ -163,9 +167,23 @@ def _fetch_photo_metadata_rows_live() -> list[list[str]]:
     ]]
     try:
         with path.open("r", newline="", encoding="utf-8-sig") as handle:
-            reader = csv.DictReader(handle)
-            for raw in reader:
-                labels = str((raw or {}).get("Box Cat IDs", "") or "").strip()
+            reader = csv.reader(handle)
+            try:
+                header = next(reader)
+            except StopIteration:
+                return rows
+            col_index = {name: idx for idx, name in enumerate(header)}
+            idx_labels = col_index.get("Box Cat IDs", -1)
+            idx_url = col_index.get("Discord URL", -1)
+            idx_serial = col_index.get("Serial Number", -1)
+            idx_coords = col_index.get("Box Coordinates", -1)
+            idx_author = col_index.get("Label Author", -1)
+            idx_comments = col_index.get("Comments", -1)
+            for record in reader:
+                if not record:
+                    continue
+                count = len(record)
+                labels = record[idx_labels].strip() if 0 <= idx_labels < count else ""
                 rows.append([
                     labels.replace("|", ", "),
                     "",
@@ -173,43 +191,77 @@ def _fetch_photo_metadata_rows_live() -> list[list[str]]:
                     "",
                     "",
                     "",
-                    str((raw or {}).get("Discord URL", "") or ""),
-                    str((raw or {}).get("Serial Number", "") or ""),
-                    str((raw or {}).get("Box Coordinates", "") or ""),
+                    record[idx_url] if 0 <= idx_url < count else "",
+                    record[idx_serial] if 0 <= idx_serial < count else "",
+                    record[idx_coords] if 0 <= idx_coords < count else "",
                     labels,
-                    str((raw or {}).get("Label Author", "") or ""),
-                    str((raw or {}).get("Comments", "") or ""),
+                    record[idx_author] if 0 <= idx_author < count else "",
+                    record[idx_comments] if 0 <= idx_comments < count else "",
                 ])
     except Exception:
         return []
     return rows
 
-def _load_photo_metadata_snapshot() -> tuple[list[list[str]] | None, float]:
+def _load_photo_metadata_snapshot() -> tuple[list[list[str]] | None, float, tuple[int, int] | None]:
     """Load the cached photo metadata snapshot from disk."""
     try:
         data = json.loads(_PHOTO_METADATA_SNAPSHOT.read_text(encoding="utf-8"))
         rows = data.get("rows")
         ts = float(data.get("ts") or 0.0)
+        raw_sig = data.get("sig")
+        sig: tuple[int, int] | None = None
+        if isinstance(raw_sig, (list, tuple)) and len(raw_sig) == 2:
+            try:
+                sig = (int(raw_sig[0]), int(raw_sig[1]))
+            except Exception:
+                sig = None
         if isinstance(rows, list):
-            return rows, ts
+            return rows, ts, sig
     except Exception:
         pass
-    return None, 0.0
+    return None, 0.0, None
 
-def _write_photo_metadata_snapshot(rows: list[list[str]]) -> None:
-    """Write the photo metadata snapshot to disk with current Unix timestamp."""
+def _write_photo_metadata_snapshot(
+    rows: list[list[str]],
+    signature: tuple[int, int] | None = None,
+) -> None:
+    """Atomically write the photo metadata snapshot with Unix timestamp and CSV signature."""
+    tmp_path: Path | None = None
     try:
         _PHOTO_METADATA_SNAPSHOT.parent.mkdir(parents=True, exist_ok=True)
-        _PHOTO_METADATA_SNAPSHOT.write_text(json.dumps({"ts": time.time(), "rows": rows}), encoding="utf-8")
+        payload: dict[str, Any] = {"ts": time.time(), "rows": rows}
+        if signature is not None:
+            payload["sig"] = [int(signature[0]), int(signature[1])]
+        with tempfile.NamedTemporaryFile(
+            mode="w",
+            encoding="utf-8",
+            dir=str(_PHOTO_METADATA_SNAPSHOT.parent),
+            prefix=f".{_PHOTO_METADATA_SNAPSHOT.name}.",
+            suffix=".tmp",
+            delete=False,
+        ) as handle:
+            tmp_path = Path(handle.name)
+            json.dump(payload, handle)
+        os.replace(tmp_path, _PHOTO_METADATA_SNAPSHOT)
     except Exception:
-        pass
+        if tmp_path is not None:
+            try:
+                tmp_path.unlink(missing_ok=True)
+            except Exception:
+                pass
+
+
+def _reset_photo_metadata_index_locked() -> None:
+    """Invalidate the derived photo metadata lookup index while holding _PHOTO_METADATA_CACHE_LOCK."""
+    global _PHOTO_METADATA_INDEX_CACHE, _PHOTO_METADATA_INDEX_TS
+    _PHOTO_METADATA_INDEX_CACHE = None
+    _PHOTO_METADATA_INDEX_TS = 0.0
 
 
 def _reset_photo_metadata_index() -> None:
     """Invalidate the derived photo metadata lookup index."""
-    global _PHOTO_METADATA_INDEX_CACHE, _PHOTO_METADATA_INDEX_TS
-    _PHOTO_METADATA_INDEX_CACHE = None
-    _PHOTO_METADATA_INDEX_TS = 0.0
+    with _PHOTO_METADATA_CACHE_LOCK:
+        _reset_photo_metadata_index_locked()
 
 
 def _build_photo_metadata_index(rows: list[list[str]]) -> dict[str, list[list[str]]]:
@@ -234,12 +286,21 @@ def _get_photo_metadata_index(ttl_sec: int | None = None) -> dict[str, list[list
     rows = get_photo_metadata_rows(ttl_sec)
     if not rows:
         return {}
-    rows_ts = float(_PHOTO_METADATA_ROWS_TS)
-    if _PHOTO_METADATA_INDEX_CACHE is not None and _PHOTO_METADATA_INDEX_TS == rows_ts:
-        return _PHOTO_METADATA_INDEX_CACHE
-    index = _build_photo_metadata_index(rows)
-    _PHOTO_METADATA_INDEX_CACHE = index
-    _PHOTO_METADATA_INDEX_TS = rows_ts
+    with _PHOTO_METADATA_CACHE_LOCK:
+        cached_rows = _PHOTO_METADATA_ROWS_CACHE
+        rows_ts = float(_PHOTO_METADATA_ROWS_TS)
+        if (
+            cached_rows is not None
+            and _PHOTO_METADATA_INDEX_CACHE is not None
+            and _PHOTO_METADATA_INDEX_TS == rows_ts
+        ):
+            return _PHOTO_METADATA_INDEX_CACHE
+        target_rows = cached_rows if cached_rows is not None else rows
+    index = _build_photo_metadata_index(target_rows)
+    with _PHOTO_METADATA_CACHE_LOCK:
+        if _PHOTO_METADATA_ROWS_CACHE is target_rows and float(_PHOTO_METADATA_ROWS_TS) == rows_ts:
+            _PHOTO_METADATA_INDEX_CACHE = index
+            _PHOTO_METADATA_INDEX_TS = rows_ts
     return index
 
 
@@ -279,29 +340,41 @@ def force_refresh_photo_rows_cache() -> list[list[str]]:
     snapshot on every single request while never finding anything new.
     """
     global _PHOTO_METADATA_ROWS_CACHE, _PHOTO_METADATA_ROWS_TS, _PHOTO_METADATA_ROWS_SIG
+    global _PHOTO_METADATA_INDEX_TS
     signature = _metadata_csv_signature()
-    if (
-        _PHOTO_METADATA_ROWS_CACHE is not None
-        and _PHOTO_METADATA_ROWS_SIG is not None
-        and signature is not None
-        and signature == _PHOTO_METADATA_ROWS_SIG
-    ):
-        return _PHOTO_METADATA_ROWS_CACHE
+    with _PHOTO_METADATA_CACHE_LOCK:
+        if (
+            _PHOTO_METADATA_ROWS_CACHE is not None
+            and _PHOTO_METADATA_ROWS_SIG is not None
+            and signature is not None
+            and signature == _PHOTO_METADATA_ROWS_SIG
+        ):
+            now_mono = time.monotonic()
+            prev_ts = _PHOTO_METADATA_ROWS_TS
+            _PHOTO_METADATA_ROWS_TS = now_mono
+            if _PHOTO_METADATA_INDEX_CACHE is not None and _PHOTO_METADATA_INDEX_TS == prev_ts:
+                _PHOTO_METADATA_INDEX_TS = now_mono
+            return _PHOTO_METADATA_ROWS_CACHE
     try:
         rows = _fetch_photo_metadata_rows_live()
         if not rows:
-            return _PHOTO_METADATA_ROWS_CACHE or []
-        _PHOTO_METADATA_ROWS_CACHE, _PHOTO_METADATA_ROWS_TS = rows, time.monotonic()
-        _PHOTO_METADATA_ROWS_SIG = signature
-        _reset_photo_metadata_index()
-        _write_photo_metadata_snapshot(rows)
+            with _PHOTO_METADATA_CACHE_LOCK:
+                return _PHOTO_METADATA_ROWS_CACHE or []
+        with _PHOTO_METADATA_CACHE_LOCK:
+            _PHOTO_METADATA_ROWS_CACHE = rows
+            _PHOTO_METADATA_ROWS_TS = time.monotonic()
+            _PHOTO_METADATA_ROWS_SIG = signature
+            _reset_photo_metadata_index_locked()
+        _write_photo_metadata_snapshot(rows, signature)
         return rows
     except Exception:
-        return _PHOTO_METADATA_ROWS_CACHE or []
+        with _PHOTO_METADATA_CACHE_LOCK:
+            return _PHOTO_METADATA_ROWS_CACHE or []
 
 def get_photo_metadata_rows(ttl_sec: int | None = None) -> list[list[str]]:
     """Fetch local photo metadata rows with in-memory + on-disk caching."""
     global _PHOTO_METADATA_ROWS_CACHE, _PHOTO_METADATA_ROWS_TS, _PHOTO_METADATA_ROWS_SIG
+    global _PHOTO_METADATA_INDEX_TS
     ttl = int(
         ttl_sec
         if ttl_sec is not None
@@ -311,34 +384,70 @@ def get_photo_metadata_rows(ttl_sec: int | None = None) -> list[list[str]]:
     now_mono = time.monotonic()
     now_unix = time.time()
     # In-memory cache (uses monotonic, session-only)
-    if _PHOTO_METADATA_ROWS_CACHE is not None and (now_mono - _PHOTO_METADATA_ROWS_TS) < ttl:
-        return _PHOTO_METADATA_ROWS_CACHE
-    # On-disk snapshot (uses Unix epoch, survives restarts)
-    snap_rows, snap_ts = _load_photo_metadata_snapshot()
-    if snap_rows is not None and (now_unix - snap_ts) < ttl:
-        _PHOTO_METADATA_ROWS_CACHE, _PHOTO_METADATA_ROWS_TS = snap_rows, now_mono
-        _PHOTO_METADATA_ROWS_SIG = None
-        _reset_photo_metadata_index()
-        return snap_rows
-    # Fetch live photo metadata
+    with _PHOTO_METADATA_CACHE_LOCK:
+        cached_rows = _PHOTO_METADATA_ROWS_CACHE
+        cached_ts = _PHOTO_METADATA_ROWS_TS
+        cached_sig = _PHOTO_METADATA_ROWS_SIG
+        if cached_rows is not None and (now_mono - cached_ts) < ttl:
+            return cached_rows
+    # On TTL expiry, verify the CSV signature before re-parsing.
     signature = _metadata_csv_signature()
+    if (
+        cached_rows is not None
+        and cached_sig is not None
+        and signature is not None
+        and signature == cached_sig
+    ):
+        with _PHOTO_METADATA_CACHE_LOCK:
+            if _PHOTO_METADATA_ROWS_CACHE is cached_rows and _PHOTO_METADATA_ROWS_SIG == signature:
+                _PHOTO_METADATA_ROWS_TS = now_mono
+                if _PHOTO_METADATA_INDEX_CACHE is not None and _PHOTO_METADATA_INDEX_TS == cached_ts:
+                    _PHOTO_METADATA_INDEX_TS = now_mono
+            return _PHOTO_METADATA_ROWS_CACHE or cached_rows
+    # On-disk snapshot (uses Unix epoch, survives restarts)
+    snap_rows, snap_ts, snap_sig = _load_photo_metadata_snapshot()
+    if snap_rows is not None:
+        sig_matches = (
+            snap_sig is not None
+            and signature is not None
+            and snap_sig == signature
+        )
+        sig_mismatch = (
+            snap_sig is not None
+            and signature is not None
+            and snap_sig != signature
+        )
+        if sig_matches or (not sig_mismatch and (now_unix - snap_ts) < ttl):
+            with _PHOTO_METADATA_CACHE_LOCK:
+                _PHOTO_METADATA_ROWS_CACHE = snap_rows
+                _PHOTO_METADATA_ROWS_TS = now_mono
+                _PHOTO_METADATA_ROWS_SIG = snap_sig
+                _reset_photo_metadata_index_locked()
+            return snap_rows
+    # Fetch live photo metadata
     try:
         rows = _fetch_photo_metadata_rows_live()
         if not rows:
-            return snap_rows or _PHOTO_METADATA_ROWS_CACHE or []
-        _PHOTO_METADATA_ROWS_CACHE, _PHOTO_METADATA_ROWS_TS = rows, now_mono
-        _PHOTO_METADATA_ROWS_SIG = signature
-        _reset_photo_metadata_index()
-        _write_photo_metadata_snapshot(rows)
+            with _PHOTO_METADATA_CACHE_LOCK:
+                return snap_rows or _PHOTO_METADATA_ROWS_CACHE or []
+        with _PHOTO_METADATA_CACHE_LOCK:
+            _PHOTO_METADATA_ROWS_CACHE = rows
+            _PHOTO_METADATA_ROWS_TS = time.monotonic()
+            _PHOTO_METADATA_ROWS_SIG = signature
+            _reset_photo_metadata_index_locked()
+        _write_photo_metadata_snapshot(rows, signature)
         return rows
     except Exception:
         # Fallback to whatever snapshot we have
         if snap_rows is not None:
-            _PHOTO_METADATA_ROWS_CACHE, _PHOTO_METADATA_ROWS_TS = snap_rows, now_mono
-            _PHOTO_METADATA_ROWS_SIG = None
-            _reset_photo_metadata_index()
+            with _PHOTO_METADATA_CACHE_LOCK:
+                _PHOTO_METADATA_ROWS_CACHE = snap_rows
+                _PHOTO_METADATA_ROWS_TS = time.monotonic()
+                _PHOTO_METADATA_ROWS_SIG = snap_sig
+                _reset_photo_metadata_index_locked()
             return snap_rows
-        return []
+        with _PHOTO_METADATA_CACHE_LOCK:
+            return _PHOTO_METADATA_ROWS_CACHE or []
 
 def _entry_serial(entry: dict) -> int:
     """Serial number of a photo row, or 0 when it has none."""
@@ -388,13 +497,13 @@ async def get_most_recent_photo(full_name: str, _retried: bool = False) -> dict 
     """
     display_name = _display_label(full_name) or str(full_name or "").strip()
     try:
-        matches = _local_photo_matches(full_name)
+        matches = await asyncio.to_thread(_local_photo_matches, full_name)
     except Exception as e:
         return f"Photo metadata error: {e}"
 
     if not matches:
         if not _retried:
-            force_refresh_photo_rows_cache()
+            await asyncio.to_thread(force_refresh_photo_rows_cache)
             return await get_most_recent_photo(full_name, _retried=True)
         return f"No photos found for {display_name}."
 
@@ -405,13 +514,13 @@ async def get_recent_photo(full_name: str, _retried: bool = False) -> dict | str
     """A random photo from a cat's history, with where it falls in that history."""
     display_name = _display_label(full_name) or str(full_name or "").strip()
     try:
-        matches = _local_photo_matches(full_name)
+        matches = await asyncio.to_thread(_local_photo_matches, full_name)
     except Exception as e:
         return f"Photo metadata error: {e}"
 
     if not matches:
         if not _retried:
-            force_refresh_photo_rows_cache()
+            await asyncio.to_thread(force_refresh_photo_rows_cache)
             return await get_recent_photo(full_name, _retried=True)
         return f"No recent photos for '{display_name}'."
 

@@ -380,6 +380,8 @@ async def _resolve_member_once(
     if not member and guild:
         try:
             member = await guild.fetch_member(user_id)
+        except (discord.NotFound, discord.Forbidden):
+            raise
         except Exception:
             member = None
     return guild, member
@@ -402,7 +404,12 @@ async def _resolve_member(user_id: int) -> tuple[Optional[discord.Guild], Option
                     )
             except Exception:
                 pass
-        guild, member = await _resolve_member_once(user_id)
+        try:
+            guild, member = await _resolve_member_once(user_id)
+        except (discord.NotFound, discord.Forbidden):
+            guild_id = int(UI_GUILD_ID or YOUR_GUILD_ID or 0)
+            guild = bot.get_guild(guild_id) if ("bot" in globals() and guild_id > 0) else None
+            return guild, None
         if member:
             return guild, member
         if attempt < 2:
@@ -427,7 +434,7 @@ async def _get_live_session(
     request: web.Request,
 ) -> tuple[Optional[dict], Optional[web.Response]]:
     """Re-resolve the session user against Discord so role revocations take effect immediately."""
-    session = _get_session_from_request(request)
+    session = request["tc_verified_session"] if "tc_verified_session" in request else _get_session_from_request(request)
     if not session:
         _debug("live-session missing session")
         return None, _with_cors(web.Response(status=401, text="Missing or invalid session"), request)
@@ -441,6 +448,7 @@ async def _get_live_session(
     if not guild or not member:
         return None, _with_cors(web.Response(status=403, text="Guild membership required"), request)
 
+    request["tc_member"] = member
     live_session = dict(session)
     live_session["permissions"] = _build_permissions([r.id for r in member.roles])
     live_session["username"] = session.get("username") or getattr(member, "name", "")
@@ -1856,23 +1864,55 @@ async def rate_limit_middleware(request: web.Request, handler):
         ]
         for k in stale_keys:
             _rate_limit_counters.pop(k, None)
-    #Evict expired spam alerts while we are already doing periodic work.
-    _evict_stale_spam_alerts()
+        #Evict expired spam alerts while we are already doing periodic work.
+        _evict_stale_spam_alerts()
+    client_ip = _trusted_client_ip(request)
+    if client_ip == "unknown":
+        peername = request.transport.get_extra_info("peername") if request.transport else None
+        if isinstance(peername, (tuple, list)) and peername:
+            client_ip = peername[0]
+        elif isinstance(peername, str):
+            client_ip = peername
+    client_id = client_ip or "unknown"
     is_labeler_api = request.path.startswith("/api/labeler") and request.method != "OPTIONS"
     labeler_session: dict | None = None
     if is_labeler_api:
+        # A signed session gets its own failure bucket even on shared campus Wi-Fi.
+        # Live membership, permissions and CSRF are still checked below.
+        signed = _get_session_from_request(request)
+        request["tc_verified_session"] = signed
+        signed_id = (signed or {}).get("user_id")
+        unauth_key = (f"labeler:failed-user:{signed_id}" if signed_id
+                      else f"labeler:unauth:{client_id}")
+        now_auth = time.time()
+        unauth_bucket = _rate_limit_counters.get(unauth_key)
+        if unauth_bucket is not None:
+            while unauth_bucket and now_auth - unauth_bucket[0] > RATE_LIMIT_WINDOW_SECONDS:
+                unauth_bucket.popleft()
+            if len(unauth_bucket) >= RATE_LIMIT_MAX_REQUESTS:
+                route_resource = getattr(getattr(request.match_info, "route", None), "resource", None)
+                route = str(getattr(route_resource, "canonical", "") or request.path)
+                log_action(
+                    "labeler_http_rate_limited",
+                    f"{request.method} {route}; uid=; session=",
+                    f"status=429; limit={RATE_LIMIT_MAX_REQUESTS}",
+                )
+                return _with_cors(web.Response(status=429, text="Too many requests"), request)
         session, error = await _get_live_session(request)
         if error:
+            _rate_limit_counters.setdefault(unauth_key, deque()).append(time.time())
             return error
         request["tc_session"] = session
         labeler_session = session
         perms = session.get("permissions", {}) or {}
         if not (perms.get("is_officer") or perms.get("can_label_photos")):
+            _rate_limit_counters.setdefault(unauth_key, deque()).append(time.time())
             return _with_cors(web.Response(status=403, text="Not authorized for labeler"), request)
         if request.method not in {"GET", "HEAD", "OPTIONS"}:
             expected = str(session.get("csrf") or "")
             provided = request.headers.get("X-CSRF-Token") or request.headers.get("X-TC-CSRF") or ""
             if not expected or not provided or not hmac.compare_digest(expected, str(provided)):
+                _rate_limit_counters.setdefault(unauth_key, deque()).append(time.time())
                 return _with_cors(web.Response(status=403, text="Missing or invalid CSRF token"), request)
 
     labeler_payload: dict = {}
@@ -1882,25 +1922,22 @@ async def rate_limit_middleware(request: web.Request, handler):
         if request.method not in {"GET", "HEAD"} and request.content_type == "application/json":
             try:
                 payload = await request.json()
+                request["labeler_json_parsed"] = True
+                request["labeler_json_body"] = payload
+                request["labeler_json_error"] = None
                 if isinstance(payload, dict):
                     labeler_payload = payload
                     labeler_session_id = str(
                         payload.get("labeler_session_id") or labeler_session_id
                     ).strip()
-            except Exception:
+            except Exception as exc:
                 #The endpoint keeps ownership of malformed request handling.
-                pass
+                request["labeler_json_parsed"] = True
+                request["labeler_json_body"] = None
+                request["labeler_json_error"] = exc
         if not re.fullmatch(r"[A-Za-z0-9_-]{12,64}", labeler_session_id):
             labeler_session_id = ""
 
-    client_ip = _trusted_client_ip(request)
-    if client_ip == "unknown":
-        peername = request.transport.get_extra_info("peername") if request.transport else None
-        if isinstance(peername, (tuple, list)) and peername:
-            client_ip = peername[0]
-        elif isinstance(peername, str):
-            client_ip = peername
-    client_id = client_ip or "unknown"
     max_requests = RATE_LIMIT_MAX_REQUESTS
     if is_labeler_api:
         user_id = str((labeler_session or {}).get("user_id") or "").strip() or client_id
@@ -2377,8 +2414,10 @@ def _build_web_app(bot) -> web.Application:
         if not user_id:
             return _with_cors(web.Response(status=400, text="No user"), request)
 
-        #Find the member in the guild
-        guild, member = await _resolve_member(int(user_id))
+        #Reuse the member already resolved by _authorized/_get_live_session.
+        member = request.get("tc_member")
+        if member is None:
+            _, member = await _resolve_member(int(user_id))
         
         if member and member.voice:
             try:

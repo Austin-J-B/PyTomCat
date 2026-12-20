@@ -97,3 +97,4 @@ jobs:
           node scripts/test_ui_security.js
           node scripts/test_discord_sdk_lazy_load.js
           node scripts/test_lazy_bootstrap.js
+          node scripts/test_labeler_canvas_perf.js

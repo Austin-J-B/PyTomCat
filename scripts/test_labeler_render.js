@@ -685,6 +685,7 @@ function testTeardownAndResetCleanup() {
         + 'let manualPrefetchRequested = false; let pendingUndoRestore = null;'
         + 'let prefetchedClaims = new Map(); let currentSamMaskTiles = [{ png_b64: "abc" }];'
         + 'function _maybeReportRenderPerf() {} function releaseCurrentClaim() {} function stopMovementLoop() {}'
+        + 'function cancelScheduledCanvasDraw() {}'
         + 'function stopRetrainStatusPoll() {} function stopWarmLoop() {} function togglePrefetchTimer() {}'
         + 'function resetAutoSkipStreak() {} function updateFlagButtonState() {} function setWarmOverlay() {}'
         + 'function _refQueueReset() {} function _cancelClassifyItemLoadOverlayWait() {}\n'

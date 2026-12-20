@@ -520,6 +520,7 @@
     let pressedKeys = new Set();
     let movementHoldStartByKey = new Map();
     let movementFrameId = null;
+    let canvasDrawFrameId = null;
     let lastMovementFrameTs = 0;
     let movementRemainderPx = {
         tlx: 0,
@@ -606,6 +607,16 @@
     let manualSidebarRestoreScrollTop = null;
     let flagBtnEl = null;
     let flagModeHintEl = null;
+    let infoSerialEl = null;
+    let infoQueueEl = null;
+    let infoDatetimeEl = null;
+    let infoAuthorEl = null;
+    let infoChannelEl = null;
+    let infoBoxesEl = null;
+    let infoCropEl = null;
+    let infoZoomEl = null;
+    let pendingCountEl = null;
+    let saveAllBtnEl = null;
 
     //---------- Initialization ----------
 
@@ -761,6 +772,16 @@
         imageElement = document.getElementById('labeler-image');
         statusEl = document.getElementById('labeler-status');
         infoEl = document.getElementById('labeler-info');
+        infoSerialEl = document.getElementById('info-serial');
+        infoQueueEl = document.getElementById('info-queue');
+        infoDatetimeEl = document.getElementById('info-datetime');
+        infoAuthorEl = document.getElementById('info-author');
+        infoChannelEl = document.getElementById('info-channel');
+        infoBoxesEl = document.getElementById('info-boxes');
+        infoCropEl = document.getElementById('info-crop');
+        infoZoomEl = document.getElementById('info-zoom');
+        pendingCountEl = document.getElementById('pending-count');
+        saveAllBtnEl = document.getElementById('btn-save-all');
         predictionsEl = document.getElementById('labeler-predictions');
         predictionsTitleEl = document.getElementById('predictions-title');
         cropDisplayEl = document.getElementById('labeler-crop-display');
@@ -856,8 +877,8 @@
 
         //Canvas click to select box
         canvasEl.addEventListener('click', onCanvasClick);
-        canvasEl.addEventListener('wheel', onCanvasWheel, { passive: false });
-        canvasAreaEl?.addEventListener('wheel', onCanvasWheel, { passive: false });
+        const wheelTargetEl = canvasAreaEl || canvasEl;
+        wheelTargetEl?.addEventListener('wheel', onCanvasWheel, { passive: false });
         canvasEl.addEventListener('mousedown', onCanvasMouseDown);
         window.addEventListener('mousemove', onCanvasMouseMove);
         window.addEventListener('mouseup', onCanvasMouseUp);
@@ -880,13 +901,13 @@
             if (typeof ResizeObserver !== 'undefined') {
                 const observer = new ResizeObserver(() => {
                     resizeCanvasToContainer();
-                    drawCanvas();
+                    scheduleCanvasDraw();
                 });
                 observer.observe(canvasAreaEl);
             } else {
                 window.addEventListener('resize', () => {
                     resizeCanvasToContainer();
-                    drawCanvas();
+                    scheduleCanvasDraw();
                 });
             }
         }
@@ -1175,13 +1196,10 @@
         return channelId || '-';
     }
 
-    function formatTimestampCentral(rawTs) {
-        const text = String(rawTs || '').trim();
-        if (!text) return '-';
-        const dt = new Date(text);
-        if (Number.isNaN(dt.getTime())) return '-';
-        try {
-            const parts = new Intl.DateTimeFormat('en-US', {
+    let centralTimestampFormatter = null;
+    function getCentralTimestampFormatter() {
+        if (!centralTimestampFormatter) {
+            centralTimestampFormatter = new Intl.DateTimeFormat('en-US', {
                 timeZone: 'America/Chicago',
                 month: 'numeric',
                 day: 'numeric',
@@ -1189,7 +1207,18 @@
                 hour: 'numeric',
                 minute: '2-digit',
                 hour12: true,
-            }).formatToParts(dt);
+            });
+        }
+        return centralTimestampFormatter;
+    }
+
+    function formatTimestampCentral(rawTs) {
+        const text = String(rawTs || '').trim();
+        if (!text) return '-';
+        const dt = new Date(text);
+        if (Number.isNaN(dt.getTime())) return '-';
+        try {
+            const parts = getCentralTimestampFormatter().formatToParts(dt);
             const partMap = {};
             parts.forEach((part) => {
                 if (part && part.type && !(part.type in partMap)) {
@@ -5255,6 +5284,7 @@
         imageLoadToken += 1;
         activeImageLoadToken = imageLoadToken;
         stopMovementLoop();
+        cancelScheduledCanvasDraw();
         isPanning = false;
         panMoved = false;
         suppressClick = false;
@@ -5416,10 +5446,12 @@
                 setStatus(`Found ${currentBoxes.length} box(es)`);
                 updateInfo();
             } else {
+                updateInfo();
                 runDetection();
             }
         } else {
             drawCanvas();
+            updateInfo();
             setStatus(`Ready - sn${currentSerial}`);
             if (labelerMode === 'detect' && currentBoxes.length) {
                 const key = String(currentSerial || '');
@@ -5672,6 +5704,7 @@
         zoomLevel = 1.0;
         panX = 0;
         panY = 0;
+        updateZoomIndicator();
     }
 
     function clampPan(imgW, imgH, scale) {
@@ -5698,7 +5731,30 @@
         ctxCanvas.fillRect(0, 0, canvasEl.width, canvasEl.height);
     }
 
+    function cancelScheduledCanvasDraw() {
+        if (canvasDrawFrameId !== null) {
+            if (typeof cancelAnimationFrame === 'function') {
+                cancelAnimationFrame(canvasDrawFrameId);
+            }
+            canvasDrawFrameId = null;
+        }
+    }
+
+    function scheduleCanvasDraw() {
+        if (canvasDrawFrameId !== null) return;
+        if (typeof requestAnimationFrame !== 'function') {
+            drawCanvas();
+            return;
+        }
+        canvasDrawFrameId = requestAnimationFrame(() => {
+            canvasDrawFrameId = null;
+            if (!labelerActive) return;
+            drawCanvas();
+        });
+    }
+
     function drawCanvas() {
+        cancelScheduledCanvasDraw();
         if (!imageReadyForCurrentItem || !imageElement || !imageElement.complete) {
             clearCanvas();
             return;
@@ -5708,7 +5764,6 @@
         } else {
             drawDetectorView();
         }
-        updateInfo();
     }
 
     function drawDetectorView() {
@@ -5802,29 +5857,39 @@
         if (!event.persisted) teardownLabeler();
     }
 
+    function updateZoomIndicator() {
+        const zoomEl = infoZoomEl || (typeof document !== 'undefined' ? document.getElementById('info-zoom') : null);
+        if (zoomEl) {
+            zoomEl.textContent = `${Math.round(zoomLevel * 100)}%`;
+        }
+    }
+
     function updateInfo() {
-        document.getElementById('info-serial').textContent = currentSerial || '-';
+        const serialEl = infoSerialEl || document.getElementById('info-serial');
+        if (serialEl) serialEl.textContent = currentSerial || '-';
         const total = queueTotal || queue.length;
-        document.getElementById('info-queue').textContent = total ? `${Math.min(queueIndex + 1, total)} / ${total}` : '-';
-        const datetimeEl = document.getElementById('info-datetime');
+        const queueEl = infoQueueEl || document.getElementById('info-queue');
+        if (queueEl) queueEl.textContent = total ? `${Math.min(queueIndex + 1, total)} / ${total}` : '-';
+        const datetimeEl = infoDatetimeEl || document.getElementById('info-datetime');
         if (datetimeEl) {
             datetimeEl.textContent = currentItem ? itemTimestampText(currentItem) : '-';
             datetimeEl.title = String(currentItem?.timestamp || '').trim()
                 ? `${String(currentItem.timestamp).trim()} (shown in Central time)`
                 : '';
         }
-        const authorEl = document.getElementById('info-author');
+        const authorEl = infoAuthorEl || document.getElementById('info-author');
         if (authorEl) {
             authorEl.textContent = currentItem ? itemAuthorText(currentItem) : '-';
             authorEl.title = String(currentItem?.author_id || '').trim() ? `User ID: ${String(currentItem.author_id).trim()}` : '';
         }
-        const channelEl = document.getElementById('info-channel');
+        const channelEl = infoChannelEl || document.getElementById('info-channel');
         if (channelEl) {
             channelEl.textContent = currentItem ? itemChannelText(currentItem) : '-';
             channelEl.title = String(currentItem?.channel_id || '').trim() ? `Channel ID: ${String(currentItem.channel_id).trim()}` : '';
         }
-        document.getElementById('info-boxes').textContent = currentBoxes.length;
-        const cropEl = document.getElementById('info-crop');
+        const boxesEl = infoBoxesEl || document.getElementById('info-boxes');
+        if (boxesEl) boxesEl.textContent = currentBoxes.length;
+        const cropEl = infoCropEl || document.getElementById('info-crop');
         if (cropEl) {
             if ((labelerMode === 'classify' || labelerMode === 'manual') && currentBoxes.length) {
                 const idx = Math.max(0, Math.min(Number(currentCropIdx || 0), currentBoxes.length - 1));
@@ -5833,19 +5898,18 @@
                 cropEl.textContent = '-';
             }
         }
-        const zoomEl = document.getElementById('info-zoom');
-        if (zoomEl) {
-            zoomEl.textContent = `${Math.round(zoomLevel * 100)}%`;
+        updateZoomIndicator();
+        const pendingEl = pendingCountEl || document.getElementById('pending-count');
+        if (pendingEl) {
+            pendingEl.textContent = `${pendingUpdates.length} pending`;
+            pendingEl.title = pendingUpdates.lastPersistenceError
+                ? 'Pending work is in memory, but browser session recovery is unavailable.'
+                : 'Unsaved annotations in this browser tab';
+            pendingEl.classList.toggle('has-pending', pendingUpdates.length > 0);
+            pendingEl.classList.toggle('storage-error', !!pendingUpdates.lastPersistenceError);
         }
-        const pendingCountEl = document.getElementById('pending-count');
-        pendingCountEl.textContent = `${pendingUpdates.length} pending`;
-        pendingCountEl.title = pendingUpdates.lastPersistenceError
-            ? 'Pending work is in memory, but browser session recovery is unavailable.'
-            : 'Unsaved annotations in this browser tab';
-        pendingCountEl.classList.toggle('has-pending', pendingUpdates.length > 0);
-        pendingCountEl.classList.toggle('storage-error', !!pendingUpdates.lastPersistenceError);
         syncPendingUnloadWarning();
-        const saveButton = document.getElementById('btn-save-all');
+        const saveButton = saveAllBtnEl || document.getElementById('btn-save-all');
         if (saveButton && !saveInFlight) {
             saveButton.disabled = pendingUpdates.length === 0;
         }
@@ -6026,7 +6090,7 @@
         box.cx = Math.max(box.w / 2, Math.min(1 - box.w / 2, box.cx));
         box.cy = Math.max(box.h / 2, Math.min(1 - box.h / 2, box.cy));
 
-        drawCanvas();
+        scheduleCanvasDraw();
     }
 
     function addBox() {
@@ -6036,6 +6100,7 @@
         selectedBoxIdx = currentBoxes.length - 1;
         boxesTouched = true;
         drawCanvas();
+        updateInfo();
         setStatus('Added new box');
     }
 
@@ -6048,6 +6113,7 @@
         if (selectedBoxIdx < 0) selectedBoxIdx = 0;
         boxesTouched = true;
         drawCanvas();
+        updateInfo();
         setStatus('Deleted box');
     }
 
@@ -7483,6 +7549,7 @@
                 manualReviewCursor = nextCursor;
                 currentCropIdx = idx;
                 drawCanvas();
+                updateInfo();
                 loadManualCandidates();
                 return;
             }
@@ -7503,6 +7570,7 @@
         }
         loadPredictions();
         drawCanvas();
+        updateInfo();
     }
 
     function deferManualPhoto() {
@@ -7795,7 +7863,8 @@
         panX += desiredLeft - newLeft;
         panY += desiredTop - newTop;
         clampPan(imgW, imgH, newScale);
-        drawCanvas();
+        updateZoomIndicator();
+        scheduleCanvasDraw();
     }
 
     function onCanvasMouseDown(e) {
@@ -7821,7 +7890,7 @@
         baseScale = Math.min(canvasEl.width / imgW, canvasEl.height / imgH);
         const scale = baseScale * zoomLevel;
         clampPan(imgW, imgH, scale);
-        drawCanvas();
+        scheduleCanvasDraw();
     }
 
     function onCanvasMouseUp(e) {

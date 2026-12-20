@@ -44,12 +44,91 @@ async function readiness({ image = true, predictions = true, refs = false, relax
         waitMs: async ms => { now += ms; },
     };
     vm.createContext(context);
+    vm.runInContext(extract('_shouldRelaxClassifyRefWait'), context);
     vm.runInContext(extract('waitForCurrentItemReady'), context);
     const ready = await context.waitForCurrentItemReady({ serial: 12741 });
     return { ready, now, events };
 }
 
+function runOverlayWait({
+    image = true,
+    predictions = true,
+    refs = false,
+    relax = true,
+    waitStartedAt = 0,
+    startNow = 10000,
+    maxMs = 31000,
+    onBeforeFirstTick = null,
+    onTick = null,
+} = {}) {
+    let now = startNow;
+    let intervalFn = null;
+    let intervalMs = 50;
+    let cleared = false;
+    const overlayCalls = [];
+    const context = {
+        Date: { now: () => now },
+        labelerMode: 'classify',
+        currentItem: { serial: 12741 },
+        currentSerial: 12741,
+        currentBoxes: [{ x: 0, y: 0, w: 10, h: 10 }],
+        currentPredictions: predictions ? [{ candidates: [{ name: 'Cat A', refs: [] }] }] : [],
+        currentCropIdx: 0,
+        imageReadyForCurrentItem: image,
+        imageElement: { complete: image },
+        initialClassifyWarmDone: true,
+        classifyItemLoadOverlayToken: 0,
+        classifyItemLoadOverlayActive: false,
+        classifyItemLoadOverlayRelaxStartedAt: 0,
+        FLAG_CLASSIFY_READY_RELAX: relax,
+        CLASSIFY_REF_DISPLAY_WAIT_MS: 1500,
+        CLASSIFY_ITEM_DISPLAY_READY_TIMEOUT_MS: 30000,
+        getPredCacheKey: () => 'key',
+        _predictionHasOptionsForCrop: () => predictions,
+        _predictionLoadedRefsAtTargetForCrop: () => refs,
+        _predictionLoadedRefCoverageForCrop: () => ({ candidatesWithRefs: 1, targetCount: 9, coverage: 1 / 9 }),
+        setWarmOverlay: (visible, title, subtitle, pct) => {
+            overlayCalls.push({ at: now - startNow, visible, title, subtitle, pct });
+        },
+        setInterval: (fn, ms) => {
+            intervalFn = fn;
+            intervalMs = ms;
+            return 1;
+        },
+        clearInterval: () => {
+            cleared = true;
+            intervalFn = null;
+        },
+    };
+    vm.createContext(context);
+    vm.runInContext(extract('_cancelClassifyItemLoadOverlayWait'), context);
+    vm.runInContext(extract('_shouldRelaxClassifyRefWait'), context);
+    vm.runInContext(extract('_isCurrentClassifyItemDisplayReady'), context);
+    vm.runInContext(extract('startCurrentClassifyItemLoadOverlayWait'), context);
+
+    context.startCurrentClassifyItemLoadOverlayWait(waitStartedAt);
+    if (onBeforeFirstTick) onBeforeFirstTick(context);
+
+    let elapsed = 0;
+    while (intervalFn && !cleared && elapsed < maxMs) {
+        now += intervalMs;
+        elapsed += intervalMs;
+        if (onTick) onTick(elapsed, context);
+        intervalFn();
+    }
+
+    return {
+        elapsed,
+        cleared,
+        active: context.classifyItemLoadOverlayActive,
+        overlayCalls,
+        shownCalls: overlayCalls.filter(c => c.visible),
+        hiddenCalls: overlayCalls.filter(c => !c.visible),
+    };
+}
+
 (async () => {
+    // 1. waitForCurrentItemReady relaxation behavior
     const stalled = await readiness();
     assert.equal(stalled.ready, true);
     assert(stalled.now >= 1500 && stalled.now < 1700);
@@ -60,21 +139,244 @@ async function readiness({ image = true, predictions = true, refs = false, relax
     assert.equal((await readiness({ refs: true })).now, 0);
     assert.equal((await readiness({ budget: 1000 })).ready, true);
 
+    // 2. Real _getRefDisplaySources + prefetchRefsFromResults high-priority hqSrc routing
     const loads = [];
     const context = {
         CLASSIFY_REFS_PER_CAT_TARGET: 5,
-        _getRefDisplaySources: ref => ({ fastSrc: ref, hqSrc: ref + '-hq' }),
-        prefetchRefImageSrc: (src, opts) => loads.push({ src, priority: opts.priority }),
+        REF_DISPLAY_HQ_SIZE: 480,
+        buildApiUrl: p => 'https://example.test' + p,
+        prefetchRefImageSrc: (src, opts = {}) => loads.push({ src, priority: opts.priority || 'normal' }),
     };
     vm.createContext(context);
+    vm.runInContext(extract('_extractRefSrc'), context);
+    vm.runInContext(extract('_extractRefCropUrl'), context);
+    vm.runInContext(extract('_getRefDisplaySources'), context);
     vm.runInContext(extract('prefetchRefsFromResults'), context);
-    context.prefetchRefsFromResults([{ candidates: [
-        { refs: ['a1', 'a2', 'a3'] }, { refs: ['b1', 'b2', 'b3'] },
-    ] }], { priority: 'high', maxRefsPerCandidate: 3 });
-    assert.deepEqual(loads.filter(x => x.priority === 'high').map(x => x.src),
-        ['a1', 'b1', 'a2', 'b2', 'a3', 'b3']);
-    assert(loads.filter(x => x.src.endsWith('-hq')).every(x => x.priority === 'normal'));
 
+    const metaRef = (serial, crop, slug) => ({ serial, crop, url: `/api/ref/${slug}` });
+    const sampleSrcs = context._getRefDisplaySources(metaRef(101, 1, 'a1'));
+    assert.equal(sampleSrcs.fastSrc, '');
+    assert.equal(sampleSrcs.baseSrc, '');
+    assert.equal(sampleSrcs.fallbackUrlSrc, '');
+    assert.equal(sampleSrcs.hqSrc, 'https://example.test/api/ref/a1?size=480');
+
+    context.prefetchRefsFromResults([{
+        candidates: [
+            { refs: [metaRef(101, 1, 'a1'), metaRef(102, 1, 'a2'), metaRef(103, 1, 'a3')] },
+            { refs: [metaRef(201, 1, 'b1'), metaRef(202, 1, 'b2'), metaRef(203, 1, 'b3')] },
+        ],
+    }], { priority: 'high', maxRefsPerCandidate: 3 });
+
+    assert.deepEqual(
+        loads.filter(x => x.priority === 'high').map(x => x.src),
+        [
+            'https://example.test/api/ref/a1?size=480',
+            'https://example.test/api/ref/b1?size=480',
+            'https://example.test/api/ref/a2?size=480',
+            'https://example.test/api/ref/b2?size=480',
+            'https://example.test/api/ref/a3?size=480',
+            'https://example.test/api/ref/b3?size=480',
+        ]
+    );
+    assert.equal(loads.filter(x => x.priority === 'normal').length, 0);
+
+    // 3. Distinct lower-tier primary source + hqSrc keeps hqSrc at normal priority
+    const tieredLoads = [];
+    const tieredCtx = {
+        CLASSIFY_REFS_PER_CAT_TARGET: 5,
+        _getRefDisplaySources: ref => ({
+            fastSrc: '',
+            baseSrc: ref.base || '',
+            fallbackUrlSrc: ref.fallback || '',
+            inlineSrc: '',
+            hqSrc: ref.hq || '',
+        }),
+        prefetchRefImageSrc: (src, opts = {}) => tieredLoads.push({ src, priority: opts.priority || 'normal' }),
+    };
+    vm.createContext(tieredCtx);
+    vm.runInContext(extract('prefetchRefsFromResults'), tieredCtx);
+    tieredCtx.prefetchRefsFromResults([{
+        candidates: [{
+            refs: [
+                { base: 'https://example.test/base1', hq: 'https://example.test/hq1' },
+                { fallback: 'https://example.test/fb2', hq: 'https://example.test/hq2' },
+            ],
+        }],
+    }], { priority: 'high', maxRefsPerCandidate: 2 });
+    assert.deepEqual(tieredLoads, [
+        { src: 'https://example.test/base1', priority: 'high' },
+        { src: 'https://example.test/hq1', priority: 'normal' },
+        { src: 'https://example.test/fb2', priority: 'high' },
+        { src: 'https://example.test/hq2', priority: 'normal' },
+    ]);
+
+    // 4. End-to-end foreground hqSrc enters refImageFetchQueueHigh and triggers _preemptOneNormalLoad
+    let preemptCalls = 0;
+    const queueCtx = {
+        Date: { now: () => 1000 },
+        CLASSIFY_REFS_PER_CAT_TARGET: 5,
+        REF_DISPLAY_HQ_SIZE: 480,
+        REF_IMAGE_CONCURRENCY: 4,
+        refImagesLoadingCount: 4,
+        refImagePrefetch: new Map(),
+        refImagePrefetchState: new Map(),
+        refImagePrefetchRetry: new Map(),
+        refImageLoadingPriority: new Map(),
+        refImageFetchQueueHigh: [],
+        refImageFetchQueueNormal: [],
+        refImageFetchQueueHighHead: 0,
+        refImageFetchQueueNormalHead: 0,
+        refImageFetchQueued: new Set(),
+        buildApiUrl: p => 'https://example.test' + p,
+        _clearRefRetryTimer: () => {},
+        _preemptOneNormalLoad: () => { preemptCalls += 1; },
+        processRefImageQueue: () => {},
+        _evictRefImageOverflow: () => {},
+    };
+    vm.createContext(queueCtx);
+    vm.runInContext(extract('_extractRefSrc'), queueCtx);
+    vm.runInContext(extract('_extractRefCropUrl'), queueCtx);
+    vm.runInContext(extract('_getRefDisplaySources'), queueCtx);
+    vm.runInContext(extract('_refQueuePush'), queueCtx);
+    vm.runInContext(extract('prefetchRefImageSrc'), queueCtx);
+    vm.runInContext(extract('prefetchRefsFromResults'), queueCtx);
+    queueCtx.prefetchRefsFromResults([{
+        candidates: [{ refs: [metaRef(301, 2, 'c1'), metaRef(302, 2, 'c2')] }],
+    }], { priority: 'high', maxRefsPerCandidate: 2 });
+    assert.deepEqual(queueCtx.refImageFetchQueueHigh, [
+        'https://example.test/api/ref/c1?size=480',
+        'https://example.test/api/ref/c2?size=480',
+    ]);
+    assert.equal(queueCtx.refImageFetchQueueNormal.length, 0);
+    assert.equal(preemptCalls, 2);
+
+    // 5. _renderPredictionsInner passes { priority: 'high' } for primary hqSrc and fallbackUrlSrc
+    const renderLoads = [];
+    const listEl = { innerHTML: '' };
+    const renderCtx = {
+        document: { getElementById: id => (id === 'predictions-list' ? listEl : null) },
+        CLASSIFY_REFS_PER_CAT_TARGET: 5,
+        REF_DISPLAY_HQ_SIZE: 480,
+        renderedRefSources: new Map(),
+        refImagePrefetchState: new Map(),
+        renderedRefListKind: '',
+        currentCropIdx: 0,
+        currentPredictions: [{
+            candidates: [{
+                name: 'Mochi',
+                desc: 'Orange tabby',
+                conf: 0.91,
+                refs: [
+                    metaRef(401, 1, 'mochi-meta'),
+                    { kind: 'fallback-only', url: '/api/ref/mochi-fallback' },
+                    { kind: 'tiered', base: 'https://example.test/base', hq: 'https://example.test/hq' },
+                ],
+            }],
+        }],
+        buildApiUrl: p => 'https://example.test' + p,
+        clampPredictionCropIdx: () => {},
+        _visiblePredictionCandidatesForCrop: preds => preds[0].candidates,
+        escapeHtml: s => String(s || ''),
+        _getRefDisplaySources: ref => {
+            if (ref && ref.kind === 'fallback-only') {
+                return { baseSrc: '', inlineSrc: '', fastSrc: '', hqSrc: '', fallbackUrlSrc: 'https://example.test/api/ref/mochi-fallback' };
+            }
+            if (ref && ref.kind === 'tiered') {
+                return { baseSrc: ref.base, inlineSrc: '', fastSrc: '', hqSrc: ref.hq, fallbackUrlSrc: '' };
+            }
+            return context._getRefDisplaySources(ref);
+        },
+        prefetchRefImageSrc: (src, opts = {}) => renderLoads.push({ src, priority: opts.priority || 'normal' }),
+        isRefImageReady: () => false,
+        isRefImageError: () => false,
+        isRefSerialFlagged: () => false,
+        isRefSerialFlagging: () => false,
+        applyRefAspectClamp: () => {},
+    };
+    vm.createContext(renderCtx);
+    vm.runInContext(extract('_refHasAnySource'), renderCtx);
+    vm.runInContext(extract('_chooseRefDisplaySrc'), renderCtx);
+    vm.runInContext(extract('_renderPredictionsInner'), renderCtx);
+    renderCtx._renderPredictionsInner();
+    assert.deepEqual(renderLoads, [
+        { src: 'https://example.test/api/ref/mochi-meta?size=480', priority: 'high' },
+        { src: 'https://example.test/api/ref/mochi-fallback', priority: 'high' },
+        { src: 'https://example.test/base', priority: 'high' },
+        { src: 'https://example.test/hq', priority: 'normal' },
+    ]);
+
+    // 6. startCurrentClassifyItemLoadOverlayWait relaxation tests
+    // 6a. Relaxes at CLASSIFY_REF_DISPLAY_WAIT_MS (1500 ms) instead of 30000 ms
+    const relaxedOverlay = runOverlayWait({ image: true, predictions: true, refs: false, relax: true });
+    assert.equal(relaxedOverlay.cleared, true);
+    assert.equal(relaxedOverlay.active, false);
+    assert.equal(relaxedOverlay.elapsed, 1500);
+    assert.equal(relaxedOverlay.hiddenCalls.at(-1).at, 1500);
+
+    // 6b. Never re-shows blocking overlay when waitForCurrentItemReady already relaxed at 1500 ms
+    const postRelaxImmediate = runOverlayWait({
+        image: true,
+        predictions: true,
+        refs: false,
+        relax: true,
+        startNow: 10000,
+        waitStartedAt: 8500,
+    });
+    assert.equal(postRelaxImmediate.active, false);
+    assert.equal(postRelaxImmediate.elapsed, 0);
+    assert.equal(postRelaxImmediate.shownCalls.length, 0);
+    assert.equal(postRelaxImmediate.hiddenCalls.length, 1);
+
+    // 6c. Even when image finishes loading just before first 50 ms poll after prior 1500 ms wait, overlay never re-shows
+    const postRelaxAsyncImage = runOverlayWait({
+        image: false,
+        predictions: true,
+        refs: false,
+        relax: true,
+        startNow: 10000,
+        waitStartedAt: 8500,
+        onBeforeFirstTick: ctx => {
+            ctx.imageReadyForCurrentItem = true;
+            ctx.imageElement = { complete: true };
+        },
+    });
+    assert.equal(postRelaxAsyncImage.cleared, true);
+    assert.equal(postRelaxAsyncImage.active, false);
+    assert.equal(postRelaxAsyncImage.elapsed, 50);
+    assert.equal(postRelaxAsyncImage.shownCalls.length, 0);
+    assert.equal(postRelaxAsyncImage.hiddenCalls.length, 1);
+
+    // 6d. When FLAG_CLASSIFY_READY_RELAX is false, keeps waiting for target refs until 30000 ms timeout
+    const strictTimeout = runOverlayWait({ image: true, predictions: true, refs: false, relax: false });
+    assert.equal(strictTimeout.cleared, true);
+    assert.equal(strictTimeout.active, false);
+    assert(strictTimeout.elapsed > 30000, `Expected >30000ms timeout, got ${strictTimeout.elapsed}`);
+
+    // 6e. When FLAG_CLASSIFY_READY_RELAX is false, clears as soon as target refs finish loading
+    let refsReady = false;
+    const strictRefsFinish = runOverlayWait({
+        image: true,
+        predictions: true,
+        refs: false,
+        relax: false,
+        onTick: (elapsed, ctx) => {
+            if (elapsed === 4000) {
+                refsReady = true;
+                ctx._predictionLoadedRefsAtTargetForCrop = () => refsReady;
+            }
+        },
+    });
+    assert.equal(strictRefsFinish.cleared, true);
+    assert.equal(strictRefsFinish.active, false);
+    assert.equal(strictRefsFinish.elapsed, 4000);
+
+    // 6f. Does not relax at 1500 ms when main image or predictions are not yet ready
+    const missingImage = runOverlayWait({ image: false, predictions: true, refs: false, relax: true });
+    assert(missingImage.elapsed > 30000);
+    const missingPreds = runOverlayWait({ image: true, predictions: false, refs: false, relax: true });
+    assert(missingPreds.elapsed > 30000);
+
+    // 7. prefetchDisplayRefsForItem warm scheduling options
     let warmOptions;
     Object.assign(context, {
         _targetCropIdxForItem: () => 0, prefetchDisplayRefsForCrop: () => {},

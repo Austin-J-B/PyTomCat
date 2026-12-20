@@ -756,6 +756,222 @@ def test_labeler_cv_endpoints_return_504_and_release_semaphores() -> None:
     asyncio.run(run())
 
 
+def test_identify_prefetch_shares_cache_and_singleflight_with_foreground() -> None:
+    """Foreground post_identify reuses prefetch cache and in-flight singleflight entries."""
+    import io
+    import json
+    from types import SimpleNamespace
+    from unittest.mock import patch
+    from PIL import Image
+    from tomcat.handlers import labeler
+
+    buf = io.BytesIO()
+    Image.new("RGB", (64, 64), color=(128, 128, 128)).save(buf, format="JPEG")
+    jpeg_bytes = buf.getvalue()
+
+    class FakeRequest:
+        def __init__(self, payload: dict):
+            self._payload = payload
+            self.headers: dict[str, str] = {}
+
+        async def json(self):
+            return dict(self._payload)
+
+    async def fake_cached_image(_serial: int):
+        return jpeg_bytes
+
+    async def fake_noop_async(*_args, **_kwargs):
+        return None
+
+    async def run() -> None:
+        orig_streak = labeler._identify_prefetch_timeout_streak
+        orig_backoff = labeler._identify_prefetch_backoff_until_mono
+        labeler._identify_result_cache.clear()
+        labeler._identify_inflight.clear()
+        try:
+            labeler._identify_prefetch_timeout_streak = 0
+            labeler._identify_prefetch_backoff_until_mono = 0.0
+
+            refs_per_full = max(1, int(getattr(labeler.settings, "labeler_ref_per_candidate", 5) or 5))
+            expected_refs_per_query = max(max(refs_per_full, refs_per_full + 4), refs_per_full * 3)
+
+            # 1) Cache hit: foreground call after completed prefetch does not re-run identify_boxes.
+            cache_calls: list[dict] = []
+
+            async def fake_run_cv_cache(fn, *args, timeout_sec=None, **kwargs):
+                cache_calls.append({
+                    "name": getattr(fn, "__name__", str(fn)),
+                    "refs_per": kwargs.get("refs_per"),
+                    "timeout_sec": timeout_sec,
+                })
+                return SimpleNamespace(
+                    results=[{
+                        "crop_idx": 0,
+                        "candidates": [{"name": "Twix", "score": 0.91, "refs": []}],
+                    }]
+                )
+
+            with patch.object(labeler.V, "warm_labeler_refs", side_effect=fake_noop_async), \
+                    patch.object(labeler, "_ensure_photo_crop_index_cache", side_effect=fake_noop_async), \
+                    patch.object(labeler, "_schedule_ref_crop_warm"), \
+                    patch.object(labeler.labeler_cache, "get_cached_image_async", side_effect=fake_cached_image), \
+                    patch.object(labeler, "_run_labeler_cv", side_effect=fake_run_cv_cache):
+                prefetch_resp = await labeler.post_identify(FakeRequest({
+                    "serial": 2001,
+                    "boxes": ["0.5 0.5 0.4 0.4"],
+                    "prefetch": True,
+                }))
+                fg_resp = await labeler.post_identify(FakeRequest({
+                    "serial": 2001,
+                    "boxes": ["0.5 0.5 0.4 0.4"],
+                    "prefetch": False,
+                }))
+
+            check("prefetch identify returns 200", prefetch_resp.status == 200, f"status={prefetch_resp.status}")
+            check("foreground identify returns 200 on cache hit", fg_resp.status == 200, f"status={fg_resp.status}")
+            check(
+                "foreground hits _identify_result_cache after prefetch without calling identify_boxes twice",
+                len(cache_calls) == 1 and cache_calls[0]["name"] == "identify_boxes",
+                f"calls={cache_calls!r}",
+            )
+            check(
+                "prefetch uses unified refs_per_query",
+                len(cache_calls) == 1 and cache_calls[0]["refs_per"] == expected_refs_per_query,
+                f"calls={cache_calls!r}, expected={expected_refs_per_query}",
+            )
+            check(
+                "foreground receives identical cached payload from prefetch",
+                json.loads(fg_resp.text) == json.loads(prefetch_resp.text),
+                f"fg={fg_resp.text!r}, prefetch={prefetch_resp.text!r}",
+            )
+
+            # 2) Singleflight join: foreground call during active prefetch shares the in-flight request.
+            labeler._identify_result_cache.clear()
+            labeler._identify_inflight.clear()
+            inflight_calls: list[dict] = []
+            prefetch_started = asyncio.Event()
+            release_prefetch = asyncio.Event()
+
+            async def fake_run_cv_inflight(fn, *args, timeout_sec=None, **kwargs):
+                inflight_calls.append({
+                    "name": getattr(fn, "__name__", str(fn)),
+                    "refs_per": kwargs.get("refs_per"),
+                    "timeout_sec": timeout_sec,
+                })
+                prefetch_started.set()
+                await asyncio.wait_for(release_prefetch.wait(), timeout=2.0)
+                return SimpleNamespace(
+                    results=[{
+                        "crop_idx": 0,
+                        "candidates": [{"name": "Mochi", "score": 0.88, "refs": []}],
+                    }]
+                )
+
+            with patch.object(labeler.V, "warm_labeler_refs", side_effect=fake_noop_async), \
+                    patch.object(labeler, "_ensure_photo_crop_index_cache", side_effect=fake_noop_async), \
+                    patch.object(labeler, "_schedule_ref_crop_warm"), \
+                    patch.object(labeler.labeler_cache, "get_cached_image_async", side_effect=fake_cached_image), \
+                    patch.object(labeler, "_run_labeler_cv", side_effect=fake_run_cv_inflight):
+                prefetch_task = asyncio.create_task(labeler.post_identify(FakeRequest({
+                    "serial": 2002,
+                    "boxes": ["0.5 0.5 0.4 0.4"],
+                    "prefetch": True,
+                })))
+                await asyncio.wait_for(prefetch_started.wait(), timeout=2.0)
+                fg_task = asyncio.create_task(labeler.post_identify(FakeRequest({
+                    "serial": 2002,
+                    "boxes": ["0.5 0.5 0.4 0.4"],
+                    "prefetch": False,
+                })))
+                await asyncio.sleep(0.02)
+                check(
+                    "foreground waits on _identify_inflight while prefetch is active",
+                    not fg_task.done() and len(labeler._identify_inflight) == 1,
+                    f"fg_done={fg_task.done()}, inflight={len(labeler._identify_inflight)}",
+                )
+                release_prefetch.set()
+                sf_prefetch_resp, sf_fg_resp = await asyncio.wait_for(
+                    asyncio.gather(prefetch_task, fg_task),
+                    timeout=2.0,
+                )
+
+            check("singleflight prefetch returns 200", sf_prefetch_resp.status == 200, f"status={sf_prefetch_resp.status}")
+            check("singleflight foreground returns 200", sf_fg_resp.status == 200, f"status={sf_fg_resp.status}")
+            check(
+                "singleflight join calls identify_boxes only once",
+                len(inflight_calls) == 1 and inflight_calls[0]["name"] == "identify_boxes",
+                f"calls={inflight_calls!r}",
+            )
+            check(
+                "singleflight foreground receives identical payload from prefetch",
+                json.loads(sf_fg_resp.text) == json.loads(sf_prefetch_resp.text),
+                f"fg={sf_fg_resp.text!r}, prefetch={sf_prefetch_resp.text!r}",
+            )
+
+            # 3) Edge case: if an active prefetch times out, joined foreground falls through with foreground timeout.
+            labeler._identify_result_cache.clear()
+            labeler._identify_inflight.clear()
+            timeout_calls: list[dict] = []
+            timeout_prefetch_started = asyncio.Event()
+            release_timeout_prefetch = asyncio.Event()
+
+            async def fake_run_cv_prefetch_timeout_then_fg_ok(fn, *args, timeout_sec=None, **kwargs):
+                timeout_calls.append({
+                    "name": getattr(fn, "__name__", str(fn)),
+                    "timeout_sec": timeout_sec,
+                })
+                if len(timeout_calls) == 1:
+                    timeout_prefetch_started.set()
+                    await asyncio.wait_for(release_timeout_prefetch.wait(), timeout=2.0)
+                    raise TimeoutError("synthetic prefetch timeout")
+                return SimpleNamespace(
+                    results=[{
+                        "crop_idx": 0,
+                        "candidates": [{"name": "Biscuit", "score": 0.93, "refs": []}],
+                    }]
+                )
+
+            with patch.object(labeler.V, "warm_labeler_refs", side_effect=fake_noop_async), \
+                    patch.object(labeler, "_ensure_photo_crop_index_cache", side_effect=fake_noop_async), \
+                    patch.object(labeler, "_schedule_ref_crop_warm"), \
+                    patch.object(labeler.labeler_cache, "get_cached_image_async", side_effect=fake_cached_image), \
+                    patch.object(labeler, "_run_labeler_cv", side_effect=fake_run_cv_prefetch_timeout_then_fg_ok):
+                to_prefetch_task = asyncio.create_task(labeler.post_identify(FakeRequest({
+                    "serial": 2003,
+                    "boxes": ["0.5 0.5 0.4 0.4"],
+                    "prefetch": True,
+                })))
+                await asyncio.wait_for(timeout_prefetch_started.wait(), timeout=2.0)
+                to_fg_task = asyncio.create_task(labeler.post_identify(FakeRequest({
+                    "serial": 2003,
+                    "boxes": ["0.5 0.5 0.4 0.4"],
+                    "prefetch": False,
+                })))
+                await asyncio.sleep(0.02)
+                release_timeout_prefetch.set()
+                to_prefetch_resp, to_fg_resp = await asyncio.wait_for(
+                    asyncio.gather(to_prefetch_task, to_fg_task),
+                    timeout=2.0,
+                )
+
+            check("timed-out prefetch returns 504", to_prefetch_resp.status == 504, f"status={to_prefetch_resp.status}")
+            check("joined foreground falls through and returns 200 after prefetch timeout", to_fg_resp.status == 200, f"status={to_fg_resp.status}")
+            check(
+                "prefetch used prefetch timeout and foreground fallback used foreground timeout",
+                len(timeout_calls) == 2
+                and timeout_calls[0]["timeout_sec"] == labeler._IDENTIFY_PREFETCH_TIMEOUT_SEC
+                and timeout_calls[1]["timeout_sec"] == labeler._IDENTIFY_TIMEOUT_SEC,
+                f"calls={timeout_calls!r}",
+            )
+        finally:
+            labeler._identify_prefetch_timeout_streak = orig_streak
+            labeler._identify_prefetch_backoff_until_mono = orig_backoff
+            labeler._identify_result_cache.clear()
+            labeler._identify_inflight.clear()
+
+    asyncio.run(run())
+
+
 def main() -> int:
     print("labeler hot paths")
     print("=" * 70)
@@ -767,6 +983,8 @@ def main() -> int:
     test_detector_warm_task_uses_bounded_timeout()
     print("labeler CV endpoint 504 handling")
     test_labeler_cv_endpoints_return_504_and_release_semaphores()
+    print("identify prefetch/foreground cache and singleflight sharing")
+    test_identify_prefetch_shares_cache_and_singleflight_with_foreground()
     print("reference-cache memory bound")
     test_reference_cache_builds_in_bounded_batches()
     print("crop index rebuild")

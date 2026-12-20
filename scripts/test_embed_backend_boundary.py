@@ -291,6 +291,382 @@ def test_sam_refine_error_and_timeout_propagation() -> None:
     check("batch refinement stops after first timed-out box", 1, timeout_backend.calls)
 
 
+def _orientation_sensitive_embed(crop) -> np.ndarray:
+    """Deterministic unit-norm 4D embedding sensitive to rotation and horizontal flip."""
+    arr = np.asarray(crop.convert("RGB"), dtype=np.float32)
+    h, w, _ = arr.shape
+    mid_y = max(1, h // 2)
+    mid_x = max(1, w // 2)
+    vec = np.array([
+        float(arr[:mid_y, :mid_x, 0].mean()),
+        float(arr[:mid_y, mid_x:, 1].mean()),
+        float(arr[mid_y:, :mid_x, 2].mean()),
+        float(arr[mid_y:, mid_x:, :].mean()),
+    ], dtype=np.float32)
+    norm = float(np.linalg.norm(vec))
+    if norm < 1e-8:
+        return np.array([1.0, 0.0, 0.0, 0.0], dtype=np.float32)
+    return vec / norm
+
+
+def _make_patterned_jpeg(width: int = 160, height: int = 120) -> bytes:
+    """Create a JPEG with strong asymmetric color gradients so rotations/flips differ."""
+    import io
+    from PIL import Image
+
+    arr = np.zeros((height, width, 3), dtype=np.uint8)
+    ys = np.linspace(0, 255, height, dtype=np.uint8)[:, None]
+    xs = np.linspace(0, 255, width, dtype=np.uint8)[None, :]
+    arr[:, :, 0] = xs
+    arr[:, :, 1] = ys
+    arr[:, :, 2] = (xs // 2 + (255 - ys) // 2).astype(np.uint8)
+    buf = io.BytesIO()
+    Image.fromarray(arr, mode="RGB").save(buf, format="JPEG", quality=95)
+    return buf.getvalue()
+
+
+def test_batched_rerank_identify_boxes_and_parity() -> None:
+    """identify_boxes batches base + non-zero rerank crops in 1 RPC with exact score parity."""
+    import io
+    from unittest.mock import patch
+    from PIL import Image
+
+    from tomcat.vision import backend as B
+    from tomcat.vision import vision as V
+
+    img_bytes = _make_patterned_jpeg(180, 120)
+    real_gallery = (V._gallery_emb, V._gallery_names, V._gallery_cat_indices)
+    real_rerank = (V._RERANK_ENABLED, V._RERANK_ANGLES, V._RERANK_HFLIP, V._RERANK_TOP_N, V._RERANK_EMBED_BATCH_SIZE)
+
+    try:
+        # Multi-cat gallery with distinct vectors so rotations/flips shift candidate scores.
+        gallery = V._l2_normalize(np.array([
+            [0.80, 0.30, 0.40, 0.20],
+            [0.35, 0.85, 0.20, 0.30],
+            [0.25, 0.25, 0.85, 0.40],
+            [0.45, 0.45, 0.45, 0.62],
+            [0.60, 0.55, 0.15, 0.56],
+        ], dtype=np.float32))
+        V._gallery_emb = gallery
+        V._gallery_names = ["Miso", "Twix", "Eraser", "Melvin", "Miso"]
+        V._rebuild_gallery_cat_indices()
+        V._RERANK_ENABLED = True
+        V._RERANK_ANGLES = [-10.0, 0.0, 10.0]
+        V._RERANK_TOP_N = 15
+        V._RERANK_EMBED_BATCH_SIZE = 48
+
+        class RecordingBackend:
+            def __init__(self):
+                self.calls: List[int] = []
+
+            def embed_crops(self, crops):
+                self.calls.append(len(crops))
+                return np.stack([_orientation_sensitive_embed(c) for c in crops], axis=0)
+
+        # 1. 3-box photo with HFLIP=0: 1 RPC with 9 crops (instead of 4 RPCs with 12 crops).
+        V._RERANK_HFLIP = False
+        boxes_3 = [
+            (0.25, 0.30, 0.25, 0.35),
+            (0.55, 0.50, 0.25, 0.35),
+            (0.80, 0.70, 0.20, 0.30),
+        ]
+        be_3 = RecordingBackend()
+        with patch.object(B, "get_backend", lambda: be_3), \
+                patch.object(V, "_ensure_gallery", lambda: None):
+            res_3 = V.identify_boxes(
+                img_bytes, boxes_3, rerank=True, include_ref_thumbs=False, refs_per=0
+            )
+        check("3-box identify_boxes invokes embed_crops once with 9 crops", [9], be_3.calls)
+        check("3-box identify_boxes returns 3 results", 3, len(res_3.results))
+
+        # 2. 12-box photo with default angles: 36 unique crops in 1 RPC (and chunked when cap < 36).
+        boxes_12 = [
+            (0.15 + 0.22 * (i % 4), 0.20 + 0.30 * (i // 4), 0.18, 0.22)
+            for i in range(12)
+        ]
+        be_12 = RecordingBackend()
+        with patch.object(B, "get_backend", lambda: be_12), \
+                patch.object(V, "_ensure_gallery", lambda: None):
+            res_12 = V.identify_boxes(
+                img_bytes, boxes_12, rerank=True, include_ref_thumbs=False, refs_per=0
+            )
+        check("12-box identify_boxes sends 36 unique crops in 1 RPC", [36], be_12.calls)
+        check("12-box identify_boxes returns 12 results", 12, len(res_12.results))
+
+        V._RERANK_EMBED_BATCH_SIZE = 16
+        be_12_chunked = RecordingBackend()
+        with patch.object(B, "get_backend", lambda: be_12_chunked), \
+                patch.object(V, "_ensure_gallery", lambda: None):
+            res_12_chunked = V.identify_boxes(
+                img_bytes, boxes_12, rerank=True, include_ref_thumbs=False, refs_per=0
+            )
+        check("12-box identify_boxes chunks cleanly above batch cap", [16, 16, 4], be_12_chunked.calls)
+        check(
+            "chunked and unchunked 12-box rankings match exactly",
+            [[(c["name"], round(float(c["conf"]), 6)) for c in r["candidates"]] for r in res_12.results],
+            [[(c["name"], round(float(c["conf"]), 6)) for c in r["candidates"]] for r in res_12_chunked.results],
+        )
+        V._RERANK_EMBED_BATCH_SIZE = 48
+
+        # 3. Exact score & ranking parity vs sequential _rerank_scores_for_crop for HFLIP=0 and HFLIP=1.
+        for hflip in (False, True):
+            V._RERANK_HFLIP = hflip
+            be_batched = RecordingBackend()
+            with patch.object(B, "get_backend", lambda: be_batched), \
+                    patch.object(V, "_ensure_gallery", lambda: None):
+                batched_res = V.identify_boxes(
+                    img_bytes, boxes_3, rerank=True, include_ref_thumbs=False, refs_per=0
+                )
+            expected_crops = 3 * (6 if hflip else 3)
+            check(f"HFLIP={int(hflip)} batched identify_boxes sends {expected_crops} crops in 1 RPC",
+                  [expected_crops], be_batched.calls)
+
+            # Reconstruct exact crops and run the legacy sequential path for comparison.
+            im = Image.open(io.BytesIO(img_bytes)).convert("RGB")
+            img_w, img_h = im.size
+            from tomcat.config import settings
+            seq_be = RecordingBackend()
+            with patch.object(B, "get_backend", lambda: seq_be), \
+                    patch.object(V, "_ensure_gallery", lambda: None):
+                for idx, (cx, cy, w, h) in enumerate(boxes_3):
+                    x1, y1 = (cx - w / 2) * img_w, (cy - h / 2) * img_h
+                    x2, y2 = (cx + w / 2) * img_w, (cy + h / 2) * img_h
+                    cx1, cy1, cx2, cy2 = V._expand_box(x1, y1, x2, y2, settings.cv_pad_pct, img_w, img_h)
+                    crop = im.crop((cx1, cy1, cx2, cy2))
+                    base_emb = _orientation_sensitive_embed(crop).reshape(1, -1)
+                    sims = (base_emb @ V._gallery_emb.T)[0]
+                    seq_rows = V._rank_unique_candidates_for_similarity(
+                        sims, crop=crop, rerank=True, rerank_embs=None
+                    )
+                    batched_top = [
+                        (c["name"], float(c["conf"]))
+                        for c in batched_res.results[idx]["candidates"][:5]
+                    ]
+                    seq_top = [(name, V._clamp_confidence_score(score)) for name, score, _ in seq_rows[:5]]
+                    check(
+                        f"HFLIP={int(hflip)} box {idx}: candidate order matches sequential rerank",
+                        [n for n, _ in seq_top],
+                        [n for n, _ in batched_top],
+                    )
+                    max_diff = max(abs(a - b) for (_, a), (_, b) in zip(seq_top, batched_top))
+                    ok(
+                        f"HFLIP={int(hflip)} box {idx}: scores match sequential rerank within 1e-6",
+                        max_diff <= 1e-6,
+                        f"max_diff={max_diff}",
+                    )
+            im.close()
+
+        # 4. Discord identify() batches all non-zero rerank variants into at most 1 embed_crops RPC.
+        for hflip in (False, True):
+            V._RERANK_HFLIP = hflip
+            im = Image.open(io.BytesIO(img_bytes)).convert("RGB")
+            det_specs = [
+                ((10.0, 10.0, 60.0, 60.0), (8.0, 8.0, 62.0, 62.0)),
+                ((65.0, 20.0, 115.0, 75.0), (63.0, 18.0, 117.0, 77.0)),
+                ((120.0, 40.0, 170.0, 100.0), (118.0, 38.0, 172.0, 102.0)),
+            ]
+            fake_dets = []
+            for box, crop_box in det_specs:
+                crop = im.crop(crop_box)
+                fake_dets.append({
+                    "box": box,
+                    "crop_box": crop_box,
+                    "conf": 0.95,
+                    "embedding": _orientation_sensitive_embed(crop).tolist(),
+                })
+            im.close()
+
+            class DiscordBackend(RecordingBackend):
+                def detect_and_embed(self, image_bytes, **kwargs):
+                    return {"image_size": (180, 120), "detections": list(fake_dets)}
+
+            discord_be = DiscordBackend()
+            with patch.object(B, "get_backend", lambda: discord_be), \
+                    patch.object(V, "_ensure_gallery", lambda: None):
+                id_res = V.identify(img_bytes)
+            expected_variants = 3 * (5 if hflip else 2)
+            check(
+                f"identify() HFLIP={int(hflip)} batches {expected_variants} variants into 1 embed_crops RPC",
+                [expected_variants],
+                discord_be.calls,
+            )
+            check(f"identify() HFLIP={int(hflip)} returns 3 results", 3, len(id_res.results))
+
+        # 5. Angles=[0.0], HFLIP=False -> 0 extra variant RPCs in identify().
+        V._RERANK_HFLIP = False
+        V._RERANK_ANGLES = [0.0]
+        zero_be = DiscordBackend()
+        with patch.object(B, "get_backend", lambda: zero_be), \
+                patch.object(V, "_ensure_gallery", lambda: None):
+            V.identify(img_bytes)
+        check("identify() with only 0-degree angle makes 0 rerank embed_crops calls", [], zero_be.calls)
+    finally:
+        V._gallery_emb, V._gallery_names, V._gallery_cat_indices = real_gallery
+        (
+            V._RERANK_ENABLED,
+            V._RERANK_ANGLES,
+            V._RERANK_HFLIP,
+            V._RERANK_TOP_N,
+            V._RERANK_EMBED_BATCH_SIZE,
+        ) = real_rerank
+
+
+def test_modal_cv_inference_concurrency_and_lock() -> None:
+    """CVInference declares @modal.concurrent and locks GPU calls while leaving decode/ping unlocked."""
+    import ast
+    import importlib.util
+    import io
+    import threading
+    from types import SimpleNamespace
+    from unittest.mock import patch
+    from PIL import Image
+
+    cv_path = Path(__file__).resolve().parents[1] / "cloud" / "modal" / "cv_inference.py"
+    tree = ast.parse(cv_path.read_text(encoding="utf-8"))
+
+    cls_node = next(
+        n for n in tree.body if isinstance(n, ast.ClassDef) and n.name == "CVInference"
+    )
+    has_concurrent = False
+    concurrent_kwargs = {}
+    app_cls_kwargs = {}
+    for dec in cls_node.decorator_list:
+        if isinstance(dec, ast.Call) and isinstance(dec.func, ast.Attribute):
+            if dec.func.attr == "concurrent":
+                has_concurrent = True
+                concurrent_kwargs = {kw.arg: ast.literal_eval(kw.value) for kw in dec.keywords}
+            elif dec.func.attr == "cls":
+                app_cls_kwargs = {kw.arg: ast.literal_eval(kw.value) for kw in dec.keywords}
+
+    ok("CVInference defines @modal.concurrent", has_concurrent)
+    check("@modal.concurrent configures max_inputs=4, target_inputs=2",
+          {"max_inputs": 4, "target_inputs": 2}, concurrent_kwargs)
+    check("@app.cls preserves max_containers=2 and scaledown_window=900",
+          (2, 900, "t4"),
+          (app_cls_kwargs.get("max_containers"), app_cls_kwargs.get("scaledown_window"), app_cls_kwargs.get("gpu")))
+
+    # Verify runtime lock behavior by loading cv_inference.py with a lightweight modal stub.
+    class FakeImage:
+        def apt_install(self, *a, **kw):
+            return self
+        def pip_install(self, *a, **kw):
+            return self
+        def add_local_file(self, *a, **kw):
+            return self
+
+    fake_modal = SimpleNamespace(
+        is_local=lambda: False,
+        Image=SimpleNamespace(debian_slim=lambda **kw: FakeImage()),
+        App=lambda *a, **kw: SimpleNamespace(
+            cls=lambda **ckw: (lambda c: c),
+            local_entrypoint=lambda: (lambda f: f),
+        ),
+        concurrent=lambda **kw: (lambda c: c),
+        enter=lambda **kw: (lambda f: f),
+        method=lambda **kw: (lambda f: f),
+    )
+
+    spec = importlib.util.spec_from_file_location("_test_cv_inference", str(cv_path))
+    mod = importlib.util.module_from_spec(spec)
+    with patch.dict(sys.modules, {"modal": fake_modal}):
+        spec.loader.exec_module(mod)
+
+    inst = mod.CVInference()
+    inst._gpu_lock = threading.Lock()
+    inst._device = SimpleNamespace(type="cpu")
+
+    # ping() must succeed even while _gpu_lock is held by another thread.
+    ping_done = threading.Event()
+    ping_result = {}
+    with inst._gpu_lock:
+        def run_ping():
+            ping_result["out"] = inst.ping()
+            ping_done.set()
+
+        t = threading.Thread(target=run_ping)
+        t.start()
+        ok("ping() completes while GPU lock is held", ping_done.wait(timeout=1.5))
+        t.join(timeout=1.5)
+    check("ping() returns ok=True", True, bool((ping_result.get("out") or {}).get("ok")))
+
+    # Verify embed_crops decodes/preps outside _gpu_lock and acquires _gpu_lock around self._encoder.
+    prep_lock_states = []
+    encoder_lock_states = []
+
+    class FakeTensor:
+        def __init__(self, data):
+            self._data = data
+        def to(self, _dev):
+            return self
+        def detach(self):
+            return self
+        def cpu(self):
+            return self
+        def tolist(self):
+            return self._data
+
+    class FakeTorch:
+        @staticmethod
+        def stack(items):
+            return FakeTensor([[0.1, 0.2] for _ in items])
+
+        @staticmethod
+        def inference_mode():
+            class _Ctx:
+                def __enter__(self_ctx):
+                    return None
+                def __exit__(self_ctx, *a):
+                    return False
+            return _Ctx()
+
+        class cuda:
+            @staticmethod
+            def is_available():
+                return False
+
+    def fake_prep(im):
+        prep_lock_states.append(inst._gpu_lock.locked())
+        return im
+
+    def fake_encoder(batch):
+        encoder_lock_states.append(inst._gpu_lock.locked())
+        return batch
+
+    inst._prep = fake_prep
+    inst._encoder = fake_encoder
+
+    buf = io.BytesIO()
+    Image.new("RGB", (32, 32), color=(10, 20, 30)).save(buf, format="JPEG")
+    crop_jpeg = buf.getvalue()
+
+    with patch.dict(sys.modules, {"torch": FakeTorch}):
+        embs = inst.embed_crops([crop_jpeg, crop_jpeg])
+    check("embed_crops returns embeddings for all crops", 2, len(embs))
+    check("embed_crops runs _prep outside _gpu_lock", [False, False], prep_lock_states)
+    check("embed_crops acquires _gpu_lock around _encoder", [True], encoder_lock_states)
+
+    # Verify detect_only acquires _gpu_lock around _yolo.predict and sam_refine_crop around _sam.
+    yolo_lock_states = []
+    sam_lock_states = []
+
+    class FakeYolo:
+        def predict(self, *a, **kw):
+            yolo_lock_states.append(inst._gpu_lock.locked())
+            return []
+
+    def fake_sam(*a, **kw):
+        sam_lock_states.append(inst._gpu_lock.locked())
+        return []
+
+    inst._yolo = FakeYolo()
+    inst._sam = fake_sam
+    with patch.dict(sys.modules, {"torch": FakeTorch}):
+        inst.detect_only(crop_jpeg)
+        inst.sam_refine_crop(crop_jpeg, [0.0, 0.0, 10.0, 10.0])
+    check("detect_only acquires _gpu_lock around _yolo.predict", [True], yolo_lock_states)
+    check("sam_refine_crop acquires _gpu_lock around _sam", [True], sam_lock_states)
+
+
 def main() -> int:
     print("=" * 70)
     print("embedding backend boundary tests")
@@ -410,6 +786,12 @@ def main() -> int:
 
     print("\n[9] _sam_refine_one_box error classification and timeout abort")
     test_sam_refine_error_and_timeout_propagation()
+
+    print("\n[10] batched rerank in identify_boxes and identify with score parity")
+    test_batched_rerank_identify_boxes_and_parity()
+
+    print("\n[11] Modal CVInference @modal.concurrent and GPU inference lock")
+    test_modal_cv_inference_concurrency_and_lock()
 
     print("\n" + "=" * 70)
     if FAILURES:

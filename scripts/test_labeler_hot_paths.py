@@ -756,6 +756,42 @@ def test_labeler_cv_endpoints_return_504_and_release_semaphores() -> None:
     asyncio.run(run())
 
 
+def test_labeler_cv_notifies_modal_activity_safely() -> None:
+    """_run_labeler_cv refreshes Modal keep-warm and swallows notify exceptions."""
+    from unittest.mock import patch
+    from tomcat.handlers import labeler
+    from tomcat.vision import backend as B
+
+    async def run() -> None:
+        calls: list[int] = []
+        logged: list[tuple] = []
+
+        async def fake_notify() -> None:
+            calls.append(1)
+
+        with patch.object(B, "notify_modal_activity", side_effect=fake_notify):
+            r1 = await labeler._run_labeler_cv(lambda: "ok-no-timeout")
+            r2 = await labeler._run_labeler_cv(lambda: "ok-timeout", timeout_sec=5.0)
+        check("_run_labeler_cv calls notify_modal_activity for untimed and timed calls",
+              len(calls) == 2 and r1 == "ok-no-timeout" and r2 == "ok-timeout",
+              f"calls={len(calls)} r1={r1!r} r2={r2!r}")
+
+        async def failing_notify() -> None:
+            raise RuntimeError("keep-warm ping exploded")
+
+        with patch.object(B, "notify_modal_activity", side_effect=failing_notify), \
+                patch.object(labeler, "log_action", side_effect=lambda *a: logged.append(a)):
+            r3 = await labeler._run_labeler_cv(lambda: "still-works", timeout_sec=5.0)
+        check("_run_labeler_cv succeeds when notify_modal_activity raises", r3 == "still-works", f"r3={r3!r}")
+        check(
+            "_run_labeler_cv logs modal_keep_warm_notify_error on notify failure",
+            any(entry and entry[0] == "modal_keep_warm_notify_error" for entry in logged),
+            f"logged={logged!r}",
+        )
+
+    asyncio.run(run())
+
+
 def main() -> int:
     print("labeler hot paths")
     print("=" * 70)
@@ -767,6 +803,8 @@ def main() -> int:
     test_detector_warm_task_uses_bounded_timeout()
     print("labeler CV endpoint 504 handling")
     test_labeler_cv_endpoints_return_504_and_release_semaphores()
+    print("labeler CV keep-warm notification")
+    test_labeler_cv_notifies_modal_activity_safely()
     print("reference-cache memory bound")
     test_reference_cache_builds_in_bounded_batches()
     print("crop index rebuild")

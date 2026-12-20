@@ -398,10 +398,326 @@ async function testAuth401StopsRetriesAndTimers() {
     assert.equal(claimAcquireCalls, 1);
 }
 
+function createLoadPredictionsHarness(overrides = {}) {
+    const identifyRequests = [];
+    const renderSnapshots = [];
+    const statuses = [];
+    const predCache = new Map();
+    const listEl = {
+        innerHTML: '',
+        items: [],
+        querySelectorAll(selector) {
+            if (selector === '.prediction-item') return this.items;
+            return [];
+        },
+    };
+
+    const context = {
+        Array,
+        Map,
+        Math,
+        Number,
+        Set,
+        String,
+        CLASSIFY_REFS_PER_CAT_TARGET: 3,
+        CLASSIFY_WARM_JOIN_TIMEOUT_MS: 1000,
+        labelerMode: 'classify',
+        currentSerial: 101,
+        currentItem: { serial: 101, url: '/img/101.jpg' },
+        currentBoxes: [{ cx: 0.5, cy: 0.5, w: 0.2, h: 0.2 }],
+        currentLabels: [''],
+        currentCropIdx: 0,
+        currentPredictions: [],
+        loadPredictionsBusy: false,
+        loadPredictionsQueued: false,
+        loadPredictionsQueuedForce: false,
+        classifierWarmItemKey: '101',
+        predCache,
+        classifyWarmInFlight: new Set(),
+        document: {
+            getElementById(id) {
+                if (id === 'predictions-list') return listEl;
+                return null;
+            },
+        },
+        getPredCacheKey: (item) => (item ? `sn:${item.serial}` : ''),
+        _getPredCache: (key) => predCache.get(key) || null,
+        _setPredCache: (key, value) => { predCache.set(key, value); },
+        clampPredictionCropIdx: () => {},
+        _predictionLoadedRefDepthForCrop: () => ({ targetCount: 0, candidatesAtDepth: 0 }),
+        _predictionLoadedRefCoverageForCrop: () => ({ candidatesWithRefs: 1, targetCount: 1 }),
+        _predictionHasOptionsForCrop: (preds, cropIdx) => Boolean(
+            Array.isArray(preds)
+            && preds[cropIdx]
+            && Array.isArray(preds[cropIdx].predictions)
+            && preds[cropIdx].predictions.length > 0,
+        ),
+        _predictionRefsAtTargetForCrop: () => true,
+        _predictionRefsSufficientForCrop: () => true,
+        prefetchDisplayRefsForCrop: () => {},
+        prefetchUpcomingClassifyCrop: async () => {},
+        primeHotNextClassifyItem: () => {},
+        _refreshCurrentPredictionRefs: async () => {},
+        postUiDiag: async () => {},
+        compactRefImageQueueDiag: () => ({}),
+        _waitFor: async () => false,
+        setStatus: (msg) => { statuses.push(msg); },
+        isNoImageApiError: () => false,
+        warmCachedImage: async () => {},
+        waitMs: async () => {},
+        mergePredictionResults: (cached, incoming) => (
+            Array.isArray(incoming) && incoming.length ? incoming : (cached || [])
+        ),
+        clearClassifyPrefetchFailure: () => {},
+        _isClassifyItemLoadOverlayWaitActive: () => false,
+        _isCurrentClassifyItemDisplayReady: () => true,
+        setWarmOverlay: () => {},
+        pushCropLabelUndo: () => {},
+        drawCanvas: () => {},
+        saveAndAdvance: () => {},
+        advanceManualCursor: () => {},
+        renderPredictions: () => {
+            const cropPred = context.currentPredictions[context.currentCropIdx];
+            const names = cropPred && Array.isArray(cropPred.predictions)
+                ? cropPred.predictions.map((p) => p.name)
+                : [];
+            listEl.items = names.map((name) => ({
+                querySelector: (sel) => (sel === '.pred-name' ? { textContent: name } : null),
+            }));
+            listEl.innerHTML = names.length ? names.join(',') : 'No predictions';
+            renderSnapshots.push({
+                serial: context.currentSerial,
+                cropIdx: context.currentCropIdx,
+                predCount: context.currentPredictions.length,
+                names,
+                innerHTML: listEl.innerHTML,
+            });
+        },
+        postClassifyIdentify: async (item, boxes, opts) => {
+            const gate = deferred();
+            identifyRequests.push({
+                serial: item ? item.serial : null,
+                boxes: boxes.slice(),
+                opts: { ...opts },
+                gate,
+            });
+            return gate.promise;
+        },
+        ...overrides,
+    };
+
+    vm.createContext(context);
+    vm.runInContext([
+        extract('loadPredictions'),
+        extract('selectPrediction'),
+        extract('markNeedsReview'),
+        extract('rejectCrop'),
+        extract('advanceCrop'),
+    ].join('\n'), context);
+
+    return { context, identifyRequests, renderSnapshots, statuses, listEl };
+}
+
+async function flushMicrotasks(turns = 6) {
+    for (let i = 0; i < turns; i++) {
+        await Promise.resolve();
+    }
+}
+
+async function testLoadPredictionsQueuedRerunAndForcePreservation() {
+    // 1. Overlapping non-forced loadPredictions after a stale item switch.
+    {
+        const { context, identifyRequests, renderSnapshots } = createLoadPredictionsHarness();
+
+        const firstRun = context.loadPredictions();
+        assert.equal(context.loadPredictionsBusy, true);
+        assert.equal(identifyRequests.length, 1);
+        assert.equal(identifyRequests[0].serial, 101);
+
+        // User advances to item 202 while item 101's request is still in flight.
+        context.currentSerial = 202;
+        context.currentItem = { serial: 202, url: '/img/202.jpg' };
+        context.currentPredictions = [];
+        await context.loadPredictions();
+        assert.equal(context.loadPredictionsQueued, true);
+        assert.equal(context.loadPredictionsQueuedForce, false);
+        assert.equal(identifyRequests.length, 1, 'Queued call must wait for in-flight call');
+
+        // Settle stale item 101 request -> must exit early and rerun for item 202.
+        identifyRequests[0].gate.resolve({
+            results: [{ predictions: [{ name: 'StaleCat' }] }],
+        });
+        await firstRun;
+        await flushMicrotasks();
+
+        assert.equal(identifyRequests.length, 2, 'Queued non-forced rerun must fire for item 202');
+        assert.equal(identifyRequests[1].serial, 202);
+        assert.equal(context.loadPredictionsQueued, false);
+        assert.equal(context.loadPredictionsQueuedForce, false);
+        assert.equal(renderSnapshots.length, 0, 'Stale item 101 predictions must not render');
+
+        identifyRequests[1].gate.resolve({
+            results: [{ predictions: [{ name: 'FreshCat' }] }],
+        });
+        await flushMicrotasks();
+
+        assert.equal(context.loadPredictionsBusy, false);
+        assert.equal(context.loadPredictionsQueued, false);
+        assert.equal(context.loadPredictionsQueuedForce, false);
+        assert.equal(renderSnapshots.length, 1);
+        assert.equal(renderSnapshots[0].serial, 202);
+        assert.deepEqual(renderSnapshots[0].names, ['FreshCat']);
+    }
+
+    // 2. Forced call followed by non-forced call while busy must preserve force=true.
+    {
+        const { context, identifyRequests, renderSnapshots } = createLoadPredictionsHarness();
+
+        const firstRun = context.loadPredictions();
+        assert.equal(identifyRequests.length, 1);
+
+        await context.loadPredictions(true);
+        await context.loadPredictions(false);
+        assert.equal(context.loadPredictionsQueued, true);
+        assert.equal(context.loadPredictionsQueuedForce, true);
+
+        // Even though firstRun populates currentPredictions & predCache for item 101,
+        // the queued rerun must preserve force=true and issue a fresh identify call.
+        identifyRequests[0].gate.resolve({
+            results: [{ predictions: [{ name: 'InitialCat' }] }],
+        });
+        await firstRun;
+        await flushMicrotasks();
+
+        assert.equal(identifyRequests.length, 2, 'Queued forced rerun must bypass cache');
+        assert.equal(context.loadPredictionsQueued, false);
+        assert.equal(context.loadPredictionsQueuedForce, false);
+
+        identifyRequests[1].gate.resolve({
+            results: [{ predictions: [{ name: 'RefreshedCat' }] }],
+        });
+        await flushMicrotasks();
+
+        assert.equal(context.loadPredictionsBusy, false);
+        assert.deepEqual(renderSnapshots.at(-1).names, ['RefreshedCat']);
+    }
+
+    // 3. Non-forced queued call for same photo serves from currentPredictions without a 2nd request.
+    {
+        const { context, identifyRequests, renderSnapshots } = createLoadPredictionsHarness();
+
+        const firstRun = context.loadPredictions();
+        assert.equal(identifyRequests.length, 1);
+
+        // Simulate onImageLoad calling loadPredictions() without force while busy.
+        await context.loadPredictions();
+        assert.equal(context.loadPredictionsQueued, true);
+        assert.equal(context.loadPredictionsQueuedForce, false);
+
+        identifyRequests[0].gate.resolve({
+            results: [{ predictions: [{ name: 'CachedCat' }] }],
+        });
+        await firstRun;
+        await flushMicrotasks();
+
+        assert.equal(identifyRequests.length, 1, 'Same-photo non-forced rerun should hit currentPredictions fast path');
+        assert.equal(context.loadPredictionsBusy, false);
+        assert.equal(context.loadPredictionsQueued, false);
+        assert.equal(context.loadPredictionsQueuedForce, false);
+        assert.equal(renderSnapshots.length, 2);
+        assert.deepEqual(renderSnapshots.at(-1).names, ['CachedCat']);
+    }
+}
+
+async function testLoadPredictionsModeSwitchCancelsQueuedRerun() {
+    const { context, identifyRequests, renderSnapshots } = createLoadPredictionsHarness();
+
+    const firstRun = context.loadPredictions();
+    assert.equal(context.loadPredictionsBusy, true);
+    assert.equal(identifyRequests.length, 1);
+
+    await context.loadPredictions(true);
+    assert.equal(context.loadPredictionsQueued, true);
+    assert.equal(context.loadPredictionsQueuedForce, true);
+
+    // Leave classify mode before the in-flight request settles.
+    context.labelerMode = 'detect';
+    identifyRequests[0].gate.reject(new Error('aborted'));
+    await firstRun;
+    await flushMicrotasks();
+
+    assert.equal(identifyRequests.length, 1, 'Mode switch must cancel queued rerun');
+    assert.equal(renderSnapshots.length, 0);
+    assert.equal(context.loadPredictionsBusy, false);
+    assert.equal(context.loadPredictionsQueued, false);
+    assert.equal(context.loadPredictionsQueuedForce, false);
+    assert.equal(context.classifierWarmItemKey, '');
+
+    // Ensure teardownLabeler also resets loadPredictionsQueued.
+    assert.match(extract('teardownLabeler'), /loadPredictionsQueued\s*=\s*false;/);
+}
+
+async function testCropAdvancementDoesNotBlankPredictionsList() {
+    const actions = [
+        {
+            name: 'selectPrediction',
+            run: (ctx) => ctx.selectPrediction(1),
+            expectedLabel: 'Twix',
+        },
+        {
+            name: 'markNeedsReview',
+            run: (ctx) => ctx.markNeedsReview(),
+            expectedLabel: 'NeedsReview',
+        },
+        {
+            name: 'rejectCrop',
+            run: (ctx) => ctx.rejectCrop(),
+            expectedLabel: 'Rejected',
+        },
+    ];
+
+    for (const action of actions) {
+        const twoCropPreds = [
+            { predictions: [{ name: 'Twix' }] },
+            { predictions: [{ name: 'Mango' }] },
+        ];
+        const { context, identifyRequests, renderSnapshots, listEl } = createLoadPredictionsHarness({
+            currentBoxes: [
+                { cx: 0.25, cy: 0.5, w: 0.2, h: 0.2 },
+                { cx: 0.75, cy: 0.5, w: 0.2, h: 0.2 },
+            ],
+            currentLabels: ['', ''],
+            currentCropIdx: 0,
+            currentPredictions: twoCropPreds,
+        });
+
+        // Initial render for crop 0 so selectPrediction can read .pred-name.
+        context.renderPredictions();
+        assert.equal(listEl.innerHTML, 'Twix');
+        renderSnapshots.length = 0;
+
+        action.run(context);
+        await flushMicrotasks();
+
+        assert.equal(context.currentLabels[0], action.expectedLabel, `${action.name} should record crop 0 label`);
+        assert.equal(context.currentCropIdx, 1, `${action.name} should advance to crop 1`);
+        assert.equal(context.currentPredictions.length, 2, `${action.name} must not clear currentPredictions`);
+        assert.equal(identifyRequests.length, 0, `${action.name} should reuse currentPredictions for crop 1`);
+        assert.equal(renderSnapshots.length, 1, `${action.name} should render once during advanceCrop`);
+        assert.equal(renderSnapshots[0].cropIdx, 1);
+        assert.equal(renderSnapshots[0].predCount, 2);
+        assert.deepEqual(renderSnapshots[0].names, ['Mango']);
+        assert.equal(listEl.innerHTML, 'Mango');
+    }
+}
+
 async function main() {
     await testSaveSurvivesModeSwitchAndTeardown();
     await testPreclaimDeduplication();
     await testAuth401StopsRetriesAndTimers();
+    await testLoadPredictionsQueuedRerunAndForcePreservation();
+    await testLoadPredictionsModeSwitchCancelsQueuedRerun();
+    await testCropAdvancementDoesNotBlankPredictionsList();
     console.log('labeler lifecycle guards: all checks passed');
 }
 

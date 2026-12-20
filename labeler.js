@@ -472,6 +472,7 @@
     let classifierWarmItemKey = '';
     let classifierWarmStartedAt = 0;
     let loadPredictionsBusy = false;
+    let loadPredictionsQueued = false;
     let loadPredictionsQueuedForce = false;
     let predCache = new Map();
     let prefetchInFlight = new Set();
@@ -5272,6 +5273,7 @@
         queueAdvanceFromSerial = null;
         resetAutoSkipStreak();
         loadPredictionsBusy = false;
+        loadPredictionsQueued = false;
         loadPredictionsQueuedForce = false;
         resetPredCache();
         history.length = 0;
@@ -6780,6 +6782,7 @@
             clampPredictionCropIdx(currentPredictions);
         }
         if (loadPredictionsBusy) {
+            loadPredictionsQueued = true;
             loadPredictionsQueuedForce = loadPredictionsQueuedForce || !!force;
             return;
         }
@@ -6961,12 +6964,14 @@
             }
         } finally {
             loadPredictionsBusy = false;
-            if (labelerMode === 'classify' && loadPredictionsQueuedForce) {
+            if (labelerMode === 'classify' && loadPredictionsQueued) {
                 const queuedForce = loadPredictionsQueuedForce;
+                loadPredictionsQueued = false;
                 loadPredictionsQueuedForce = false;
                 rerunQueued = true;
                 void loadPredictions(queuedForce);
             } else {
+                loadPredictionsQueued = false;
                 loadPredictionsQueuedForce = false;
             }
             if (!rerunQueued) {
@@ -7405,30 +7410,18 @@
         const name = item.querySelector('.pred-name').textContent;
         pushCropLabelUndo(name);
         currentLabels[currentCropIdx] = name;
-        if (labelerMode === 'classify') {
-            currentPredictions = [];
-            renderPredictions();
-        }
         advanceCrop();
     }
 
     function markNeedsReview() {
         pushCropLabelUndo('NeedsReview');
         currentLabels[currentCropIdx] = 'NeedsReview';
-        if (labelerMode === 'classify') {
-            currentPredictions = [];
-            renderPredictions();
-        }
         advanceCrop();
     }
 
     function rejectCrop() {
         pushCropLabelUndo('Rejected');
         currentLabels[currentCropIdx] = 'Rejected';
-        if (labelerMode === 'classify') {
-            currentPredictions = [];
-            renderPredictions();
-        }
         advanceCrop();
     }
 

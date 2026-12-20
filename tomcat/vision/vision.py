@@ -2882,6 +2882,8 @@ def _mask_to_abs_polygon(
     *,
     offset_x: float = 0.0,
     offset_y: float = 0.0,
+    scale_x: float = 1.0,
+    scale_y: float = 1.0,
     max_points: int = 96,
 ) -> List[Tuple[float, float]]:
     import numpy as np
@@ -2929,7 +2931,10 @@ def _mask_to_abs_polygon(
         step = max(1, int(math.ceil(len(points_raw) / float(max_points))))
         points_raw = points_raw[::step]
     return [
-        (float(offset_x) + float(x), float(offset_y) + float(y))
+        (
+            float(offset_x) + float(x) * float(scale_x),
+            float(offset_y) + float(y) * float(scale_y),
+        )
         for x, y in points_raw
     ]
 
@@ -2940,6 +2945,8 @@ def _mask_crop_to_overlay_tile(
     local_box: Tuple[float, float, float, float],
     offset_x: float = 0.0,
     offset_y: float = 0.0,
+    scale_x: float = 1.0,
+    scale_y: float = 1.0,
 ) -> Dict[str, Any]:
     import numpy as np
 
@@ -2967,10 +2974,10 @@ def _mask_crop_to_overlay_tile(
         buf = io.BytesIO()
         img.save(buf, format="PNG", optimize=True)
         return {
-            "x1": float(offset_x) + float(x1),
-            "y1": float(offset_y) + float(y1),
-            "x2": float(offset_x) + float(x2),
-            "y2": float(offset_y) + float(y2),
+            "x1": float(offset_x) + float(x1) * float(scale_x),
+            "y1": float(offset_y) + float(y1) * float(scale_y),
+            "x2": float(offset_x) + float(x2) * float(scale_x),
+            "y2": float(offset_y) + float(y2) * float(scale_y),
             "png_b64": base64.b64encode(buf.getvalue()).decode("ascii"),
         }
     except Exception:
@@ -3034,15 +3041,61 @@ def _sam_refine_one_box(
     rel_prompt = _clip_box_xyxy(rel_prompt, crop_w, crop_h)
     rel_detector = _clip_box_xyxy(rel_detector, crop_w, crop_h)
 
+    scaled_w, scaled_h = crop_w, crop_h
+    rel_prompt_scaled = rel_prompt
+    rel_detector_scaled = rel_detector
     try:
-        from .backend import get_backend
+        from .backend import LocalBackend, get_backend
         # Encode the numpy crop as JPEG bytes for the backend boundary. SAM is
         # robust to JPEG q=92; bandwidth savings vs PNG matter on ModalBackend.
         from PIL import Image as _PILImage
+        backend = get_backend()
+        sam_max_dim = int(getattr(settings, "cv_sam_max_dim", 1024) or 0)
+        if (
+            not isinstance(backend, LocalBackend)
+            and sam_max_dim > 0
+            and max(crop_w, crop_h) > sam_max_dim
+        ):
+            down_scale = float(sam_max_dim) / float(max(crop_w, crop_h))
+            scaled_w = max(1, min(sam_max_dim, int(round(crop_w * down_scale))))
+            scaled_h = max(1, min(sam_max_dim, int(round(crop_h * down_scale))))
+            down_x = float(scaled_w) / float(crop_w)
+            down_y = float(scaled_h) / float(crop_h)
+            rel_prompt_scaled = _clip_box_xyxy(
+                (
+                    rel_prompt[0] * down_x,
+                    rel_prompt[1] * down_y,
+                    rel_prompt[2] * down_x,
+                    rel_prompt[3] * down_y,
+                ),
+                scaled_w,
+                scaled_h,
+            )
+            rel_detector_scaled = _clip_box_xyxy(
+                (
+                    rel_detector[0] * down_x,
+                    rel_detector[1] * down_y,
+                    rel_detector[2] * down_x,
+                    rel_detector[3] * down_y,
+                ),
+                scaled_w,
+                scaled_h,
+            )
         crop_pil = _PILImage.fromarray(crop)
-        _buf = io.BytesIO()
-        crop_pil.save(_buf, format="JPEG", quality=92)
-        masks_data = get_backend().sam_refine_crop(_buf.getvalue(), list(rel_prompt))
+        resized_pil = None
+        try:
+            out_pil = crop_pil
+            if (scaled_w, scaled_h) != (crop_w, crop_h):
+                resized_pil = crop_pil.resize((scaled_w, scaled_h), _PILImage.Resampling.BILINEAR)
+                out_pil = resized_pil
+            _buf = io.BytesIO()
+            out_pil.save(_buf, format="JPEG", quality=92)
+            crop_bytes = _buf.getvalue()
+        finally:
+            if resized_pil is not None:
+                resized_pil.close()
+            crop_pil.close()
+        masks_data = backend.sam_refine_crop(crop_bytes, list(rel_prompt_scaled))
     except TimeoutError:
         raise
     except Exception as e:
@@ -3074,8 +3127,10 @@ def _sam_refine_one_box(
             "area_ratio": 1.0,
         }
 
-    dx1, dy1, dx2, dy2 = _int_box_bounds(rel_detector, crop_w, crop_h)
-    detector_area = max(1.0, _box_area(rel_detector))
+    dx1, dy1, dx2, dy2 = _int_box_bounds(rel_detector_scaled, scaled_w, scaled_h)
+    detector_area = max(1.0, _box_area(rel_detector_scaled))
+    scale_x = (float(crop_w) / float(scaled_w)) if scaled_w > 0 else 1.0
+    scale_y = (float(crop_h) / float(scaled_h)) if scaled_h > 0 else 1.0
     candidates: List[Dict[str, Any]] = []
     for mask_idx in range(int(masks_data.shape[0])):
         mask = masks_data[mask_idx].astype(bool)
@@ -3098,22 +3153,30 @@ def _sam_refine_one_box(
             float(rmax + 1),
         )
         abs_box = (
-            float(gx1) + local_box[0],
-            float(gy1) + local_box[1],
-            float(gx1) + local_box[2],
-            float(gy1) + local_box[3],
+            float(gx1) + local_box[0] * scale_x,
+            float(gy1) + local_box[1] * scale_y,
+            float(gx1) + local_box[2] * scale_x,
+            float(gy1) + local_box[3] * scale_y,
         )
         area_ratio = _box_area(local_box) / detector_area if detector_area > 0 else 0.0
         detector_mask_ratio = float(detector_pixels) / float(mask_area)
         detector_coverage = float(detector_pixels) / float(detector_area)
         candidates.append({
             "box": abs_box,
-            "polygon": _mask_to_abs_polygon(mask, offset_x=float(gx1), offset_y=float(gy1)),
+            "polygon": _mask_to_abs_polygon(
+                mask,
+                offset_x=float(gx1),
+                offset_y=float(gy1),
+                scale_x=scale_x,
+                scale_y=scale_y,
+            ),
             "mask_tile": _mask_crop_to_overlay_tile(
                 mask,
                 local_box=local_box,
                 offset_x=float(gx1),
                 offset_y=float(gy1),
+                scale_x=scale_x,
+                scale_y=scale_y,
             ),
             "outside_guard_ratio": 0.0,
             "detector_mask_ratio": detector_mask_ratio,

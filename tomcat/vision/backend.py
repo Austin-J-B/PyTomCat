@@ -414,16 +414,40 @@ class ModalBackend(CVBackend):
         from . import vision as V
         from ..config import settings
 
+        orig_w, orig_h = int(img.size[0]), int(img.size[1])
+        conf = float(settings.cv_conf or V._DEFAULT_CONF)
+        detect_imgsz = int(settings.cv_detect_imgsz or 0)
         max_dim = int(settings.cv_max_image_dim or 0)
-        if _can_passthrough_jpeg(raw_bytes, img, max_dim):
+        if detect_imgsz > 0 and max_dim > 0:
+            passthrough_max_dim = min(max_dim, detect_imgsz)
+        elif detect_imgsz > 0:
+            passthrough_max_dim = detect_imgsz
+        else:
+            passthrough_max_dim = max_dim
+
+        scaled_w, scaled_h = orig_w, orig_h
+        if _can_passthrough_jpeg(raw_bytes, img, passthrough_max_dim):
             image_bytes = bytes(raw_bytes)
         else:
+            if detect_imgsz > 0 and max(orig_w, orig_h) > detect_imgsz:
+                scale = float(detect_imgsz) / float(max(orig_w, orig_h))
+                scaled_w = max(1, min(detect_imgsz, int(round(orig_w * scale))))
+                scaled_h = max(1, min(detect_imgsz, int(round(orig_h * scale))))
             buf = io.BytesIO()
-            img.convert("RGB").save(buf, format="JPEG", quality=92)
+            rgb = img.convert("RGB")
+            resized = None
+            try:
+                out_img = rgb
+                if (scaled_w, scaled_h) != (orig_w, orig_h):
+                    resized = rgb.resize((scaled_w, scaled_h), Image.Resampling.BILINEAR)
+                    out_img = resized
+                out_img.save(buf, format="JPEG", quality=92)
+            finally:
+                if resized is not None:
+                    resized.close()
+                if rgb is not img:
+                    rgb.close()
             image_bytes = buf.getvalue()
-        conf = float(settings.cv_conf or V._DEFAULT_CONF)
-        detect_imgsz = int(settings.cv_detect_imgsz)
-
 
         self._ensure_connected()
         # Newer Modal deployments expose a YOLO-only method. Keep compatibility
@@ -453,10 +477,19 @@ class ModalBackend(CVBackend):
                 detect_imgsz=detect_imgsz,
                 pad_pct=float(settings.cv_pad_pct),
             )
-        return [
-            V.Det(tuple(d["box"]), float(d["conf"]))
-            for d in (result.get("detections") or [])
-        ]
+        scale_x = (float(orig_w) / float(scaled_w)) if scaled_w > 0 else 1.0
+        scale_y = (float(orig_h) / float(scaled_h)) if scaled_h > 0 else 1.0
+        dets: List["Det"] = []
+        for d in (result.get("detections") or []):
+            bx1, by1, bx2, by2 = d["box"]
+            box = (
+                min(float(orig_w), max(0.0, float(bx1) * scale_x)),
+                min(float(orig_h), max(0.0, float(by1) * scale_y)),
+                min(float(orig_w), max(0.0, float(bx2) * scale_x)),
+                min(float(orig_h), max(0.0, float(by2) * scale_y)),
+            )
+            dets.append(V.Det(box, float(d["conf"])))
+        return dets
 
     def embed_tensors(self, batch: Tensor) -> Tensor:
         raise NotImplementedError(
@@ -471,16 +504,31 @@ class ModalBackend(CVBackend):
         #nothing in this process runs a model, so there is no reason to pay for
         #the torch import to hold a list of floats.
         import numpy as np
+        from ..config import settings
 
         if not crops:
             return np.zeros((0, 512), dtype=np.float32)
         self._ensure_connected()
+        clf_imgsz = int(getattr(settings, "cv_clf_imgsz", 448) or 448)
+        target_size = (clf_imgsz, clf_imgsz) if clf_imgsz > 0 else None
         crop_bytes: List[bytes] = []
         for c in crops:
             buf = io.BytesIO()
-            # JPEG quality 92 matches detect_and_embed; small bandwidth cost,
-            # negligible quality cost for DINOv3 embedding.
-            c.convert("RGB").save(buf, format="JPEG", quality=92)
+            rgb = c.convert("RGB")
+            resized = None
+            try:
+                out_img = rgb
+                if target_size is not None and rgb.size != target_size:
+                    resized = rgb.resize(target_size, Image.Resampling.BILINEAR)
+                    out_img = resized
+                # JPEG quality 92 matches detect_and_embed; small bandwidth cost,
+                # negligible quality cost for DINOv3 embedding.
+                out_img.save(buf, format="JPEG", quality=92)
+            finally:
+                if resized is not None:
+                    resized.close()
+                if rgb is not c:
+                    rgb.close()
             crop_bytes.append(buf.getvalue())
         embs = self._invoke("embed_crops", crop_bytes)
         return np.asarray(embs, dtype=np.float32)

@@ -568,7 +568,7 @@
     let manualSearchDebounceTimer = null;
     let manualCandidateCache = new Map();
     let manualCandidatesKey = '';
-    let manualPrefetchInFlight = new Set();
+    let manualPrefetchInFlight = new Map();
     let manualPrefetchRunning = false;
     let manualPrefetchRequested = false;
     let incorrectFlagMode = false;
@@ -3315,6 +3315,9 @@
                 if (labelerMode === 'classify' && currentBoxes.length) {
                     // Start classifier request immediately; do not wait for image paint.
                     void loadPredictions();
+                } else if (labelerMode === 'manual' && currentBoxes.length && manualReviewIndices.length) {
+                    // Start manual candidates request immediately; do not wait for image paint.
+                    void loadManualCandidates();
                 }
                 loadImage(currentImageUrl);
                 prefetchPredictions();
@@ -3669,21 +3672,35 @@
         return out;
     }
 
-    function _manualRequestForItem(item) {
-        if (!item || !item.boxes) return null;
+    function _manualRequestsForItem(item, opts = {}) {
+        if (!item || !item.boxes) return [];
         const boxes = parseYoloBoxes(item.boxes || '');
-        if (!boxes.length) return null;
-        const reviewIdx = _manualReviewIndicesForItem(item, boxes)[0];
-        if (!Number.isInteger(reviewIdx) || reviewIdx < 0 || reviewIdx >= boxes.length) return null;
-        const boxSig = _manualBoxSig(boxes[reviewIdx]);
-        const key = _manualCandidateKey(item.serial, item.url, boxSig);
-        if (!key) return null;
-        return {
-            key,
-            serial: item.serial,
-            url: item.url || null,
-            box: boxSig,
-        };
+        if (!boxes.length) return [];
+        const reviewIndices = Array.isArray(opts.reviewIndices)
+            ? opts.reviewIndices
+            : _manualReviewIndicesForItem(item, boxes);
+        const requests = [];
+        const seenKeys = new Set();
+        for (const rawIdx of reviewIndices) {
+            const reviewIdx = parseInt(rawIdx, 10);
+            if (!Number.isInteger(reviewIdx) || reviewIdx < 0 || reviewIdx >= boxes.length) continue;
+            const boxSig = _manualBoxSig(boxes[reviewIdx]);
+            const key = _manualCandidateKey(item.serial, item.url, boxSig);
+            if (!key || seenKeys.has(key)) continue;
+            seenKeys.add(key);
+            requests.push({
+                key,
+                serial: item.serial,
+                url: item.url || null,
+                box: boxSig,
+                cropIdx: reviewIdx,
+            });
+        }
+        return requests;
+    }
+
+    function _manualRequestForItem(item) {
+        return _manualRequestsForItem(item)[0] || null;
     }
 
     function _setManualCandidateCache(key, payload) {
@@ -3697,10 +3714,11 @@
         }
     }
 
-    function prefetchDisplayManualRefs(candidates, priority = 'high') {
+    function prefetchDisplayManualRefs(candidates, priority = 'high', opts = {}) {
         const rows = Array.isArray(candidates) ? candidates : [];
         if (!rows.length) return;
-        const visible = _visibleManualCandidatesForCrop(rows, currentCropIdx);
+        const filterAssigned = opts?.filterAssigned !== false;
+        const visible = filterAssigned ? _visibleManualCandidatesForCrop(rows, currentCropIdx) : rows;
         visible.slice(0, MANUAL_DISPLAY_PREFETCH_MAX_CANDIDATES).forEach((cand) => {
             const refs = Array.isArray(cand?.refs) ? cand.refs : [];
             refs.slice(0, MANUAL_DISPLAY_PREFETCH_MAX_REFS).forEach((ref) => {
@@ -3722,64 +3740,137 @@
         });
     }
 
+    function _startManualCandidateRequest(req, opts = {}) {
+        const key = String(req?.key || '');
+        if (!key) return Promise.resolve(null);
+        const force = !!opts?.force;
+        if (!force && manualPrefetchInFlight.has(key)) {
+            return manualPrefetchInFlight.get(key);
+        }
+        const maxAttempts = Number.isFinite(Number(opts?.maxAttempts)) ? Number(opts.maxAttempts) : 2;
+        const timeoutMs = Number.isFinite(Number(opts?.timeoutMs)) ? Number(opts.timeoutMs) : 60000;
+        let settled = false;
+        let promise;
+        promise = (async () => {
+            try {
+                const payload = await apiPost('/api/labeler/manual/candidates', {
+                    serial: req.serial,
+                    url: req.url || null,
+                    box: req.box,
+                }, { maxAttempts, timeoutMs });
+                if (payload && payload.ready !== false) {
+                    const candidates = Array.isArray(payload.candidates) ? payload.candidates : [];
+                    _setManualCandidateCache(key, { candidates });
+                }
+                return payload;
+            } finally {
+                settled = true;
+                if (manualPrefetchInFlight.get(key) === promise) {
+                    manualPrefetchInFlight.delete(key);
+                }
+            }
+        })();
+        if (!settled) {
+            manualPrefetchInFlight.set(key, promise);
+        }
+        return promise;
+    }
+
+    function _collectManualPrefetchTargets() {
+        const targets = [];
+        const seenKeys = new Set();
+        const maxTargets = Math.max(1, Number(MANUAL_PREFETCH_AHEAD) || 6);
+        const pushTarget = (req) => {
+            if (!req || !req.key) return false;
+            if (targets.length >= maxTargets) return false;
+            if (seenKeys.has(req.key)) return false;
+            if (manualCandidateCache.has(req.key)) return false;
+            if (manualPrefetchInFlight.has(req.key)) return false;
+            seenKeys.add(req.key);
+            targets.push(req);
+            return true;
+        };
+
+        // Prioritize remaining NeedsReview crops on the current photo ahead of upcoming queued photos.
+        if (currentItem && Array.isArray(currentBoxes) && currentBoxes.length && Array.isArray(manualReviewIndices)) {
+            const startCursor = Math.max(0, Number(manualReviewCursor || 0)) + 1;
+            for (let c = startCursor; c < manualReviewIndices.length && targets.length < maxTargets; c++) {
+                const idx = manualReviewIndices[c];
+                if (!Number.isInteger(idx) || idx < 0 || idx >= currentBoxes.length) continue;
+                if (idx === currentCropIdx) continue;
+                if (!_isNeedsReview(currentLabels[idx])) continue;
+                const boxSig = _manualBoxSig(currentBoxes[idx]);
+                const key = _manualCandidateKey(currentSerial, currentItem?.url || '', boxSig);
+                if (!key) continue;
+                pushTarget({
+                    key,
+                    serial: currentSerial,
+                    url: currentItem?.url || null,
+                    box: boxSig,
+                    cropIdx: idx,
+                });
+            }
+        }
+
+        const start = Math.max(0, queueIndex + 1);
+        const end = Math.min(queue.length, start + MANUAL_PREFETCH_AHEAD);
+        for (let i = start; i < end && targets.length < maxTargets; i++) {
+            const reqs = _manualRequestsForItem(queue[i]);
+            for (const req of reqs) {
+                if (targets.length >= maxTargets) break;
+                pushTarget(req);
+            }
+        }
+        return targets;
+    }
+
     function prefetchManualCandidates() {
         if (labelerMode !== 'manual') return;
         if (manualPrefetchRunning) {
             manualPrefetchRequested = true;
             return;
         }
-        const start = Math.max(0, queueIndex + 1);
-        const end = Math.min(queue.length, start + MANUAL_PREFETCH_AHEAD);
-        const targets = [];
-        for (let i = start; i < end; i++) {
-            const req = _manualRequestForItem(queue[i]);
-            if (!req) continue;
-            if (manualCandidateCache.has(req.key)) continue;
-            if (manualPrefetchInFlight.has(req.key)) continue;
-            targets.push(req);
-        }
+        const targets = _collectManualPrefetchTargets();
         if (!targets.length) return;
 
         manualPrefetchRunning = true;
         let idx = 0;
         let active = 0;
 
+        const finishIfIdle = () => {
+            if (active !== 0) return;
+            manualPrefetchRunning = false;
+            if (labelerMode !== 'manual') {
+                manualPrefetchRequested = false;
+                return;
+            }
+            if (manualPrefetchRequested) {
+                manualPrefetchRequested = false;
+                prefetchManualCandidates();
+            }
+        };
+
         const runNext = async () => {
-            if (idx >= targets.length) {
-                if (active === 0) {
-                    manualPrefetchRunning = false;
-                    if (manualPrefetchRequested) {
-                        manualPrefetchRequested = false;
-                        prefetchManualCandidates();
-                    }
-                }
+            if (labelerMode !== 'manual' || idx >= targets.length) {
+                finishIfIdle();
                 return;
             }
             const target = targets[idx++];
             active += 1;
-            manualPrefetchInFlight.add(target.key);
             try {
-                const payload = await apiPost('/api/labeler/manual/candidates', {
-                    serial: target.serial,
-                    url: target.url,
-                    box: target.box,
-                }, { maxAttempts: 2, timeoutMs: 60000 });
-                if (payload && payload.ready !== false) {
+                const payload = await _startManualCandidateRequest(target, { maxAttempts: 2, timeoutMs: 60000 });
+                if (labelerMode === 'manual' && payload && payload.ready !== false) {
                     const candidates = Array.isArray(payload.candidates) ? payload.candidates : [];
-                    _setManualCandidateCache(target.key, { candidates });
+                    prefetchDisplayManualRefs(candidates, 'low', { filterAssigned: false });
                 }
             } catch (e) {
                 //Manual prefetch is opportunistic.
             } finally {
-                manualPrefetchInFlight.delete(target.key);
                 active -= 1;
-                runNext();
-                if (idx >= targets.length && active === 0) {
-                    manualPrefetchRunning = false;
-                    if (manualPrefetchRequested) {
-                        manualPrefetchRequested = false;
-                        prefetchManualCandidates();
-                    }
+                if (labelerMode === 'manual' && idx < targets.length) {
+                    runNext();
+                } else {
+                    finishIfIdle();
                 }
             }
         };
@@ -7110,11 +7201,12 @@
         setWarmOverlay(true, 'Loading manual review options...', 'Comparing against all cats', 0.25);
 
         try {
-            const payload = await apiPost('/api/labeler/manual/candidates', {
+            const payload = await _startManualCandidateRequest({
+                key: requestKey,
                 serial: currentSerial,
                 url: currentItem?.url || null,
                 box: boxSig,
-            }, { maxAttempts: 4, timeoutMs: 60000 });
+            }, { force, maxAttempts: 4, timeoutMs: 60000 });
 
             if (labelerMode !== 'manual') return;
             const liveBox = currentBoxes[currentCropIdx];
@@ -7123,7 +7215,9 @@
 
             manualCandidates = Array.isArray(payload?.candidates) ? payload.candidates : [];
             manualCandidatesKey = requestKey;
-            _setManualCandidateCache(requestKey, { candidates: manualCandidates });
+            if (payload && payload.ready !== false) {
+                _setManualCandidateCache(requestKey, { candidates: manualCandidates });
+            }
             prefetchDisplayManualRefs(manualCandidates, 'high');
             renderManualCandidates();
             setStatus(`Ready - sn${currentSerial}`);

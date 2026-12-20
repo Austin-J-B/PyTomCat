@@ -271,12 +271,13 @@ class LocalBackend(CVBackend):
             V._half and V._device is not None and V._device.type == "cuda"
         )
         with torch.inference_mode():
-            results = V._sam(
-                crop,
-                bboxes=[list(prompt_box)],
-                verbose=False,
-                half=use_half,
-            )
+            with V._sam_lock:
+                results = V._sam(
+                    crop,
+                    bboxes=[list(prompt_box)],
+                    verbose=False,
+                    half=use_half,
+                )
         return V._extract_sam_masks(results)
 
     def detect_and_embed(

@@ -1157,14 +1157,28 @@ def test_post_identify_warms_manual_metadata_ref_cache_on_demand() -> None:
                       resp2.status == 200 and catalog_calls == 1 and warm_calls == 1,
                       f"catalog={catalog_calls} warm={warm_calls}")
 
-                # Case 3: Cache is expired -> warms again on demand.
+                # Case 3a: Cache is invalidated (built_mono == 0.0) even on a freshly booted host
+                # where time.monotonic() < _MANUAL_METADATA_REF_TTL_SEC -> warms again on demand.
                 labeler._manual_metadata_ref_built_mono = 0.0
-                resp3 = await labeler.post_identify(FakeRequest({
-                    "serial": 3003,
-                    "boxes": ["0.5 0.5 0.4 0.4"],
-                }))
-                check("post_identify re-warms expired fallback cache on demand",
+                with patch.object(labeler.time, "monotonic", return_value=15.0):
+                    resp3 = await labeler.post_identify(FakeRequest({
+                        "serial": 3003,
+                        "boxes": ["0.5 0.5 0.4 0.4"],
+                    }))
+                check("post_identify re-warms invalidated fallback cache under low monotonic uptime",
                       resp3.status == 200 and catalog_calls == 2 and warm_calls == 2,
+                      f"catalog={catalog_calls} warm={warm_calls}")
+
+                # Case 3b: Cache is TTL-expired with a positive built_mono -> warms again on demand.
+                now_expired = float(labeler._MANUAL_METADATA_REF_TTL_SEC) + 100.0
+                labeler._manual_metadata_ref_built_mono = 50.0
+                with patch.object(labeler.time, "monotonic", return_value=now_expired):
+                    resp3b = await labeler.post_identify(FakeRequest({
+                        "serial": 3006,
+                        "boxes": ["0.5 0.5 0.4 0.4"],
+                    }))
+                check("post_identify re-warms expired fallback cache on demand",
+                      resp3b.status == 200 and catalog_calls == 3 and warm_calls == 3,
                       f"catalog={catalog_calls} warm={warm_calls}")
 
             # Case 4: Candidates already meet ref_target -> skips warming even when cache is empty.

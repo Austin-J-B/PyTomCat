@@ -3020,6 +3020,7 @@ async def _ensure_manual_metadata_ref_cache(alias_lookup: Dict[str, Dict[str, An
     if (
         not force
         and _manual_metadata_ref_cache
+        and float(_manual_metadata_ref_built_mono) > 0.0
         and (now - float(_manual_metadata_ref_built_mono)) < _MANUAL_METADATA_REF_TTL_SEC
     ):
         return
@@ -3028,6 +3029,7 @@ async def _ensure_manual_metadata_ref_cache(alias_lookup: Dict[str, Dict[str, An
         if (
             not force
             and _manual_metadata_ref_cache
+            and float(_manual_metadata_ref_built_mono) > 0.0
             and (now2 - float(_manual_metadata_ref_built_mono)) < _MANUAL_METADATA_REF_TTL_SEC
         ):
             return
@@ -6774,6 +6776,7 @@ async def post_identify(request: web.Request) -> web.Response:
                             and not manual_ref_cache_warmed_or_attempted
                             and (
                                 not _manual_metadata_ref_cache
+                                or float(_manual_metadata_ref_built_mono) <= 0.0
                                 or (time.monotonic() - float(_manual_metadata_ref_built_mono))
                                 >= _MANUAL_METADATA_REF_TTL_SEC
                             )

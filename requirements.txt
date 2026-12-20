@@ -32,4 +32,4 @@ timm==1.0.32
 requests==2.34.2
 
 #Modal cloud (CV inference offload)
-modal==1.7.0
+modal==1.7.1

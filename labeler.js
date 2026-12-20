@@ -45,7 +45,8 @@
     const IMAGE_PREFETCH_PARALLEL = 3;
     const IMAGE_PREFETCH_RESTART_MS = 60000;
     const IMAGE_PREFETCH_AHEAD_DETECT = 4;
-    const DETECT_PREFETCH_CONCURRENCY = 1;
+    const DETECT_PREFETCH_AHEAD = 6;
+    const DETECT_PREFETCH_CONCURRENCY = 2;
     const DETECT_PREFETCH_COOLDOWN_MS = 1000;
     const DETECT_REFINE_PREFETCH_AHEAD = 0;
     const DETECT_REFINE_COOLDOWN_MS = 12000;
@@ -1816,7 +1817,13 @@
                         }
                     }
                 } else if (labelerMode === 'detect') {
-                    prefetchDetection();
+                    try {
+                        prefetchDetection();
+                    } catch (e) {
+                        if (typeof console !== 'undefined' && console.warn) {
+                            console.warn('[Labeler] Detect prefetch error:', e);
+                        }
+                    }
                     prefetchDetectionRefine();
                     primeHotNextDetectItem();
                 } else if (labelerMode === 'manual') {
@@ -3320,7 +3327,13 @@
                 prefetchPredictions();
                 prefetchImages();
                 if (labelerMode === 'detect') {
-                    prefetchDetection();
+                    try {
+                        prefetchDetection();
+                    } catch (e) {
+                        if (typeof console !== 'undefined' && console.warn) {
+                            console.warn('[Labeler] Detect prefetch error:', e);
+                        }
+                    }
                     prefetchDetectionRefine();
                     primeHotNextDetectItem();
                 }
@@ -3358,7 +3371,13 @@
                 prefetchPredictions();
                 prefetchImages();
                 if (labelerMode === 'detect') {
-                    prefetchDetection();
+                    try {
+                        prefetchDetection();
+                    } catch (e) {
+                        if (typeof console !== 'undefined' && console.warn) {
+                            console.warn('[Labeler] Detect prefetch error:', e);
+                        }
+                    }
                     prefetchDetectionRefine();
                     primeHotNextDetectItem();
                 }
@@ -5125,14 +5144,33 @@
         }
     }
 
+    function countActiveDetectInFlight() {
+        const active = new Set();
+        for (const key of detectWarmInFlight) active.add(key);
+        for (const key of detectPrefetchInFlight) active.add(key);
+        for (const key of detectPrimeInFlight) active.add(key);
+        return active.size;
+    }
+
+    function countActiveClassifyInFlight() {
+        const active = new Set();
+        for (const key of classifyWarmInFlight) active.add(key);
+        for (const key of classifyPrimeInFlight) active.add(key);
+        return active.size;
+    }
+
     function _primeDetectItemAtOffset(offset) {
-        if (labelerMode !== 'detect') return;
+        if (!labelerActive || labelerMode !== 'detect') return;
         const item = queue[queueIndex + offset];
         if (!item || !item.serial) return;
         const key = String(item.serial);
-        const cached = detectPrefetch.get(key);
         if (isDetectItemWarmReady(item)) return;
-        if (detectPrimeInFlight.has(key)) return;
+        if (
+            detectPrimeInFlight.has(key)
+            || detectWarmInFlight.has(key)
+            || detectPrefetchInFlight.has(key)
+        ) return;
+        if (countActiveDetectInFlight() >= (DETECT_PREFETCH_CONCURRENCY || 1)) return;
         detectPrimeInFlight.add(key);
         void (async () => {
             const t0 = Date.now();
@@ -5168,6 +5206,7 @@
             const _warmRefreshCooldownMs = 10000;
             if ((Date.now() - lastQueueRefreshTs) >= _warmRefreshCooldownMs) {
                 await refreshQueues(false);
+                if (!labelerActive) return;
             }
             const detectTargets = labelerMode === 'detect' ? warmWindowForMode('detect') : [];
             detectTargets.forEach((item, idx) => queueImagePrefetchSerial(item.serial, { priority: idx === 0 ? 'high' : 'normal' }));
@@ -5193,35 +5232,48 @@
             const manualTargets = labelerMode === 'manual' ? warmWindowForMode('manual') : [];
             manualTargets.forEach((item, idx) => queueImagePrefetchSerial(item.serial, { priority: idx === 0 ? 'high' : 'normal' }));
 
-            const detectTodo = detectTargets.filter((item) => {
-                const key = String(item.serial || '');
-                return (
-                    !!item.serial &&
-                    !isDetectItemWarmReady(item) &&
-                    !detectWarmInFlight.has(key) &&
-                    !isDetectWarmBlocked(key)
-                );
-            }).slice(0, DETECT_PREFETCH_CONCURRENCY);
-            const classifyTodo = classifyTargets.filter((item) => {
-                const key = getPredCacheKey(item);
-                return (
-                    !!key
-                    && !predCache.has(key)
-                    && !classifyWarmInFlight.has(key)
-                    && !classifyPrimeInFlight.has(key)
-                    && !isClassifyPrefetchBlocked(key)
-                );
-            }).slice(0, PREFETCH_CONCURRENCY);
+            const detectSlots = labelerMode === 'detect'
+                ? Math.max(0, (DETECT_PREFETCH_CONCURRENCY || 1) - countActiveDetectInFlight())
+                : 0;
+            const classifySlots = labelerMode === 'classify'
+                ? Math.max(0, (PREFETCH_CONCURRENCY || 1) - countActiveClassifyInFlight())
+                : 0;
 
-            const tasks = [];
+            const detectTodo = detectSlots > 0
+                ? detectTargets.filter((item) => {
+                    const key = String(item.serial || '');
+                    return (
+                        !!item.serial &&
+                        !isDetectItemWarmReady(item) &&
+                        !detectWarmInFlight.has(key) &&
+                        !detectPrefetchInFlight.has(key) &&
+                        !detectPrimeInFlight.has(key) &&
+                        !isDetectWarmBlocked(key)
+                    );
+                }).slice(0, detectSlots)
+                : [];
+            const classifyTodo = classifySlots > 0
+                ? classifyTargets.filter((item) => {
+                    const key = getPredCacheKey(item);
+                    return (
+                        !!key
+                        && !predCache.has(key)
+                        && !classifyWarmInFlight.has(key)
+                        && !classifyPrimeInFlight.has(key)
+                        && !isClassifyPrefetchBlocked(key)
+                    );
+                }).slice(0, classifySlots)
+                : [];
+
             //Skip detect inference during classify mode to free GPU for identify
             if (labelerMode !== 'classify') {
-                detectTodo.forEach((item) => tasks.push(ensureDetectItemReady(item, false)));
+                detectTodo.forEach((item) => {
+                    void Promise.resolve(ensureDetectItemReady(item, false)).catch(() => {});
+                });
             }
-            classifyTodo.forEach((item) => tasks.push(ensureClassifyItemReady(item, false, true)));
-            if (tasks.length) {
-                await Promise.all(tasks);
-            }
+            classifyTodo.forEach((item) => {
+                void Promise.resolve(ensureClassifyItemReady(item, false, true)).catch(() => {});
+            });
 
             // Keep background classify warm working on both predictions and ref images
             // so the next item is fully ready before reveal.
@@ -7610,6 +7662,7 @@
     }
 
     function _primeClassifyItemAtOffset(offset) {
+        if (!labelerActive || labelerMode !== 'classify') return;
         const item = queue[queueIndex + offset];
         if (!item || !item.boxes) return;
         const key = getPredCacheKey(item);
@@ -7627,6 +7680,7 @@
             || classifyWarmInFlight.has(key)
             || classifyForegroundInFlight.has(key)
             || classifyPrimeInFlight.has(key)
+            || countActiveClassifyInFlight() >= (PREFETCH_CONCURRENCY || 1)
         ) return;
         classifyPrimeInFlight.add(key);
         void (async () => {
@@ -7668,19 +7722,17 @@
     }
 
     function prefetchDetection() {
-        if (labelerMode !== 'detect') return;
+        if (!labelerActive || labelerMode !== 'detect') return;
         const now = Date.now();
         if (now - lastDetectPrefetch < DETECT_PREFETCH_COOLDOWN_MS) return;
-        lastDetectPrefetch = now;
-        if (detectPrefetchRunning) {
-            detectPrefetchRequested = true;
-            return;
-        }
+        const availableSlots = Math.max(0, (DETECT_PREFETCH_CONCURRENCY || 1) - countActiveDetectInFlight());
+        if (availableSlots <= 0) return;
+
         const epoch = detectPrefetchEpoch;
         const start = queueIndex + 1;
         const end = Math.min(queue.length, start + DETECT_PREFETCH_AHEAD);
         const targets = [];
-        for (let i = start; i < end; i++) {
+        for (let i = start; i < end && targets.length < availableSlots; i++) {
             const item = queue[i];
             if (!item || !item.serial) continue;
             const key = String(item.serial);
@@ -7688,32 +7740,37 @@
                 isDetectItemWarmReady(item) ||
                 detectPrefetchInFlight.has(key) ||
                 detectWarmInFlight.has(key) ||
+                detectPrimeInFlight.has(key) ||
                 isDetectWarmBlocked(key)
             ) continue;
             targets.push({ item, key });
         }
         if (!targets.length) return;
 
+        lastDetectPrefetch = now;
         detectPrefetchRunning = true;
-        void (async () => {
-            try {
-                for (const target of targets.slice(0, DETECT_PREFETCH_CONCURRENCY || 1)) {
-                    if (epoch !== detectPrefetchEpoch) break;
-                    detectPrefetchInFlight.add(target.key);
-                    try {
-                        await ensureDetectItemReady(target.item, true, true);
-                    } finally {
+        for (const target of targets) {
+            if (epoch !== detectPrefetchEpoch || !labelerActive || labelerMode !== 'detect') break;
+            detectPrefetchInFlight.add(target.key);
+            void (async () => {
+                try {
+                    if (epoch !== detectPrefetchEpoch || !labelerActive || labelerMode !== 'detect') return;
+                    await ensureDetectItemReady(target.item, false, true);
+                } catch (e) {
+                    // Best-effort background detect prefetch.
+                } finally {
+                    if (epoch === detectPrefetchEpoch) {
                         detectPrefetchInFlight.delete(target.key);
+                        if (detectPrefetchInFlight.size === 0) {
+                            detectPrefetchRunning = false;
+                        }
                     }
                 }
-            } finally {
-                detectPrefetchRunning = false;
-                if (detectPrefetchRequested) {
-                    detectPrefetchRequested = false;
-                    prefetchDetection();
-                }
-            }
-        })();
+            })();
+        }
+        if (detectPrefetchInFlight.size === 0) {
+            detectPrefetchRunning = false;
+        }
     }
 
     function prefetchDetectionRefine() {

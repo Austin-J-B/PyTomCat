@@ -3828,7 +3828,60 @@ def _internal_error_response(
     message: str = "Internal server error",
 ) -> web.Response:
     """Return a generic 500 without exposing exception details to the client."""
-    return _with_cors(web.Response(status=500, text=message), request)
+    resp = web.Response(status=500, text=message)
+    resp.headers["Cache-Control"] = "no-store"
+    return _with_cors(resp, request)
+
+
+def _media_etag(payload: bytes) -> str:
+    """Deterministic content-based strong ETag for labeler media payloads."""
+    return f'"{hashlib.sha256(payload).hexdigest()[:32]}"'
+
+
+def _if_none_match_has(request: web.Request, etag: str) -> bool:
+    """Whether the client already holds this exact media version."""
+    header = request.headers.get("If-None-Match", "")
+    if not header:
+        return False
+    if header.strip() == "*":
+        return True
+    return any(
+        candidate.strip().removeprefix("W/") == etag
+        for candidate in header.split(",")
+    )
+
+
+def _cached_media_response(
+    request: web.Request,
+    payload: bytes,
+    *,
+    content_type: str,
+    cache_control: str,
+    extra_headers: Optional[Dict[str, str]] = None,
+) -> web.Response:
+    """Build a privately cacheable 200 or conditional 304 media response."""
+    etag = _media_etag(payload)
+    if _if_none_match_has(request, etag):
+        resp = web.Response(status=304)
+    else:
+        resp = web.Response(body=payload, content_type=content_type)
+    resp.headers["ETag"] = etag
+    resp.headers["Cache-Control"] = cache_control
+    if extra_headers:
+        resp.headers.update(extra_headers)
+    return _with_cors(resp, request)
+
+
+def _no_store_error_response(
+    request: web.Request,
+    *,
+    status: int,
+    text: str,
+) -> web.Response:
+    """Build an error response that must never be cached."""
+    resp = web.Response(status=status, text=text)
+    resp.headers["Cache-Control"] = "no-store"
+    return _with_cors(resp, request)
 
 
 def _open_rgb_image(
@@ -5437,7 +5490,7 @@ async def get_cached_image(request: web.Request) -> web.Response:
         sn_str = request.match_info.get("sn", "")
         sn = _parse_serial(sn_str)
         if sn is None:
-            return _with_cors(web.Response(status=400, text="Invalid serial"), request)
+            return _no_store_error_response(request, status=400, text="Invalid serial")
 
         # Local source of truth first. Resolving a path can rescan the photo
         # library, so it has to stay off the event loop -- this endpoint is hit
@@ -5449,22 +5502,29 @@ async def get_cached_image(request: web.Request) -> web.Response:
             except Exception:
                 local_data = None
             if local_data:
-                resp = web.Response(
-                    body=local_data,
+                return _cached_media_response(
+                    request,
+                    local_data,
                     content_type=local_photos.content_type_for_path(local_path),
+                    cache_control="private, max-age=86400",
+                    extra_headers={
+                        "X-Labeler-Cache": "local",
+                        "X-Labeler-Image-Path": "local",
+                    },
                 )
-                resp.headers["Cache-Control"] = "no-store"
-                resp.headers["X-Labeler-Cache"] = "local"
-                resp.headers["X-Labeler-Image-Path"] = "local"
-                return _with_cors(resp, request)
 
         data = await labeler_cache.get_cached_image_async(sn)
         if data:
-            resp = web.Response(body=data, content_type="image/jpeg")
-            resp.headers["Cache-Control"] = "no-store"
-            resp.headers["X-Labeler-Cache"] = "cache"
-            resp.headers["X-Labeler-Image-Path"] = "cache"
-            return _with_cors(resp, request)
+            return _cached_media_response(
+                request,
+                data,
+                content_type="image/jpeg",
+                cache_control="private, max-age=86400",
+                extra_headers={
+                    "X-Labeler-Cache": "cache",
+                    "X-Labeler-Image-Path": "cache",
+                },
+            )
 
         log_action(
             "labeler_local_image_missing",
@@ -5490,15 +5550,17 @@ async def get_ref_crop(request: web.Request) -> web.Response:
         req_t0 = time.perf_counter()
         sn = _parse_serial(str(request.match_info.get("sn", "")).strip())
         if sn is None:
-            return _with_cors(web.Response(status=400, text="Invalid serial"), request)
+            return _no_store_error_response(request, status=400, text="Invalid serial")
         try:
             crop_num = int(str(request.match_info.get("crop", "")).strip())
         except Exception:
             crop_num = 0
         if crop_num <= 0:
-            return _with_cors(web.Response(status=400, text="Invalid crop"), request)
+            return _no_store_error_response(request, status=400, text="Invalid crop")
         if _is_flagged_ref_serial(int(sn)):
-            return _with_cors(web.Response(status=410, text="Reference blacklisted pending relabel"), request)
+            return _no_store_error_response(
+                request, status=410, text="Reference blacklisted pending relabel"
+            )
 
         thumb_size = max(
             48,
@@ -5514,7 +5576,12 @@ async def get_ref_crop(request: web.Request) -> web.Response:
             ttl_sec=_REF_CROP_RESULT_TTL_SEC,
         )
         if cached:
-            return _with_cors(web.Response(body=cached, content_type="image/jpeg"), request)
+            return _cached_media_response(
+                request,
+                cached,
+                content_type="image/jpeg",
+                cache_control="private, max-age=3600",
+            )
 
         image_fetch_ms = 0.0
         render_ms = 0.0
@@ -5523,7 +5590,7 @@ async def get_ref_crop(request: web.Request) -> web.Response:
 
         # Avoid spamming downstream storage/network and logs for known-bad refs.
         if _ref_crop_recently_failed(sn, crop_num):
-            return _with_cors(web.Response(status=404, text="Crop not found"), request)
+            return _no_store_error_response(request, status=404, text="Crop not found")
 
         await _ensure_photo_crop_index_cache(force=False)
         entry = _photo_crop_index_cache.get((int(sn), int(crop_num)))
@@ -5533,13 +5600,13 @@ async def get_ref_crop(request: web.Request) -> web.Response:
         if not entry:
             _log_ref_crop_miss(int(sn), int(crop_num), "photo_entry_missing")
             _mark_ref_crop_failed(sn, crop_num, 600.0)
-            return _with_cors(web.Response(status=404, text="Crop not found"), request)
+            return _no_store_error_response(request, status=404, text="Crop not found")
 
         box = _parse_yolo_box_str(str(entry.get("box") or "").strip())
         if box is None:
             _log_ref_crop_miss(int(sn), int(crop_num), "box_missing")
             _mark_ref_crop_failed(sn, crop_num, 600.0)
-            return _with_cors(web.Response(status=404, text="Crop coordinates missing"), request)
+            return _no_store_error_response(request, status=404, text="Crop coordinates missing")
 
         t_image = time.perf_counter()
         image_bytes = await labeler_cache.get_cached_image_async(int(sn))
@@ -5558,7 +5625,7 @@ async def get_ref_crop(request: web.Request) -> web.Response:
             _log_ref_crop_miss(int(sn), int(crop_num), "image_unavailable")
             # Treat source-image fetch failures as transient; avoid long false negatives.
             _mark_ref_crop_failed(sn, crop_num, 20.0)
-            return _with_cors(web.Response(status=502, text="Source image unavailable"), request)
+            return _no_store_error_response(request, status=502, text="Source image unavailable")
 
         acquired = False
         try:
@@ -5587,8 +5654,10 @@ async def get_ref_crop(request: web.Request) -> web.Response:
                     str(crop_detail or ""),
                 )
                 _mark_ref_crop_failed(sn, crop_num, 600.0)
-                return _with_cors(web.Response(status=422, text="Invalid crop bounds"), request)
-            return _with_cors(web.Response(status=500, text="Failed to render reference crop"), request)
+                return _no_store_error_response(request, status=422, text="Invalid crop bounds")
+            return _no_store_error_response(
+                request, status=500, text="Failed to render reference crop"
+            )
 
         _cache_set_bytes(
             _ref_crop_result_cache,
@@ -5599,7 +5668,12 @@ async def get_ref_crop(request: web.Request) -> web.Response:
             ttl_sec=_REF_CROP_RESULT_TTL_SEC,
         )
         _remember_ref_crop_cache_key(int(sn), cache_key)
-        return _with_cors(web.Response(body=payload, content_type="image/jpeg"), request)
+        return _cached_media_response(
+            request,
+            payload,
+            content_type="image/jpeg",
+            cache_control="private, max-age=3600",
+        )
     except Exception as e:
         log_action("labeler_ref_crop_error", "error", f"{type(e).__name__}: {e!r}")
         return _internal_error_response(request)

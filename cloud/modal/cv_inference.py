@@ -21,7 +21,7 @@ from __future__ import annotations
 import io
 import warnings
 from pathlib import Path
-from typing import List
+from typing import List, Tuple
 
 import modal
 
@@ -332,6 +332,27 @@ class CVInference:
             embs = self._encoder(batch).detach().cpu().tolist()
         return embs
 
+    @staticmethod
+    def _encode_sam_results_png(results) -> List[bytes]:
+        from PIL import Image
+
+        out: List[bytes] = []
+        for r in results:
+            masks = getattr(r, "masks", None)
+            if masks is None:
+                continue
+            data = getattr(masks, "data", None)
+            if data is None:
+                continue
+            arr = data.detach().cpu().numpy()
+            for i in range(arr.shape[0]):
+                m = (arr[i] > 0.5).astype("uint8") * 255
+                pil = Image.fromarray(m, mode="L")
+                buf = io.BytesIO()
+                pil.save(buf, format="PNG", optimize=False)
+                out.append(buf.getvalue())
+        return out
+
     @modal.method()
     def sam_refine_crop(
         self,
@@ -359,22 +380,62 @@ class CVInference:
                 half=bool(half and self._device.type == "cuda"),
             )
 
-        out: List[bytes] = []
-        for r in results:
-            masks = getattr(r, "masks", None)
-            if masks is None:
-                continue
-            data = getattr(masks, "data", None)
-            if data is None:
-                continue
-            arr = data.detach().cpu().numpy()
-            for i in range(arr.shape[0]):
-                m = (arr[i] > 0.5).astype("uint8") * 255
-                pil = Image.fromarray(m, mode="L")
-                buf = io.BytesIO()
-                pil.save(buf, format="PNG", optimize=False)
-                out.append(buf.getvalue())
-        return out
+        return self._encode_sam_results_png(results)
+
+    @modal.method()
+    def sam_refine_crops_batch(
+        self,
+        image_bytes: bytes,
+        crop_prompts: List[Tuple[List[int], List[float]]],
+        half: bool = True,
+    ) -> List[List[bytes]]:
+        """Run SAM2 on multiple guard crops from one working image in one RPC.
+
+        Decodes the image once, slices each guard crop, runs SAM2 with the
+        corresponding relative prompt box, and returns candidate mask PNG bytes
+        grouped by box index.
+        """
+        if not crop_prompts:
+            return []
+
+        import torch
+        from PIL import Image
+
+        with Image.open(io.BytesIO(image_bytes)) as src:
+            img = src.convert("RGB")
+        try:
+            img_w, img_h = img.size
+            use_half = bool(half and self._device.type == "cuda")
+            grouped_out: List[List[bytes]] = []
+            with torch.inference_mode():
+                for guard_box, rel_prompt_box in crop_prompts:
+                    gx1 = max(0, min(img_w, int(guard_box[0])))
+                    gy1 = max(0, min(img_h, int(guard_box[1])))
+                    gx2 = max(0, min(img_w, int(guard_box[2])))
+                    gy2 = max(0, min(img_h, int(guard_box[3])))
+                    if gx2 <= gx1 or gy2 <= gy1:
+                        grouped_out.append([])
+                        continue
+                    crop = img.crop((gx1, gy1, gx2, gy2))
+                    try:
+                        results = self._sam(
+                            crop,
+                            bboxes=[list(rel_prompt_box)],
+                            verbose=False,
+                            half=use_half,
+                        )
+                    finally:
+                        try:
+                            crop.close()
+                        except Exception:
+                            pass
+                    grouped_out.append(self._encode_sam_results_png(results))
+            return grouped_out
+        finally:
+            try:
+                img.close()
+            except Exception:
+                pass
 
     @modal.method()
     def ping(self) -> dict:

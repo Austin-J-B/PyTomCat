@@ -2977,102 +2977,38 @@ def _mask_crop_to_overlay_tile(
         return {}
 
 
-def _sam_refine_one_box(
-    img_array: Any,
-    prompt_box: Tuple[float, float, float, float],
+def _sam_box_fallback_diag(reason: str) -> Dict[str, Any]:
+    return {
+        "candidate_masks": 0,
+        "accepted_masks": 0,
+        "guard_rejections": 0,
+        "selected_source": "fallback",
+        "fallback_reason": reason,
+        "clipped": False,
+        "outside_guard_ratio": 0.0,
+        "detector_mask_ratio": 0.0,
+        "detector_coverage": 0.0,
+        "area_ratio": 1.0,
+    }
+
+
+def _select_sam_box_from_masks(
+    masks_data: Any,
     *,
     detector_box: Tuple[float, float, float, float],
     guard_box: Tuple[float, float, float, float],
+    rel_detector: Tuple[float, float, float, float],
+    gx1: int,
+    gy1: int,
+    crop_w: int,
+    crop_h: int,
+    img_w: int,
+    img_h: int,
 ) -> Tuple[Tuple[float, float, float, float], Dict[str, Any]]:
     import numpy as np
-    img_h = int(getattr(img_array, "shape", [0, 0])[0] or 0)
-    img_w = int(getattr(img_array, "shape", [0, 0])[1] or 0)
-    gx1, gy1, gx2, gy2 = _int_box_bounds(guard_box, img_w, img_h)
-    if gx2 <= gx1 or gy2 <= gy1:
-        return detector_box, {
-            "candidate_masks": 0,
-            "accepted_masks": 0,
-            "guard_rejections": 0,
-            "selected_source": "fallback",
-            "fallback_reason": "invalid_guard_crop",
-            "clipped": False,
-            "outside_guard_ratio": 0.0,
-            "detector_mask_ratio": 0.0,
-            "detector_coverage": 0.0,
-            "area_ratio": 1.0,
-        }
-
-    crop = img_array[gy1:gy2, gx1:gx2]
-    if getattr(crop, "size", 0) == 0:
-        return detector_box, {
-            "candidate_masks": 0,
-            "accepted_masks": 0,
-            "guard_rejections": 0,
-            "selected_source": "fallback",
-            "fallback_reason": "empty_guard_crop",
-            "clipped": False,
-            "outside_guard_ratio": 0.0,
-            "detector_mask_ratio": 0.0,
-            "detector_coverage": 0.0,
-            "area_ratio": 1.0,
-        }
-
-    rel_prompt = (
-        float(prompt_box[0]) - float(gx1),
-        float(prompt_box[1]) - float(gy1),
-        float(prompt_box[2]) - float(gx1),
-        float(prompt_box[3]) - float(gy1),
-    )
-    rel_detector = (
-        float(detector_box[0]) - float(gx1),
-        float(detector_box[1]) - float(gy1),
-        float(detector_box[2]) - float(gx1),
-        float(detector_box[3]) - float(gy1),
-    )
-    crop_h = int(getattr(crop, "shape", [0, 0])[0] or 0)
-    crop_w = int(getattr(crop, "shape", [0, 0])[1] or 0)
-    rel_prompt = _clip_box_xyxy(rel_prompt, crop_w, crop_h)
-    rel_detector = _clip_box_xyxy(rel_detector, crop_w, crop_h)
-
-    try:
-        from .backend import get_backend
-        # Encode the numpy crop as JPEG bytes for the backend boundary. SAM is
-        # robust to JPEG q=92; bandwidth savings vs PNG matter on ModalBackend.
-        from PIL import Image as _PILImage
-        crop_pil = _PILImage.fromarray(crop)
-        _buf = io.BytesIO()
-        crop_pil.save(_buf, format="JPEG", quality=92)
-        masks_data = get_backend().sam_refine_crop(_buf.getvalue(), list(rel_prompt))
-    except TimeoutError:
-        raise
-    except Exception as e:
-        log_action("viz_sam_box_error", "error", str(e))
-        return detector_box, {
-            "candidate_masks": 0,
-            "accepted_masks": 0,
-            "guard_rejections": 0,
-            "selected_source": "fallback",
-            "fallback_reason": "sam_error",
-            "clipped": False,
-            "outside_guard_ratio": 0.0,
-            "detector_mask_ratio": 0.0,
-            "detector_coverage": 0.0,
-            "area_ratio": 1.0,
-        }
 
     if getattr(masks_data, "size", 0) == 0:
-        return detector_box, {
-            "candidate_masks": 0,
-            "accepted_masks": 0,
-            "guard_rejections": 0,
-            "selected_source": "fallback",
-            "fallback_reason": "no_masks",
-            "clipped": False,
-            "outside_guard_ratio": 0.0,
-            "detector_mask_ratio": 0.0,
-            "detector_coverage": 0.0,
-            "area_ratio": 1.0,
-        }
+        return detector_box, _sam_box_fallback_diag("no_masks")
 
     dx1, dy1, dx2, dy2 = _int_box_bounds(rel_detector, crop_w, crop_h)
     detector_area = max(1.0, _box_area(rel_detector))
@@ -3133,12 +3069,77 @@ def _sam_refine_one_box(
     return _clip_box_xyxy(chosen_box, img_w, img_h), chosen_diag
 
 
+def _sam_refine_one_box(
+    img_array: Any,
+    prompt_box: Tuple[float, float, float, float],
+    *,
+    detector_box: Tuple[float, float, float, float],
+    guard_box: Tuple[float, float, float, float],
+) -> Tuple[Tuple[float, float, float, float], Dict[str, Any]]:
+    img_h = int(getattr(img_array, "shape", [0, 0])[0] or 0)
+    img_w = int(getattr(img_array, "shape", [0, 0])[1] or 0)
+    gx1, gy1, gx2, gy2 = _int_box_bounds(guard_box, img_w, img_h)
+    if gx2 <= gx1 or gy2 <= gy1:
+        return detector_box, _sam_box_fallback_diag("invalid_guard_crop")
+
+    crop = img_array[gy1:gy2, gx1:gx2]
+    if getattr(crop, "size", 0) == 0:
+        return detector_box, _sam_box_fallback_diag("empty_guard_crop")
+
+    rel_prompt = (
+        float(prompt_box[0]) - float(gx1),
+        float(prompt_box[1]) - float(gy1),
+        float(prompt_box[2]) - float(gx1),
+        float(prompt_box[3]) - float(gy1),
+    )
+    rel_detector = (
+        float(detector_box[0]) - float(gx1),
+        float(detector_box[1]) - float(gy1),
+        float(detector_box[2]) - float(gx1),
+        float(detector_box[3]) - float(gy1),
+    )
+    crop_h = int(getattr(crop, "shape", [0, 0])[0] or 0)
+    crop_w = int(getattr(crop, "shape", [0, 0])[1] or 0)
+    rel_prompt = _clip_box_xyxy(rel_prompt, crop_w, crop_h)
+    rel_detector = _clip_box_xyxy(rel_detector, crop_w, crop_h)
+
+    try:
+        from .backend import get_backend
+        # Encode the numpy crop as JPEG bytes for the backend boundary. SAM is
+        # robust to JPEG q=92; bandwidth savings vs PNG matter on ModalBackend.
+        from PIL import Image as _PILImage
+        crop_pil = _PILImage.fromarray(crop)
+        _buf = io.BytesIO()
+        crop_pil.save(_buf, format="JPEG", quality=92)
+        masks_data = get_backend().sam_refine_crop(_buf.getvalue(), list(rel_prompt))
+    except TimeoutError:
+        raise
+    except Exception as e:
+        log_action("viz_sam_box_error", "error", str(e))
+        return detector_box, _sam_box_fallback_diag("sam_error")
+
+    return _select_sam_box_from_masks(
+        masks_data,
+        detector_box=detector_box,
+        guard_box=guard_box,
+        rel_detector=rel_detector,
+        gx1=gx1,
+        gy1=gy1,
+        crop_w=crop_w,
+        crop_h=crop_h,
+        img_w=img_w,
+        img_h=img_h,
+    )
+
+
 def _sam_refine_boxes_batch(
     img_array: Any,
     prompt_boxes: List[List[float]],
     *,
     detector_boxes: Optional[List[List[float]]] = None,
     guard_boxes: Optional[List[List[float]]] = None,
+    img: Optional[Image.Image] = None,
+    raw_bytes: Optional[bytes] = None,
 ) -> Tuple[
     List[Tuple[float, float, float, float]],
     List[Dict[str, Any]],
@@ -3146,7 +3147,8 @@ def _sam_refine_boxes_batch(
     List[Dict[str, Any]],
 ]:
     """Use SAM to refine detector boxes while keeping outputs inside guard rails."""
-    _ensure_sam()
+    from .backend import get_backend
+
     det_boxes = [
         [float(v) for v in (detector_boxes[i] if detector_boxes and i < len(detector_boxes) else prompt_boxes[i])]
         for i in range(len(prompt_boxes))
@@ -3155,7 +3157,16 @@ def _sam_refine_boxes_batch(
         [float(v) for v in (guard_boxes[i] if guard_boxes and i < len(guard_boxes) else det_boxes[i])]
         for i in range(len(prompt_boxes))
     ]
-    if _sam is None:
+
+    backend = get_backend()
+    sam_avail_fn = getattr(backend, "is_sam_available", None)
+    if callable(sam_avail_fn):
+        sam_available = bool(sam_avail_fn())
+    else:
+        # Backward compatibility for minimal test stubs that do not inherit CVBackend.
+        sam_available = hasattr(backend, "sam_refine_crops_batch") or hasattr(backend, "sam_refine_crop")
+
+    if not sam_available:
         diags = [
             {
                 "box_index": int(i),
@@ -3174,22 +3185,118 @@ def _sam_refine_boxes_batch(
             for i in range(len(det_boxes))
         ]
         return [tuple(pb) for pb in det_boxes], diags, [[] for _ in range(len(det_boxes))], [{} for _ in range(len(det_boxes))]
-    refined_boxes: List[Tuple[float, float, float, float]] = []
-    polygons: List[List[Tuple[float, float]]] = []
-    mask_tiles: List[Dict[str, Any]] = []
-    diags: List[Dict[str, Any]] = []
+
     img_h = int(getattr(img_array, "shape", [0, 0])[0] or 0)
     img_w = int(getattr(img_array, "shape", [0, 0])[1] or 0)
+    n_boxes = len(prompt_boxes)
+
+    per_box_results: List[Optional[Tuple[Tuple[float, float, float, float], Dict[str, Any]]]] = [None] * n_boxes
+    valid_entries: List[Dict[str, Any]] = []
 
     for i, prompt_box in enumerate(prompt_boxes):
         detector_box = _clip_box_xyxy(det_boxes[i], img_w, img_h)
         guard_box = _clip_box_xyxy(grd_boxes[i], img_w, img_h)
-        chosen_box, chosen_diag = _sam_refine_one_box(
-            img_array,
-            tuple(float(v) for v in prompt_box),
-            detector_box=detector_box,
-            guard_box=guard_box,
+        gx1, gy1, gx2, gy2 = _int_box_bounds(guard_box, img_w, img_h)
+        if gx2 <= gx1 or gy2 <= gy1:
+            per_box_results[i] = (detector_box, _sam_box_fallback_diag("invalid_guard_crop"))
+            continue
+
+        crop = img_array[gy1:gy2, gx1:gx2]
+        if getattr(crop, "size", 0) == 0:
+            per_box_results[i] = (detector_box, _sam_box_fallback_diag("empty_guard_crop"))
+            continue
+
+        crop_h = int(getattr(crop, "shape", [0, 0])[0] or 0)
+        crop_w = int(getattr(crop, "shape", [0, 0])[1] or 0)
+        rel_prompt = _clip_box_xyxy(
+            (
+                float(prompt_box[0]) - float(gx1),
+                float(prompt_box[1]) - float(gy1),
+                float(prompt_box[2]) - float(gx1),
+                float(prompt_box[3]) - float(gy1),
+            ),
+            crop_w,
+            crop_h,
         )
+        rel_detector = _clip_box_xyxy(
+            (
+                float(detector_box[0]) - float(gx1),
+                float(detector_box[1]) - float(gy1),
+                float(detector_box[2]) - float(gx1),
+                float(detector_box[3]) - float(gy1),
+            ),
+            crop_w,
+            crop_h,
+        )
+        valid_entries.append({
+            "box_idx": i,
+            "prompt_box": tuple(float(v) for v in prompt_box),
+            "detector_box": detector_box,
+            "guard_box": guard_box,
+            "guard_bounds": (gx1, gy1, gx2, gy2),
+            "crop_w": crop_w,
+            "crop_h": crop_h,
+            "rel_prompt": rel_prompt,
+            "rel_detector": rel_detector,
+        })
+
+    if valid_entries:
+        batch_fn = getattr(backend, "sam_refine_crops_batch", None)
+        if callable(batch_fn):
+            crop_prompts = [
+                (entry["guard_bounds"], list(entry["rel_prompt"]))
+                for entry in valid_entries
+            ]
+            try:
+                batch_masks = batch_fn(
+                    img if img is not None else img_array,
+                    crop_prompts,
+                    raw_bytes=raw_bytes,
+                )
+            except TimeoutError:
+                raise
+            except Exception as e:
+                log_action("viz_sam_box_error", "error", str(e))
+                batch_masks = None
+
+            if batch_masks is None:
+                for entry in valid_entries:
+                    per_box_results[entry["box_idx"]] = (
+                        entry["detector_box"],
+                        _sam_box_fallback_diag("sam_error"),
+                    )
+            else:
+                for entry_idx, entry in enumerate(valid_entries):
+                    masks_data = batch_masks[entry_idx] if entry_idx < len(batch_masks) else None
+                    gx1, gy1, _gx2, _gy2 = entry["guard_bounds"]
+                    per_box_results[entry["box_idx"]] = _select_sam_box_from_masks(
+                        masks_data,
+                        detector_box=entry["detector_box"],
+                        guard_box=entry["guard_box"],
+                        rel_detector=entry["rel_detector"],
+                        gx1=gx1,
+                        gy1=gy1,
+                        crop_w=entry["crop_w"],
+                        crop_h=entry["crop_h"],
+                        img_w=img_w,
+                        img_h=img_h,
+                    )
+        else:
+            # Compatibility path for minimal test stubs that only implement sam_refine_crop.
+            for entry in valid_entries:
+                per_box_results[entry["box_idx"]] = _sam_refine_one_box(
+                    img_array,
+                    entry["prompt_box"],
+                    detector_box=entry["detector_box"],
+                    guard_box=entry["guard_box"],
+                )
+
+    refined_boxes: List[Tuple[float, float, float, float]] = []
+    polygons: List[List[Tuple[float, float]]] = []
+    mask_tiles: List[Dict[str, Any]] = []
+    diags: List[Dict[str, Any]] = []
+    for i in range(n_boxes):
+        chosen_box, chosen_diag = per_box_results[i]
         refined_boxes.append(chosen_box)
         polygons.append([
             (float(x), float(y))
@@ -3210,6 +3317,7 @@ def _refine_absolute_boxes_with_diagnostics(
     boxes: List[Tuple[float, float, float, float]],
     *,
     passes: int = 1,
+    raw_bytes: Optional[bytes] = None,
 ) -> RefineBoxesResult:
     img_w, img_h = img.size
     detector_boxes = [
@@ -3254,6 +3362,8 @@ def _refine_absolute_boxes_with_diagnostics(
             [list(b) for b in current_prompt_boxes],
             detector_boxes=[list(b) for b in detector_boxes],
             guard_boxes=[list(b) for b in guard_boxes],
+            img=img,
+            raw_bytes=raw_bytes,
         )
         for diag in diags:
             diag["pass"] = int(pass_idx + 1)
@@ -3294,6 +3404,7 @@ def detect_with_sam(image_bytes: bytes) -> DetectWithSamResult:
         img_array,
         [d.xyxy for d in dets],
         passes=1,
+        raw_bytes=image_bytes,
     )
     refined_boxes = refine_result.boxes
 
@@ -3353,6 +3464,7 @@ def refine_boxes_with_diagnostics(
                 img_array,
                 absolute_boxes,
                 passes=passes,
+                raw_bytes=image_bytes,
             )
         finally:
             del img_array
@@ -3437,6 +3549,7 @@ def detect_and_refine_with_diagnostics(
                     img_array,
                     raw_boxes_abs,
                     passes=passes,
+                    raw_bytes=image_bytes,
                 )
         except Exception as e:
             raise InlineSamRefineError(

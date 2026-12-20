@@ -517,6 +517,8 @@
     let detectPrimeInFlight = new Set();
     let detectExtraRefinedSerials = new Set();
     let boxesTouched = false;
+    let boxEditRevision = 0;
+    let detectorRequestToken = 0;
     let pressedKeys = new Set();
     let movementHoldStartByKey = new Map();
     let movementFrameId = null;
@@ -922,6 +924,7 @@
         currentImageUrl = null;
         currentItem = null;
         currentBoxes = [];
+        boxEditRevision += 1;
         currentSamMaskTiles = [];
         currentLabels = [];
         currentCropIdx = 0;
@@ -3264,6 +3267,7 @@
                 manualReviewIndices = [];
                 manualReviewCursor = 0;
                 boxesTouched = false;
+                boxEditRevision += 1;
                 const listEl = document.getElementById('predictions-list');
                 if (listEl) listEl.innerHTML = '';
 
@@ -3292,6 +3296,7 @@
                             currentSamMaskTiles = currentSamMaskTiles.concat(new Array(currentBoxes.length - currentSamMaskTiles.length).fill(null));
                         }
                         selectedBoxIdx = 0;
+                        boxEditRevision += 1;
                     }
                     if (Array.isArray(pendingUndoRestore.labels) && (labelerMode === 'classify' || labelerMode === 'manual')) {
                         currentLabels = pendingUndoRestore.labels.slice(0, currentBoxes.length);
@@ -5252,6 +5257,7 @@
         void releaseCurrentClaim();
         labelerRequestController.abort();
         loadCurrentItemModeToken += 1;
+        boxEditRevision += 1;
         imageLoadToken += 1;
         activeImageLoadToken = imageLoadToken;
         stopMovementLoop();
@@ -5504,59 +5510,97 @@
         });
     }
 
+    function isAbortApiError(err) {
+        return Boolean(err && (err.code === 'aborted' || err.name === 'AbortError'));
+    }
+
+    function beginDetectorRequestContext() {
+        detectorRequestToken += 1;
+        return Object.freeze({
+            serial: currentSerial,
+            key: String(currentSerial || ''),
+            itemUrl: currentItem?.url || null,
+            modeToken: loadCurrentItemModeToken,
+            mode: labelerMode,
+            requestToken: detectorRequestToken,
+            boxEditRevision,
+        });
+    }
+
+    function isDetectorRequestStale(reqCtx) {
+        if (!reqCtx) return true;
+        if (!labelerActive) return true;
+        if (labelerMode !== 'detect' || labelerMode !== reqCtx.mode) return true;
+        if (loadCurrentItemModeToken !== reqCtx.modeToken) return true;
+        if (currentSerial !== reqCtx.serial) return true;
+        if (detectorRequestToken !== reqCtx.requestToken) return true;
+        if (boxEditRevision !== reqCtx.boxEditRevision) return true;
+        return false;
+    }
+
     async function runDetection() {
+        const reqCtx = beginDetectorRequestContext();
+        if (isDetectorRequestStale(reqCtx)) return;
         setStatus('Running detector...');
         try {
             //Send serial so backend reads from cache; no URL needed
             let data = null;
             try {
                 data = await apiPost('/api/labeler/detect', {
-                    serial: currentSerial,
-                    url: currentItem?.url || null,
+                    serial: reqCtx.serial,
+                    url: reqCtx.itemUrl,
                     // Full detector path: YOLO + SAM refine.
                     fast: false,
                 });
             } catch (e) {
+                if (isAbortApiError(e) || isDetectorRequestStale(reqCtx)) return;
                 if (!isNoImageApiError(e)) throw e;
                 let lastErr = e;
                 for (let retry = 1; retry <= 4; retry++) {
-                    await warmCachedImage(currentSerial);
+                    if (isDetectorRequestStale(reqCtx)) return;
+                    await warmCachedImage(reqCtx.serial);
+                    if (isDetectorRequestStale(reqCtx)) return;
                     await waitMs(180 * retry);
+                    if (isDetectorRequestStale(reqCtx)) return;
                     try {
                         data = await apiPost('/api/labeler/detect', {
-                            serial: currentSerial,
-                            url: currentItem?.url || null,
+                            serial: reqCtx.serial,
+                            url: reqCtx.itemUrl,
                             fast: false,
                         }, { maxAttempts: 2 });
+                        if (isDetectorRequestStale(reqCtx)) return;
                         lastErr = null;
                         break;
                     } catch (e2) {
+                        if (isAbortApiError(e2) || isDetectorRequestStale(reqCtx)) return;
                         lastErr = e2;
                         if (!isNoImageApiError(e2)) throw e2;
                     }
                 }
                 if (lastErr) throw lastErr;
             }
-            currentBoxes = parseYoloBoxes(data.boxes_yolo || '');
+            if (isDetectorRequestStale(reqCtx)) return;
+            const nextBoxes = parseYoloBoxes(data.boxes_yolo || '');
+            const raw = data.raw_boxes_yolo || data.boxes_yolo || '';
+            const refined = data.boxes_yolo || raw;
+            const samRefined = !!data?.sam_refined;
+            const ready = samRefined || nextBoxes.length === 0;
+            if (!ready) {
+                throw new Error('Detector completed without finalized SAM boxes');
+            }
+            currentBoxes = nextBoxes;
             currentSamMaskTiles = normalizeSamMaskTiles(data?.sam_mask_tiles || []);
             if (currentSamMaskTiles.length < currentBoxes.length) {
                 currentSamMaskTiles = currentSamMaskTiles.concat(new Array(currentBoxes.length - currentSamMaskTiles.length).fill(null));
             }
             selectedBoxIdx = 0;
-            const raw = data.raw_boxes_yolo || data.boxes_yolo || '';
-            const refined = data.boxes_yolo || raw;
-            const samRefined = !!data?.sam_refined;
-            const ready = samRefined || currentBoxes.length === 0;
-            if (!ready) {
-                throw new Error('Detector completed without finalized SAM boxes');
-            }
-            setDetectEntry(String(currentSerial), raw, refined, true, { detect: data.detect_diag || null }, data?.sam_polygons || [], data?.sam_mask_tiles || []);
-            const key = String(currentSerial || '');
-            detectExtraRefinedSerials.add(key);
+            setDetectEntry(String(reqCtx.serial), raw, refined, true, { detect: data.detect_diag || null }, data?.sam_polygons || [], data?.sam_mask_tiles || []);
+            if (reqCtx.key) detectExtraRefinedSerials.add(reqCtx.key);
             drawCanvas();
             setStatus(`Found ${currentBoxes.length} box(es)`);
             updateInfo();
         } catch (e) {
+            if (isAbortApiError(e) || isDetectorRequestStale(reqCtx)) return;
             if (isNoImageApiError(e)) {
                 setStatus('Detector image unavailable - skipping...');
                 autoSkipCurrentItem('detector_image_unavailable', {
@@ -5570,33 +5614,36 @@
     }
 
     async function runSamRefine() {
+        if (!labelerActive || labelerMode !== 'detect') return;
         if (!currentBoxes.length) {
-            runDetection();
-            return;
+            return runDetection();
         }
         const key = String(currentSerial || '');
         if (key && detectAutoRefineInFlight.has(key)) {
             setStatus('Refining boxes...');
             return;
         }
+        const reqCtx = beginDetectorRequestContext();
+        if (isDetectorRequestStale(reqCtx)) return;
         setStatus('Refining boxes...');
         try {
             const data = await apiPost('/api/labeler/refine', {
-                serial: currentSerial,
-                url: currentItem?.url || null,
+                serial: reqCtx.serial,
+                url: reqCtx.itemUrl,
                 boxes: currentBoxes.map(b => `${b.cx} ${b.cy} ${b.w} ${b.h}`),
                 passes: DETECTOR_MANUAL_REFINE_PASSES,
             });
+            if (isDetectorRequestStale(reqCtx)) return;
             currentBoxes = parseYoloBoxes(data.boxes_yolo || '');
             currentSamMaskTiles = normalizeSamMaskTiles(data?.sam_mask_tiles || []);
             if (currentSamMaskTiles.length < currentBoxes.length) {
                 currentSamMaskTiles = currentSamMaskTiles.concat(new Array(currentBoxes.length - currentSamMaskTiles.length).fill(null));
             }
             selectedBoxIdx = Math.min(selectedBoxIdx, Math.max(0, currentBoxes.length - 1));
-            const prevRaw = String(_getDetectEntry(String(currentSerial))?.raw || data.boxes_yolo || '');
+            const prevRaw = String(_getDetectEntry(String(reqCtx.serial))?.raw || data.boxes_yolo || '');
             const refineOk = detectRefineSucceeded(data?.refine_diag || null, currentBoxes.length);
             setDetectEntry(
-                String(currentSerial),
+                String(reqCtx.serial),
                 prevRaw,
                 data.boxes_yolo || prevRaw,
                 true,
@@ -5604,30 +5651,32 @@
                 data?.sam_polygons || [],
                 data?.sam_mask_tiles || [],
             );
-            if (key && refineOk) detectExtraRefinedSerials.add(key);
+            if (reqCtx.key && refineOk) detectExtraRefinedSerials.add(reqCtx.key);
             drawCanvas();
             setStatus(refineOk ? `Refined ${currentBoxes.length} box(es)` : 'SAM kept detector box');
             updateInfo();
         } catch (e) {
+            if (isAbortApiError(e) || isDetectorRequestStale(reqCtx)) return;
             setStatus(`Refine failed: ${e.message}`);
         }
     }
 
     async function autoRefineCurrent(runSecondPass = false) {
-        if (boxesTouched || labelerMode !== 'detect') return;
+        if (!labelerActive || boxesTouched || labelerMode !== 'detect') return;
         if (!currentBoxes.length) return;
-        const serial = currentSerial;
-        const key = String(serial || '');
+        const key = String(currentSerial || '');
         if (!key || detectAutoRefineInFlight.has(key)) return;
-        detectAutoRefineInFlight.add(key);
+        const reqCtx = beginDetectorRequestContext();
+        if (isDetectorRequestStale(reqCtx)) return;
+        detectAutoRefineInFlight.add(reqCtx.key);
         try {
             const data = await apiPost('/api/labeler/refine', {
-                serial,
-                url: currentItem?.url || null,
+                serial: reqCtx.serial,
+                url: reqCtx.itemUrl,
                 boxes: currentBoxes.map(b => `${b.cx} ${b.cy} ${b.w} ${b.h}`),
                 passes: runSecondPass ? 2 : 1,
             });
-            if (serial !== currentSerial || boxesTouched) return;
+            if (boxesTouched || isDetectorRequestStale(reqCtx)) return;
             const refined = data.boxes_yolo || '';
             if (refined) {
                 currentBoxes = parseYoloBoxes(refined);
@@ -5635,10 +5684,10 @@
                 if (currentSamMaskTiles.length < currentBoxes.length) {
                     currentSamMaskTiles = currentSamMaskTiles.concat(new Array(currentBoxes.length - currentSamMaskTiles.length).fill(null));
                 }
-                const prevRaw = String(_getDetectEntry(String(serial))?.raw || refined || '');
+                const prevRaw = String(_getDetectEntry(String(reqCtx.serial))?.raw || refined || '');
                 const refineOk = detectRefineSucceeded(data?.refine_diag || null, currentBoxes.length);
                 setDetectEntry(
-                    String(serial),
+                    String(reqCtx.serial),
                     prevRaw,
                     refined,
                     true,
@@ -5646,7 +5695,7 @@
                     data?.sam_polygons || [],
                     data?.sam_mask_tiles || [],
                 );
-                if (key && refineOk) detectExtraRefinedSerials.add(key);
+                if (reqCtx.key && refineOk) detectExtraRefinedSerials.add(reqCtx.key);
                 drawCanvas();
                 setStatus(`Found ${currentBoxes.length} box(es)`);
                 updateInfo();
@@ -5654,7 +5703,7 @@
         } catch (e) {
             //silent auto refine failure
         } finally {
-            detectAutoRefineInFlight.delete(key);
+            detectAutoRefineInFlight.delete(reqCtx.key);
         }
     }
 
@@ -5977,6 +6026,7 @@
         //Convert px nudge to normalized coords
         const { imgW, imgH, scale } = getDrawParams();
         if (!imgW || !imgH || !scale) return;
+        boxEditRevision += 1;
         let ndx = dx / (imgW * scale);
         let ndy = dy / (imgH * scale);
         const minSize = 0.01;
@@ -6035,6 +6085,7 @@
         currentSamMaskTiles.push(null);
         selectedBoxIdx = currentBoxes.length - 1;
         boxesTouched = true;
+        boxEditRevision += 1;
         drawCanvas();
         setStatus('Added new box');
     }
@@ -6047,6 +6098,7 @@
         selectedBoxIdx = Math.min(selectedBoxIdx, currentBoxes.length - 1);
         if (selectedBoxIdx < 0) selectedBoxIdx = 0;
         boxesTouched = true;
+        boxEditRevision += 1;
         drawCanvas();
         setStatus('Deleted box');
     }

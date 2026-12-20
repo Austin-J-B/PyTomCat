@@ -128,7 +128,22 @@
                     reject(new Error(`Failed to load stylesheet: ${asset.href}`));
                 };
                 link.href = asset.href;
-                document.head.appendChild(link);
+                const assetIndex = LABELER_STYLESHEETS.findIndex((sheet) => sheet.id === asset.id);
+                let nextLink = null;
+                if (assetIndex >= 0) {
+                    for (let i = assetIndex + 1; i < LABELER_STYLESHEETS.length; i += 1) {
+                        const candidate = document.head.querySelector(`link[data-labeler-asset="${LABELER_STYLESHEETS[i].id}"]`);
+                        if (candidate) {
+                            nextLink = candidate;
+                            break;
+                        }
+                    }
+                }
+                if (nextLink) {
+                    document.head.insertBefore(link, nextLink);
+                } else {
+                    document.head.appendChild(link);
+                }
             });
         }
 
@@ -166,11 +181,13 @@
                 return labelerAssetsPromise;
             }
             labelerAssetsPromise = (async () => {
-                for (const sheet of LABELER_STYLESHEETS) {
-                    await loadLabelerStylesheet(sheet);
-                }
-                for (const script of LABELER_SCRIPTS) {
-                    await loadLabelerScript(script);
+                const results = await Promise.allSettled([
+                    ...LABELER_STYLESHEETS.map(loadLabelerStylesheet),
+                    ...LABELER_SCRIPTS.map(loadLabelerScript)
+                ]);
+                const firstFailure = results.find((result) => result.status === 'rejected');
+                if (firstFailure) {
+                    throw firstFailure.reason;
                 }
                 if (typeof window.initLabeler !== 'function') {
                     throw new Error('Image Labeler failed to initialize.');

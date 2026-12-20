@@ -393,6 +393,28 @@ class ModalBackend(CVBackend):
             log_action("modal_cv_timeout", method_name, f"call_id={call.object_id}")
             raise TimeoutError(f"Modal {method_name} exceeded the CV request budget") from e
 
+    def _invoke_with_half(self, method_name: str, *args, **kwargs):
+        from ..config import settings
+
+        try:
+            return self._invoke(
+                method_name,
+                *args,
+                half=bool(settings.cv_half),
+                **kwargs,
+            )
+        except Exception as e:
+            # A bot can briefly be newer than the deployed Modal class.
+            # Retry only when the old method rejects the new optional flag.
+            message = str(e).lower()
+            unsupported_half = "half" in message and any(
+                marker in message
+                for marker in ("unexpected keyword", "unexpected argument", "got an unexpected")
+            )
+            if not unsupported_half:
+                raise
+            return self._invoke(method_name, *args, **kwargs)
+
     def detect_and_embed(
         self,
         image_bytes: bytes,
@@ -402,7 +424,7 @@ class ModalBackend(CVBackend):
         pad_pct: float,
     ) -> Dict[str, Any]:
         self._ensure_connected()
-        return self._invoke(
+        return self._invoke_with_half(
             "detect_and_embed",
             image_bytes,
             conf=conf,
@@ -431,7 +453,7 @@ class ModalBackend(CVBackend):
         detect_only = getattr(self._instance, "detect_only", None)
         if detect_only is not None:
             try:
-                result = self._invoke(
+                result = self._invoke_with_half(
                     "detect_only",
                     image_bytes, conf=conf, detect_imgsz=detect_imgsz
                 )
@@ -482,37 +504,19 @@ class ModalBackend(CVBackend):
             # negligible quality cost for DINOv3 embedding.
             c.convert("RGB").save(buf, format="JPEG", quality=92)
             crop_bytes.append(buf.getvalue())
-        embs = self._invoke("embed_crops", crop_bytes)
+        embs = self._invoke_with_half("embed_crops", crop_bytes)
         return np.asarray(embs, dtype=np.float32)
 
     def sam_refine_crop(self, crop_bytes: bytes, prompt_box: List[float]) -> Any:
         import numpy as np
         from PIL import Image
-        from ..config import settings
 
         self._ensure_connected()
-        try:
-            mask_pngs = self._invoke(
-                "sam_refine_crop",
-                crop_bytes,
-                list(prompt_box),
-                half=bool(settings.cv_half),
-            )
-        except Exception as e:
-            # A bot can briefly be newer than the deployed Modal class.
-            # Retry only when the old method rejects the new optional flag.
-            message = str(e).lower()
-            unsupported_half = "half" in message and any(
-                marker in message
-                for marker in ("unexpected keyword", "unexpected argument", "got an unexpected")
-            )
-            if not unsupported_half:
-                raise
-            mask_pngs = self._invoke(
-                "sam_refine_crop",
-                crop_bytes,
-                list(prompt_box),
-            )
+        mask_pngs = self._invoke_with_half(
+            "sam_refine_crop",
+            crop_bytes,
+            list(prompt_box),
+        )
         if not mask_pngs:
             return np.zeros((0, 0, 0), dtype=bool)
         masks = []

@@ -3831,6 +3831,18 @@ def _internal_error_response(
     return _with_cors(web.Response(status=500, text=message), request)
 
 
+_EXIF_ORIENTATION_TAG = 0x0112
+
+
+def _has_exif_orientation(img: Image.Image) -> bool:
+    """Whether this image carries a rotation ImageOps.exif_transpose would apply."""
+    try:
+        value = int((img.getexif() or {}).get(_EXIF_ORIENTATION_TAG, 1) or 1)
+    except Exception:
+        return False
+    return value in (2, 3, 4, 5, 6, 7, 8)
+
+
 def _open_rgb_image(
     source: Any,
     draft_size: Optional[Tuple[int, int]] = None,
@@ -3845,16 +3857,39 @@ def _open_rgb_image(
     is a no-op for formats that cannot scale while decoding.
     """
     img = Image.open(source)
-    if draft_size is not None:
+    try:
+        if draft_size is not None:
+            try:
+                img.draft("RGB", (max(1, int(draft_size[0])), max(1, int(draft_size[1]))))
+            except Exception:
+                pass
+        if _has_exif_orientation(img):
+            try:
+                transposed = ImageOps.exif_transpose(img)
+            except Exception:
+                transposed = img
+            if transposed is not img:
+                try:
+                    img.close()
+                except Exception:
+                    pass
+                img = transposed
+        if img.mode != "RGB":
+            rgb = img.convert("RGB")
+            if rgb is not img:
+                try:
+                    img.close()
+                except Exception:
+                    pass
+            return rgb
+        img.load()
+        return img
+    except Exception:
         try:
-            img.draft("RGB", (max(1, int(draft_size[0])), max(1, int(draft_size[1]))))
+            img.close()
         except Exception:
             pass
-    try:
-        img = ImageOps.exif_transpose(img)
-    except Exception:
-        pass
-    return img.convert("RGB")
+        raise
 
 
 def _render_ref_crop_jpeg(
@@ -3895,38 +3930,52 @@ def _render_ref_crop_jpeg_inner(
 ) -> Tuple[Optional[bytes], Optional[str], Optional[str]]:
     """Decode and crop, with the memory reservation already held by the caller."""
     cx, cy, w, h = box
-    img = _open_rgb_image(io.BytesIO(image_bytes), draft_size=draft_size)
-    img_w, img_h = img.size
-    x1 = (cx - w / 2) * img_w
-    y1 = (cy - h / 2) * img_h
-    x2 = (cx + w / 2) * img_w
-    y2 = (cy + h / 2) * img_h
-    bw = x2 - x1
-    bh = y2 - y1
-    px = bw * float(pad)
-    py = bh * float(pad)
-    cx1 = max(0, int(round(x1 - px)))
-    cy1 = max(0, int(round(y1 - py)))
-    cx2 = min(int(img_w), int(round(x2 + px)))
-    cy2 = min(int(img_h), int(round(y2 + py)))
-    if cx2 <= cx1 or cy2 <= cy1:
-        return None, "invalid_bounds", f"img={int(img_w)}x{int(img_h)}"
+    img: Optional[Image.Image] = None
+    crop: Optional[Image.Image] = None
+    try:
+        img = _open_rgb_image(io.BytesIO(image_bytes), draft_size=draft_size)
+        img_w, img_h = img.size
+        x1 = (cx - w / 2) * img_w
+        y1 = (cy - h / 2) * img_h
+        x2 = (cx + w / 2) * img_w
+        y2 = (cy + h / 2) * img_h
+        bw = x2 - x1
+        bh = y2 - y1
+        px = bw * float(pad)
+        py = bh * float(pad)
+        cx1 = max(0, int(round(x1 - px)))
+        cy1 = max(0, int(round(y1 - py)))
+        cx2 = min(int(img_w), int(round(x2 + px)))
+        cy2 = min(int(img_h), int(round(y2 + py)))
+        if cx2 <= cx1 or cy2 <= cy1:
+            return None, "invalid_bounds", f"img={int(img_w)}x{int(img_h)}"
 
-    crop = img.crop((cx1, cy1, cx2, cy2))
-    crop.thumbnail((int(thumb_size), int(thumb_size)))
-    out = io.BytesIO()
-    crop.save(out, format="JPEG", quality=86)
-    return out.getvalue(), None, None
+        crop = img.crop((cx1, cy1, cx2, cy2))
+        crop.thumbnail((int(thumb_size), int(thumb_size)))
+        out = io.BytesIO()
+        crop.save(out, format="JPEG", quality=86)
+        return out.getvalue(), None, None
+    finally:
+        if crop is not None:
+            try:
+                crop.close()
+            except Exception:
+                pass
+        if img is not None:
+            try:
+                img.close()
+            except Exception:
+                pass
 
 
 def _oriented_image_size(image_bytes: bytes) -> Tuple[int, int]:
     """Return (width, height) after EXIF rotation, reading only the header."""
-    img = Image.open(io.BytesIO(image_bytes))
-    w, h = int(img.size[0]), int(img.size[1])
-    try:
-        orientation = int((img.getexif() or {}).get(0x0112, 1) or 1)
-    except Exception:
-        orientation = 1
+    with Image.open(io.BytesIO(image_bytes)) as img:
+        w, h = int(img.size[0]), int(img.size[1])
+        try:
+            orientation = int((img.getexif() or {}).get(_EXIF_ORIENTATION_TAG, 1) or 1)
+        except Exception:
+            orientation = 1
     #5-8 are the transposed/rotated orientations, which swap the axes.
     if orientation in (5, 6, 7, 8):
         w, h = h, w
@@ -4633,10 +4682,18 @@ def _decode_classify_quality_metrics(data: bytes) -> Tuple[int, int, float]:
     """
     src_w, src_h = _oriented_image_size(data)
     with image_budget.BUDGET.reserve(image_budget.estimate_decode_bytes(src_w, src_h)):
-        img = _open_rgb_image(io.BytesIO(data))
-        width, height = [int(x) for x in img.size]
-        blur = _compute_blur_score(img)
-        return int(width), int(height), float(blur)
+        img: Optional[Image.Image] = None
+        try:
+            img = _open_rgb_image(io.BytesIO(data))
+            width, height = [int(x) for x in img.size]
+            blur = _compute_blur_score(img)
+            return int(width), int(height), float(blur)
+        finally:
+            if img is not None:
+                try:
+                    img.close()
+                except Exception:
+                    pass
 
 
 def _classify_quality_report(
@@ -6235,12 +6292,6 @@ async def post_refine(request: web.Request) -> web.Response:
                         },
                     },
                 }
-                _cache_set(
-                    _refine_result_cache,
-                    cache_key,
-                    payload,
-                    max_items=_REFINE_RESULT_CACHE_MAX,
-                )
                 return _with_cors(web.json_response(payload), request)
             return _with_cors(web.Response(status=400, text="No image available"), request)
 
@@ -6653,6 +6704,7 @@ async def post_identify(request: web.Request) -> web.Response:
             try:
                 t_metadata_refs = time.perf_counter()
                 await _ensure_photo_crop_index_cache(force=False)
+                manual_ref_cache_warmed_or_attempted = False
 
                 for crop in [row for row in result.results if isinstance(row, dict)]:
                     for cand in crop.get("candidates", []) or []:
@@ -6715,6 +6767,27 @@ async def post_identify(request: web.Request) -> web.Response:
                                 seen_img.add(img_b64)
                             if len(selected_refs) >= ref_keep_limit:
                                 break
+
+                        if (
+                            len(selected_refs) < ref_target
+                            and str(cand.get("name") or "").strip()
+                            and not manual_ref_cache_warmed_or_attempted
+                            and (
+                                not _manual_metadata_ref_cache
+                                or (time.monotonic() - float(_manual_metadata_ref_built_mono))
+                                >= _MANUAL_METADATA_REF_TTL_SEC
+                            )
+                        ):
+                            manual_ref_cache_warmed_or_attempted = True
+                            try:
+                                alias_lookup, _, _ = await asyncio.to_thread(_load_profile_catalog)
+                                await _ensure_manual_metadata_ref_cache(alias_lookup, force=False)
+                            except Exception as e:
+                                log_action(
+                                    "labeler_manual_metadata_ref_cache_error",
+                                    "error",
+                                    f"{type(e).__name__}: {e!r}",
+                                )
 
                         selected_refs, fallback_added = _supplement_candidate_refs_with_fallback(
                             selected_refs,

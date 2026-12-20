@@ -756,6 +756,303 @@ def test_labeler_cv_endpoints_return_504_and_release_semaphores() -> None:
     asyncio.run(run())
 
 
+def test_item_context_cache_signature_and_reuse() -> None:
+    """Missing serials skip rebuild on unchanged CSV and resolved payload loads cache once."""
+    from tomcat.handlers import labeler
+    from tomcat.services import local_photos
+
+    tmp_dir = Path(tempfile.mkdtemp(prefix="tomcat_ctx_sig_"))
+    csv_path = tmp_dir / "metadata.csv"
+    with csv_path.open("w", newline="", encoding="utf-8") as handle:
+        writer = csv.DictWriter(handle, fieldnames=local_photos.CSV_HEADERS)
+        writer.writeheader()
+        writer.writerow({
+            "Discord URL": "https://cdn.example/1.jpg",
+            "Timestamp": "2026-01-01T00:00:00Z",
+            "Author ID": "111",
+            "Channel": "222",
+            "Guild ID": "333",
+            "Message ID": "444",
+            "Serial Number": "sn1",
+            "Box Coordinates": "",
+            "Box Cat IDs": "",
+            "Label Author": "",
+            "Comments": "",
+        })
+
+    orig_state = (
+        local_photos.metadata_csv_path,
+        local_photos.photo_root,
+        labeler._build_photo_item_context_cache_sync,
+        labeler._photo_item_context_cache,
+        labeler._photo_item_context_cache_built_mono,
+        labeler._photo_item_context_cache_sig,
+        labeler._photo_item_context_cache_write_gen,
+        labeler._resolve_author_display_name,
+        labeler._resolve_channel_name,
+    )
+    builds = {"n": 0}
+    orig_build = labeler._build_photo_item_context_cache_sync
+
+    def counting_build():
+        builds["n"] += 1
+        return orig_build()
+
+    async def fake_author(gid, uid, allow_fetch=True):
+        return "Tester"
+
+    async def fake_channel(cid, allow_fetch=True):
+        return "#cats"
+
+    try:
+        local_photos.metadata_csv_path = lambda: csv_path
+        local_photos.photo_root = lambda: tmp_dir
+        with local_photos._METADATA_FILE_LOCK:
+            local_photos._invalidate_metadata_cache_locked()
+        labeler._build_photo_item_context_cache_sync = counting_build
+        labeler._photo_item_context_cache = {}
+        labeler._photo_item_context_cache_built_mono = 0.0
+        labeler._photo_item_context_cache_sig = None
+        labeler._photo_item_context_cache_write_gen = -1
+        labeler._resolve_author_display_name = fake_author
+        labeler._resolve_channel_name = fake_channel
+
+        async def run() -> None:
+            # First call builds once.
+            cache1 = await labeler._get_photo_item_context_cache_async(serials=[1, 9999])
+            check("initial context cache build populates serial 1", 1 in cache1)
+            check("initial context cache build runs once", builds["n"] == 1, f"builds={builds['n']}")
+
+            # Repeated calls with missing serials or force=True on unchanged CSV do not rebuild.
+            await labeler._get_photo_item_context_cache_async(serials=[9999, 8888])
+            await labeler._get_photo_item_context_cache_async(force=True, serials=[9999])
+            check("missing serials on unchanged CSV do not rebuild cache", builds["n"] == 1, f"builds={builds['n']}")
+
+            # _get_resolved_item_context_payload calls _get_photo_item_context_cache_async once.
+            cache_calls = {"n": 0}
+            orig_get_cache = labeler._get_photo_item_context_cache_async
+
+            async def counting_get_cache(*args, **kwargs):
+                cache_calls["n"] += 1
+                return await orig_get_cache(*args, **kwargs)
+
+            labeler._get_photo_item_context_cache_async = counting_get_cache
+            try:
+                payload = await labeler._get_resolved_item_context_payload(1, force_raw=True, allow_fetch=True)
+            finally:
+                labeler._get_photo_item_context_cache_async = orig_get_cache
+            check("resolved payload returns context for serial 1", payload.get("has_context") is True)
+            check(
+                "resolved payload calls context cache getter once",
+                cache_calls["n"] == 1,
+                f"calls={cache_calls['n']}",
+            )
+            check("resolved payload does not rebuild unchanged CSV", builds["n"] == 1, f"builds={builds['n']}")
+
+            # Appending to CSV updates signature and triggers one rebuild.
+            local_photos._append_metadata_row(
+                csv_path,
+                local_photos._build_metadata_row(
+                    discord_url="https://cdn.example/2.jpg",
+                    timestamp="2026-01-02T00:00:00Z",
+                    author_id="111",
+                    channel="222",
+                    guild_id="333",
+                    message_id="445",
+                    serial_token="sn2",
+                ),
+            )
+            cache2 = await labeler._get_photo_item_context_cache_async(serials=[2])
+            check("appended CSV triggers rebuild", builds["n"] == 2, f"builds={builds['n']}")
+            check("rebuilt context cache contains serial 2", 2 in cache2)
+
+        asyncio.run(run())
+    finally:
+        (
+            local_photos.metadata_csv_path,
+            local_photos.photo_root,
+            labeler._build_photo_item_context_cache_sync,
+            labeler._photo_item_context_cache,
+            labeler._photo_item_context_cache_built_mono,
+            labeler._photo_item_context_cache_sig,
+            labeler._photo_item_context_cache_write_gen,
+            labeler._resolve_author_display_name,
+            labeler._resolve_channel_name,
+        ) = orig_state
+        with local_photos._METADATA_FILE_LOCK:
+            local_photos._invalidate_metadata_cache_locked()
+        shutil.rmtree(tmp_dir, ignore_errors=True)
+
+
+def test_post_identify_avoids_sync_has_local_photo() -> None:
+    """post_identify uses _local_serials_async snapshot instead of has_local_photo on the loop."""
+    from types import SimpleNamespace
+    from unittest.mock import patch
+    from tomcat.handlers import labeler
+    from tomcat.services import local_photos
+
+    class FakeRequest:
+        headers: dict[str, str] = {}
+
+        def __init__(self, payload: dict):
+            self._payload = payload
+
+        async def json(self):
+            return dict(self._payload)
+
+    orig_crop_cache = dict(labeler._photo_crop_index_cache)
+    orig_manual_cache = dict(labeler._manual_metadata_ref_cache)
+    labeler._identify_result_cache.clear()
+    try:
+        labeler._photo_crop_index_cache = {
+            (10, 1): {"serial": 10, "crop": 1, "url": "", "box": "0.5 0.5 0.2 0.2"},
+            (20, 1): {"serial": 20, "crop": 1, "url": "", "box": "0.5 0.5 0.2 0.2"},
+        }
+        labeler._manual_metadata_ref_cache = {
+            "Miso": [
+                {"serial": 10, "crop": 1, "url": "", "box": "0.5 0.5 0.2 0.2"},
+                {"serial": 20, "crop": 1, "url": "", "box": "0.5 0.5 0.2 0.2"},
+            ],
+        }
+
+        async def run() -> None:
+            import json as _json
+
+            async def fake_cached_image(_serial: int):
+                return b"jpeg-bytes"
+
+            async def fake_run_cv(fn, *args, **kwargs):
+                return SimpleNamespace(
+                    results=[{"crop_index": 0, "candidates": [{"name": "Miso", "conf": 0.9, "refs": []}]}],
+                    diag={},
+                )
+
+            async def fake_ensure_crop_index(*, force: bool = False):
+                return None
+
+            async def fake_local_serials(*, force_refresh: bool = False):
+                return {20}
+
+            def explode_has_local_photo(*args, **kwargs):
+                raise AssertionError("has_local_photo must not be called synchronously in post_identify")
+
+            with patch.object(labeler.labeler_cache, "get_cached_image_async", side_effect=fake_cached_image), \
+                    patch.object(labeler, "_run_labeler_cv", side_effect=fake_run_cv), \
+                    patch.object(labeler, "_ensure_photo_crop_index_cache", side_effect=fake_ensure_crop_index), \
+                    patch.object(labeler, "_local_serials_async", side_effect=fake_local_serials), \
+                    patch.object(labeler, "_schedule_ref_crop_warm", lambda *a, **kw: None), \
+                    patch.object(local_photos, "has_local_photo", side_effect=explode_has_local_photo):
+                resp = await labeler.post_identify(FakeRequest({
+                    "serial": 1,
+                    "boxes": ["0.5 0.5 0.4 0.4"],
+                    "refs_per": 1,
+                }))
+                check("post_identify succeeds without sync has_local_photo", resp.status == 200, f"status={resp.status}")
+                body = _json.loads(resp.text)
+                refs = body["results"][0]["candidates"][0]["refs"]
+                check("fallback selection prefers cached serial from snapshot", bool(refs) and refs[0]["serial"] == 20, f"refs={refs!r}")
+
+        asyncio.run(run())
+    finally:
+        labeler._photo_crop_index_cache = orig_crop_cache
+        labeler._manual_metadata_ref_cache = orig_manual_cache
+        labeler._identify_result_cache.clear()
+
+
+def test_post_refine_and_detect_offload_and_o1_serial_lookup() -> None:
+    """post_refine offloads _vision_working_image_size; refine and detect avoid rows[1:] scans."""
+    from types import SimpleNamespace
+    from unittest.mock import patch
+    from tomcat.handlers import labeler
+
+    class FakeRequest:
+        headers: dict[str, str] = {}
+
+        def __init__(self, payload: dict):
+            self._payload = payload
+
+        async def json(self):
+            return dict(self._payload)
+
+    labeler._detect_result_cache.clear()
+    labeler._refine_result_cache.clear()
+
+    async def run() -> None:
+        loop_thread_id = threading.get_ident()
+        size_thread_ids: list[int] = []
+        fetched_urls: list[str] = []
+
+        async def fake_no_cache(_serial: int):
+            return None
+
+        async def fake_fetch_image(serial_i, url, **kwargs):
+            fetched_urls.append(str(url or ""))
+            return b"jpeg-bytes"
+
+        async def fake_context_cache(*, force: bool = False, serials=None):
+            return {777: {"serial": 777, "url": "https://cdn.example/sn777.jpg"}}
+
+        async def explode_rows(*args, **kwargs):
+            raise AssertionError("_get_photo_metadata_rows_async linear scan must not be called")
+
+        def spy_working_size(_image_bytes: bytes):
+            size_thread_ids.append(threading.get_ident())
+            return (100, 100)
+
+        async def fake_run_cv_refine(fn, *args, **kwargs):
+            return SimpleNamespace(
+                boxes=[(10.0, 10.0, 50.0, 50.0)],
+                polygons=[[]],
+                mask_tiles=[{}],
+                summary={"passes": 1},
+            )
+
+        async def fake_run_cv_detect(fn, *args, **kwargs):
+            return SimpleNamespace(
+                boxes=[(10.0, 10.0, 50.0, 50.0)],
+                boxed_jpeg=b"",
+                image_size=(100, 100),
+            )
+
+        with patch.object(labeler.labeler_cache, "get_cached_image_async", side_effect=fake_no_cache), \
+                patch.object(labeler, "_fetch_image_bytes_for_labeler", side_effect=fake_fetch_image), \
+                patch.object(labeler, "_get_photo_item_context_cache_async", side_effect=fake_context_cache), \
+                patch.object(labeler, "_get_photo_metadata_rows_async", side_effect=explode_rows), \
+                patch.object(labeler, "_vision_working_image_size", side_effect=spy_working_size), \
+                patch.object(labeler, "_run_labeler_cv", side_effect=fake_run_cv_refine):
+            resp_refine = await labeler.post_refine(FakeRequest({
+                "serial": 777,
+                "boxes": ["0.3 0.3 0.4 0.4"],
+            }))
+            check("post_refine succeeds with O(1) serial URL lookup", resp_refine.status == 200, f"status={resp_refine.status}")
+            check("post_refine resolved URL from context cache", fetched_urls == ["https://cdn.example/sn777.jpg"], f"urls={fetched_urls!r}")
+            check(
+                "post_refine ran _vision_working_image_size on a worker thread",
+                len(size_thread_ids) == 1 and size_thread_ids[0] != loop_thread_id,
+                f"loop={loop_thread_id}, size_threads={size_thread_ids!r}",
+            )
+
+        fetched_urls.clear()
+        with patch.object(labeler.labeler_cache, "get_cached_image_async", side_effect=fake_no_cache), \
+                patch.object(labeler, "_fetch_image_bytes_for_labeler", side_effect=fake_fetch_image), \
+                patch.object(labeler, "_get_photo_item_context_cache_async", side_effect=fake_context_cache), \
+                patch.object(labeler, "_get_photo_metadata_rows_async", side_effect=explode_rows), \
+                patch.object(labeler, "_vision_working_image_size", side_effect=spy_working_size), \
+                patch.object(labeler, "_run_labeler_cv", side_effect=fake_run_cv_detect):
+            resp_detect = await labeler.post_detect(FakeRequest({
+                "serial": 777,
+                "fast": True,
+            }))
+            check("post_detect succeeds with O(1) serial URL lookup", resp_detect.status == 200, f"status={resp_detect.status}")
+            check("post_detect resolved URL from context cache", fetched_urls == ["https://cdn.example/sn777.jpg"], f"urls={fetched_urls!r}")
+
+    try:
+        asyncio.run(run())
+    finally:
+        labeler._detect_result_cache.clear()
+        labeler._refine_result_cache.clear()
+
+
 def main() -> int:
     print("labeler hot paths")
     print("=" * 70)
@@ -787,6 +1084,12 @@ def main() -> int:
     test_failed_ref_crops_do_not_accumulate()
     print("rendered crop cache budget")
     test_rendered_crop_cache_has_a_byte_budget()
+    print("item context cache signature and reuse")
+    test_item_context_cache_signature_and_reuse()
+    print("post_identify local_serials_snapshot offloading")
+    test_post_identify_avoids_sync_has_local_photo()
+    print("post_refine and post_detect offload and O(1) serial lookup")
+    test_post_refine_and_detect_offload_and_o1_serial_lookup()
 
     print("\n" + "=" * 70)
     if FAILURES:

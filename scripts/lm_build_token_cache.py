@@ -9,6 +9,7 @@ the slices are joined through a memory-mapped file, so the full token array is n
 """
 import argparse
 import gc
+import hashlib
 import json
 import multiprocessing
 import random
@@ -31,7 +32,10 @@ def work(job):
     np.save(part.with_suffix(".sess_msg.npy"), cache.sess_msg)
     meta = {"years": cache.years, "channels": cache.channels, "days": cache.days,
             "mentions": {str(k): v for k, v in cache.mentions.items()}}
-    part.with_suffix(".meta.json").write_text(json.dumps(meta, ensure_ascii=False), encoding="utf-8")
+    marker = part.with_suffix(".meta.json")
+    pending = part.with_suffix(".pending")
+    pending.write_text(json.dumps(meta, ensure_ascii=False), encoding="utf-8")
+    pending.replace(marker)
     return len(offsets)
 
 
@@ -45,14 +49,21 @@ def main():
     args = ap.parse_args()
     sessions = args.corpus / "sessions.jsonl"
     out = args.corpus / f"token_cache_{args.tokenizer.stem}.npz"
-    tmp = args.corpus / "token_cache_parts"
-    tmp.mkdir(exist_ok=True)
+    if min(args.parts, args.workers, args.check) < 1:
+        ap.error("parts, workers and check must be positive")
     t0 = time.time()
     key = "|".join(lm_train.sha256_file(p) for p in (sessions, args.tokenizer, lm_train.ROOT / "scripts" / "lm_tokenizer.py"))
     index, _ = lm_train.index_sessions(sessions)
     offsets = [o for _, o in index.get("train", [])]
     print(json.dumps({"stage": "indexed", "train_sessions": len(offsets), "seconds": round(time.time() - t0)}), flush=True)
     size = -(-len(offsets) // args.parts)
+    if not offsets:
+        ap.error("no training sessions")
+    # Bind reusable parts to the exact ordered session offsets and partition layout.
+    layout = hashlib.sha256(f"{key}|{lm_train.TokenCache.VERSION}|{args.parts}|{size}".encode())
+    layout.update(np.asarray(offsets, dtype="<i8").tobytes())
+    tmp = args.corpus / "token_cache_parts" / layout.hexdigest()
+    tmp.mkdir(parents=True, exist_ok=True)
     jobs = [(str(sessions), str(args.tokenizer), offsets[i:i + size], tmp / f"part{n:03d}")
             for n, i in enumerate(range(0, len(offsets), size))]
     todo = [j for j in jobs if not j[3].with_suffix(".meta.json").exists()]  # resumable
@@ -85,11 +96,13 @@ def main():
     del t  # Windows can't delete a part file while a memory map of it is open
     tokens.flush()
     cache = lm_train.TokenCache(tokens, msg_end, np.concatenate(sess_msg), meta)
-    cache.save(out, key)
+    candidate = tmp / "candidate.npz"
+    cache.save(candidate, key)
     del cache, tokens
     # Check: lm_train's own loader accepts it, and random sessions match a one-process build exactly.
-    loaded = lm_train.TokenCache.load(out, key)
-    assert loaded is not None, "lm_train would not accept this cache"
+    loaded = lm_train.TokenCache.load(candidate, key)
+    if loaded is None:
+        raise ValueError("lm_train would not accept this cache")
     rng = random.Random(0)
     picks = sorted(rng.sample(range(len(offsets)), min(args.check, len(offsets))))
     ref = lm_train.TokenCache.build(sessions, [offsets[i] for i in picks], Tokenizer.load(args.tokenizer))
@@ -97,8 +110,10 @@ def main():
         a = loaded.tokens[loaded.msg_end[loaded.sess_msg[i] - 1] if loaded.sess_msg[i] else 0:
                           loaded.msg_end[loaded.sess_msg[i + 1] - 1]]
         b = ref.tokens[ref.msg_end[ref.sess_msg[r] - 1] if ref.sess_msg[r] else 0: ref.msg_end[ref.sess_msg[r + 1] - 1]]
-        assert np.array_equal(a, b), f"session {i} differs"
-        assert loaded.message_count(i) == ref.message_count(r) and loaded.days[i] == ref.days[r]
+        if (not np.array_equal(a, b) or loaded.message_count(i) != ref.message_count(r)
+                or loaded.days[i] != ref.days[r]):
+            raise ValueError(f"session {i} differs")
+    candidate.replace(out)
     print(json.dumps({"stage": "done", "file": str(out), "gb": round(out.stat().st_size / 1e9, 2), "tokens": n_tokens,
                       "sessions": len(offsets), "checked": len(picks), "minutes": round((time.time() - t0) / 60, 1)}))
     del loaded

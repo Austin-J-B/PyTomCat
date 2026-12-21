@@ -1809,6 +1809,19 @@ def main():
             evaluation["reply_examples"] = len(reply_eval_rows)
             evaluation["reply_skipped"] = heldout.skipped
             evaluation["reply_history"] = []
+    auxiliary_rng = {}
+    for source, sampler, selector in (
+        ("synthetic", synthetic, synthetic_rng), ("selftrain", selftrain, selftrain_rng),
+        ("replay", replay, replay_rng), ("replay2", replay2, replay2_rng),
+    ):
+        if sampler is not None:
+            auxiliary_rng[source + ".selector"] = selector
+            auxiliary_rng[source + ".sampler"] = sampler.rng
+            if getattr(sampler, "tag_rng", None) is not None:
+                auxiliary_rng[source + ".tags"] = sampler.tag_rng
+    if getattr(regular, "card_rng", None) is not None:
+        auxiliary_rng["cards"] = regular.card_rng
+
     if args.resume:
         saved = torch.load(args.output / "checkpoint.pt", map_location="cpu", weights_only=False)
         if saved["run_settings"] != run_settings:
@@ -1823,6 +1836,13 @@ def main():
                               saved["python_rng"]):
             rng.setstate(state)
         # Absent from checkpoints made before these options existed; their streams start fresh then.
+        if "auxiliary_rng" in saved:
+            for name, rng in auxiliary_rng.items():
+                rng.setstate(saved["auxiliary_rng"][name])
+            (synthetic_windows, selftrain_windows, replay_windows, replay2_windows,
+             card_windows, packed_pieces) = saved["auxiliary_counts"]
+        elif auxiliary_rng:
+            print("Legacy checkpoint has no auxiliary sampler states. These streams restart from seed.")
         if "augment_rng" in saved:
             subword_rng.setstate(saved["augment_rng"][0])
             message_rng.setstate(saved["augment_rng"][1])
@@ -1846,6 +1866,9 @@ def main():
             "cuda_rng": torch.cuda.get_rng_state_all() if device.type == "cuda" else None,
             "python_rng": [r.getstate() for r in (mixture_rng, tag_rng, sample_rng, dense_rng, speaker_rng, cat_rng)],
             "augment_rng": [subword_rng.getstate(), message_rng.getstate()], "noise_rng": noise_rng.get_state(),
+            "auxiliary_rng": {name: rng.getstate() for name, rng in auxiliary_rng.items()},
+            "auxiliary_counts": [synthetic_windows, selftrain_windows, replay_windows, replay2_windows,
+                                 card_windows, packed_pieces],
             "flip_rng": flip_rng.getstate(), "flip_kinds": dict(flip_kinds),
             "counters": [dense_windows, regular_targets, dense_targets], "traversal": dict(traversal),
             "supervised_targets": supervised_targets, "evaluation": evaluation,

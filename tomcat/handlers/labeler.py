@@ -6783,6 +6783,8 @@ async def _compute_detect_request(data: Dict[str, Any]) -> Tuple[int, Optional[D
     working_image_size: Tuple[int, int] = (0, 0)
     try:
         t_sem = time.perf_counter()
+        if prefetch and _labeler_cv_scheduler.background_busy():
+            return 429, None, "Busy"
         await _detect_sem.acquire()
         acquired = True
         sem_wait_ms = (time.perf_counter() - t_sem) * 1000.0
@@ -6885,7 +6887,7 @@ async def _compute_detect_request(data: Dict[str, Any]) -> Tuple[int, Optional[D
                     return 429, None, "Busy"
                 except (asyncio.TimeoutError, TimeoutError):
                     log_action(
-                        "labeler_detect_singleflight_join",
+                        "labeler_detect_timeout",
                         f"rid={req_id}; serial={serial_i}; prefetch={prefetch}; fast={fast}",
                         f"timeout_sec={detect_timeout:.1f}",
                     )
@@ -7059,7 +7061,7 @@ async def _warm_single_detect_item(serial_i: int, url: str) -> str:
     if _cache_get(_detect_result_cache, cache_key) is not None:
         return "cached"
     status, payload, _err = await _run_detect_request(
-        {"serial": int(serial_i), "url": str(url or "").strip(), "fast": False, "prefetch": False}
+        {"serial": int(serial_i), "url": str(url or "").strip(), "fast": False, "prefetch": True}
     )
     if status == 200 and payload is not None:
         return "warmed"
@@ -7534,6 +7536,8 @@ async def _run_identify_request(
         acquired = False
         try:
             t_sem_wait = time.perf_counter()
+            if prefetch and _labeler_cv_scheduler.background_busy():
+                return 429, None, "Busy"
             await _identify_sem.acquire()
             acquired = True
             sem_wait_ms = (time.perf_counter() - t_sem_wait) * 1000.0
@@ -7821,7 +7825,7 @@ async def _warm_single_identify_item(
             "serial": int(serial_i),
             "url": str(url or "").strip(),
             "boxes": list(boxes_raw),
-            "prefetch": False,
+            "prefetch": True,
             "rerank": False,
         },
         warm_generation=warm_generation if warm_generation > 0 else None,

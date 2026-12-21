@@ -588,6 +588,7 @@ def test_modal_cv_inference_fp16_and_autocast() -> None:
         is_local=lambda: False,
         Image=SimpleNamespace(debian_slim=lambda **kw: FakeImageSpec()),
         App=FakeApp,
+        concurrent=lambda **kw: (lambda cls: cls),
         enter=lambda **kw: (lambda fn: fn),
         method=lambda **kw: (lambda fn: fn),
     )
@@ -1412,6 +1413,7 @@ def test_cv_inference_sam_batch_server() -> None:
     from PIL import Image
 
     class FakeModal:
+        concurrent = staticmethod(lambda **kw: lambda cls: cls)
         @staticmethod
         def is_local():
             return False

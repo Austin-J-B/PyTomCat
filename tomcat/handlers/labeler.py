@@ -1148,6 +1148,8 @@ _FLAG_INCORRECT_QUEUE_RETRY_DELAY_SEC = max(
 )
 _PROFILE_REFRESH_MIN_SEC = max(60, int(os.getenv("LABELER_PROFILE_REFRESH_MIN_SEC", "300") or "300"))
 _profile_refresh_mono: float = 0.0
+_profile_refresh_lock = threading.Lock()
+_profile_refresh_in_flight: bool = False
 _UI_DIAG_VERBOSE = str(
     os.getenv("LABELER_UI_DIAG_VERBOSE", "0")
 ).strip().lower() in {"1", "true", "yes", "on"}
@@ -2600,25 +2602,68 @@ def _load_profile_catalog() -> Tuple[Dict[str, Dict[str, Any]], List[Dict[str, A
         )
     except Exception:
         generation = (0, int(time.monotonic() // _PROFILE_CATALOG_GALLERY_TTL_SEC))
-    if _profile_catalog_cache is not None and _profile_catalog_cache[0] == generation:
-        return _profile_catalog_cache[1]
+    cached = _profile_catalog_cache
+    if cached is not None and cached[0] == generation:
+        return cached[1]
     built = _build_profile_catalog()
     _profile_catalog_cache = (generation, built)
     return built
 
 
 def _refresh_profile_cache_if_due() -> None:
-    """Pull the CatDatabase sheet again, at most once per refresh window."""
-    global _profile_refresh_mono
-    now_mono = time.monotonic()
-    if (now_mono - float(_profile_refresh_mono or 0.0)) < _PROFILE_REFRESH_MIN_SEC:
-        return
+    """Serve warm caches non-blockingly and schedule at most one background refresh per window."""
+    global _profile_refresh_mono, _profile_refresh_in_flight
     try:
         from ..services import profile_cache
-        profile_cache.refresh_sync()
     except Exception:
-        pass
-    _profile_refresh_mono = now_mono
+        return
+
+    # Hydrate from memory/disk snapshots without network I/O.
+    has_cached = False
+    try:
+        has_cached = bool(profile_cache.cached_actual_names())
+    except Exception:
+        has_cached = False
+
+    if not has_cached:
+        # Cold start: wait on singleflight refresh so first-time callers still receive profiles.
+        if not profile_cache._in_failure_cooldown():
+            try:
+                profile_cache.refresh_sync()
+            except Exception:
+                pass
+            with _profile_refresh_lock:
+                _profile_refresh_mono = time.monotonic()
+        return
+
+    now_mono = time.monotonic()
+    with _profile_refresh_lock:
+        if _profile_refresh_in_flight:
+            return
+        if _profile_refresh_mono > 0.0 and (now_mono - float(_profile_refresh_mono)) < _PROFILE_REFRESH_MIN_SEC:
+            return
+        _profile_refresh_in_flight = True
+        _profile_refresh_mono = now_mono
+
+    def _run_background_refresh() -> None:
+        global _profile_refresh_in_flight
+        try:
+            profile_cache.refresh_sync()
+        except Exception:
+            pass
+        finally:
+            with _profile_refresh_lock:
+                _profile_refresh_in_flight = False
+
+    try:
+        threading.Thread(
+            target=_run_background_refresh,
+            name="labeler-profile-refresh",
+            daemon=True,
+        ).start()
+    except Exception:
+        with _profile_refresh_lock:
+            _profile_refresh_in_flight = False
 
 
 def _build_profile_catalog() -> Tuple[Dict[str, Dict[str, Any]], List[Dict[str, Any]], Dict[str, Dict[str, Any]]]:
@@ -2627,7 +2672,7 @@ def _build_profile_catalog() -> Tuple[Dict[str, Dict[str, Any]], List[Dict[str, 
     by_key: Dict[str, Dict[str, Any]] = {}
     try:
         from ..services import profile_cache
-        full_names = profile_cache.all_actual_names()
+        full_names = profile_cache.cached_actual_names()
         for full in full_names:
             raw = str(full or "").strip()
             if not raw:

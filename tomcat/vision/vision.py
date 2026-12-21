@@ -170,6 +170,8 @@ _gallery_snapshot: _GallerySnapshot = _make_gallery_snapshot(
     cat_indices=_gallery_cat_indices,
 )
 _gallery_root_hints: Optional[List[Path]] = None
+_gallery_version_seq: int = 0
+_gallery_loaded_signature: str = ""
 _device: Optional[Any] = None  #a torch.device, set only by local model paths
 _half: bool = False
 _font: Optional[Any] = None
@@ -951,6 +953,25 @@ def _ensure_encoder() -> None:
             _clf = None
 
 
+def _compute_gallery_file_signature(path_str: str) -> str:
+    """Return a cheap path+mtime+size signature for a gallery file on disk."""
+    target = str(path_str or "").strip()
+    if not target:
+        return ""
+    try:
+        st = Path(target).stat()
+        return f"{target}:{int(st.st_mtime_ns)}:{int(st.st_size)}"
+    except Exception:
+        return target
+
+
+def gallery_version_token() -> str:
+    """Return a cheap in-memory version token for the active gallery."""
+    target = str(getattr(settings, "cv_gallery_path", "") or "").strip()
+    snap = _current_gallery_snapshot()
+    return f"v{int(_gallery_version_seq)}:{target}:{_gallery_loaded_signature}:{len(snap.names)}"
+
+
 def _load_gallery_snapshot(path: Optional[str] = None) -> Tuple[_GallerySnapshot, str]:
     """Read and build a complete immutable gallery snapshot without acquiring locks."""
     target = str(path if path else (settings.cv_gallery_path or "")).strip()
@@ -988,6 +1009,7 @@ def _ensure_gallery() -> None:
     Always local regardless of CV backend. The matmul against this gallery is
     cheap CPU work and the data is what gets re-published by gallery retrain.
     """
+    global _gallery_version_seq, _gallery_loaded_signature
     #No device needed: the gallery and its scoring are numpy. Local
     #model paths set the device themselves, in _ensure_encoder.
     if _current_gallery_snapshot().emb is not None:
@@ -999,6 +1021,8 @@ def _ensure_gallery() -> None:
             snapshot, gallery_target = _load_gallery_snapshot()
             settings.cv_gallery_path = str(gallery_target)
             _publish_gallery_snapshot(snapshot)
+            _gallery_version_seq += 1
+            _gallery_loaded_signature = _compute_gallery_file_signature(gallery_target)
             log_action("viz_gallery_load_info", "gallery_ready", f"cats={len(set(snapshot.names))}; gallery={gallery_target}")
         except Exception as e:
             log_action("viz_gallery_load_error", f"type={type(e).__name__}", str(e))
@@ -3973,6 +3997,7 @@ def get_all_cats() -> List[str]:
 def refresh_gallery(path: Optional[str] = None) -> dict:
     """Reload gallery tensors from disk without waiting for process restart."""
     global _labeler_ref_cache, _labeler_ref_ready, _labeler_ref_task
+    global _gallery_version_seq, _gallery_loaded_signature
     global _labeler_ref_progress_total, _labeler_ref_progress_built
     global _manual_ref_cache, _manual_ref_ready, _manual_ref_task, _manual_ref_progress_total, _manual_ref_progress_built, _manual_ref_per_cat
     global _thumb_cache, _resolved_gallery_path_cache, _gallery_crop_roots
@@ -3982,6 +4007,8 @@ def refresh_gallery(path: Optional[str] = None) -> dict:
         with _gallery_lock:
             settings.cv_gallery_path = str(target)
             _publish_gallery_snapshot(snapshot)
+            _gallery_version_seq += 1
+            _gallery_loaded_signature = _compute_gallery_file_signature(target)
             # Force ref cache rebuild against newest gallery.
             _labeler_ref_cache = {}
             _labeler_ref_ready = False

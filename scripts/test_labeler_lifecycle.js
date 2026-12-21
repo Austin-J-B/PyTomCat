@@ -398,326 +398,334 @@ async function testAuth401StopsRetriesAndTimers() {
     assert.equal(claimAcquireCalls, 1);
 }
 
-function createLoadPredictionsHarness(overrides = {}) {
-    const identifyRequests = [];
-    const renderSnapshots = [];
+function createDetectorHarness(overrides = {}) {
+    const apiCalls = [];
+    const warmCalls = [];
+    const waitCalls = [];
     const statuses = [];
-    const predCache = new Map();
-    const listEl = {
-        innerHTML: '',
-        items: [],
-        querySelectorAll(selector) {
-            if (selector === '.prediction-item') return this.items;
-            return [];
-        },
-    };
+    const autoSkips = [];
+    const detectPrefetch = new Map();
+    let drawCalls = 0;
+    let updateInfoCalls = 0;
 
     const context = {
         Array,
-        Map,
+        Boolean,
+        Error,
         Math,
+        Map,
         Number,
+        Object,
         Set,
         String,
-        CLASSIFY_REFS_PER_CAT_TARGET: 3,
-        CLASSIFY_WARM_JOIN_TIMEOUT_MS: 1000,
-        labelerMode: 'classify',
+        DETECTOR_MANUAL_REFINE_PASSES: 1,
+        labelerActive: true,
+        labelerMode: 'detect',
+        loadCurrentItemModeToken: 1,
         currentSerial: 101,
-        currentItem: { serial: 101, url: '/img/101.jpg' },
-        currentBoxes: [{ cx: 0.5, cy: 0.5, w: 0.2, h: 0.2 }],
-        currentLabels: [''],
-        currentCropIdx: 0,
-        currentPredictions: [],
-        loadPredictionsBusy: false,
-        loadPredictionsQueued: false,
-        loadPredictionsQueuedForce: false,
-        classifierWarmItemKey: '101',
-        predCache,
-        classifyWarmInFlight: new Set(),
-        document: {
-            getElementById(id) {
-                if (id === 'predictions-list') return listEl;
-                return null;
-            },
-        },
-        getPredCacheKey: (item) => (item ? `sn:${item.serial}` : ''),
-        _getPredCache: (key) => predCache.get(key) || null,
-        _setPredCache: (key, value) => { predCache.set(key, value); },
-        clampPredictionCropIdx: () => {},
-        _predictionLoadedRefDepthForCrop: () => ({ targetCount: 0, candidatesAtDepth: 0 }),
-        _predictionLoadedRefCoverageForCrop: () => ({ candidatesWithRefs: 1, targetCount: 1 }),
-        _predictionHasOptionsForCrop: (preds, cropIdx) => Boolean(
-            Array.isArray(preds)
-            && preds[cropIdx]
-            && Array.isArray(preds[cropIdx].predictions)
-            && preds[cropIdx].predictions.length > 0,
-        ),
-        _predictionRefsAtTargetForCrop: () => true,
-        _predictionRefsSufficientForCrop: () => true,
-        prefetchDisplayRefsForCrop: () => {},
-        prefetchUpcomingClassifyCrop: async () => {},
-        primeHotNextClassifyItem: () => {},
-        _refreshCurrentPredictionRefs: async () => {},
-        postUiDiag: async () => {},
-        compactRefImageQueueDiag: () => ({}),
-        _waitFor: async () => false,
-        setStatus: (msg) => { statuses.push(msg); },
-        isNoImageApiError: () => false,
-        warmCachedImage: async () => {},
-        waitMs: async () => {},
-        mergePredictionResults: (cached, incoming) => (
-            Array.isArray(incoming) && incoming.length ? incoming : (cached || [])
-        ),
-        clearClassifyPrefetchFailure: () => {},
-        _isClassifyItemLoadOverlayWaitActive: () => false,
-        _isCurrentClassifyItemDisplayReady: () => true,
-        setWarmOverlay: () => {},
-        pushCropLabelUndo: () => {},
-        drawCanvas: () => {},
-        saveAndAdvance: () => {},
-        advanceManualCursor: () => {},
-        renderPredictions: () => {
-            const cropPred = context.currentPredictions[context.currentCropIdx];
-            const names = cropPred && Array.isArray(cropPred.predictions)
-                ? cropPred.predictions.map((p) => p.name)
-                : [];
-            listEl.items = names.map((name) => ({
-                querySelector: (sel) => (sel === '.pred-name' ? { textContent: name } : null),
-            }));
-            listEl.innerHTML = names.length ? names.join(',') : 'No predictions';
-            renderSnapshots.push({
-                serial: context.currentSerial,
-                cropIdx: context.currentCropIdx,
-                predCount: context.currentPredictions.length,
-                names,
-                innerHTML: listEl.innerHTML,
-            });
-        },
-        postClassifyIdentify: async (item, boxes, opts) => {
+        currentItem: { serial: 101, url: 'https://example.com/101.jpg' },
+        currentBoxes: [],
+        currentSamMaskTiles: [],
+        currentLabels: [],
+        selectedBoxIdx: 0,
+        boxesTouched: false,
+        boxEditRevision: 0,
+        detectorRequestToken: 0,
+        detectAutoRefineInFlight: new Set(),
+        detectExtraRefinedSerials: new Set(),
+        detectPrefetch,
+        apiPost: async (endpoint, payload, opts) => {
             const gate = deferred();
-            identifyRequests.push({
-                serial: item ? item.serial : null,
-                boxes: boxes.slice(),
-                opts: { ...opts },
-                gate,
-            });
+            apiCalls.push({ endpoint, payload, opts, gate });
             return gate.promise;
         },
+        warmCachedImage: async (serial) => {
+            const gate = deferred();
+            warmCalls.push({ serial, gate });
+            return gate.promise;
+        },
+        waitMs: async (ms) => {
+            const gate = deferred();
+            waitCalls.push({ ms, gate });
+            return gate.promise;
+        },
+        parseYoloBoxes: (text) => {
+            if (!text || !String(text).trim()) return [];
+            return String(text).trim().split('\n').map((line) => {
+                const [cx, cy, w, h] = line.trim().split(/\s+/).map(Number);
+                return { cx, cy, w, h };
+            });
+        },
+        normalizeSamMaskTiles: (tiles) => (Array.isArray(tiles) ? tiles.slice() : []),
+        detectRefineSucceeded: (diag, count) => count > 0 && diag?.ok !== false,
+        _getDetectEntry: (key) => detectPrefetch.get(String(key)) || null,
+        setDetectEntry: (key, raw, refined, ready, diag, polygons, tiles) => {
+            detectPrefetch.set(String(key), { raw, refined, ready, diag, polygons, tiles });
+        },
+        getDrawParams: () => ({ imgW: 1000, imgH: 800, scale: 1 }),
+        drawCanvas: () => { drawCalls += 1; },
+        setStatus: (msg) => { statuses.push(msg); },
+        updateInfo: () => { updateInfoCalls += 1; },
+        autoSkipCurrentItem: (reason, extra) => { autoSkips.push({ reason, extra }); },
         ...overrides,
     };
 
     vm.createContext(context);
     vm.runInContext([
-        extract('loadPredictions'),
-        extract('selectPrediction'),
-        extract('markNeedsReview'),
-        extract('rejectCrop'),
-        extract('advanceCrop'),
+        extract('isNoImageApiError'),
+        extract('isAbortApiError'),
+        extract('beginDetectorRequestContext'),
+        extract('isDetectorRequestStale'),
+        extract('runDetection'),
+        extract('runSamRefine'),
+        extract('autoRefineCurrent'),
+        extract('nudgeBox'),
+        extract('addBox'),
+        extract('deleteSelectedBox'),
     ].join('\n'), context);
 
-    return { context, identifyRequests, renderSnapshots, statuses, listEl };
+    return {
+        context,
+        apiCalls,
+        warmCalls,
+        waitCalls,
+        statuses,
+        autoSkips,
+        detectPrefetch,
+        get drawCalls() { return drawCalls; },
+        get updateInfoCalls() { return updateInfoCalls; },
+    };
 }
 
-async function flushMicrotasks(turns = 6) {
-    for (let i = 0; i < turns; i++) {
-        await Promise.resolve();
-    }
+async function testAdvanceDuringDetection() {
+    const h = createDetectorHarness();
+    const { context } = h;
+
+    const detectA = context.runDetection();
+    assert.equal(h.apiCalls.length, 1);
+    assert.equal(h.apiCalls[0].endpoint, '/api/labeler/detect');
+    assert.equal(h.apiCalls[0].payload.serial, 101);
+    assert.equal(h.apiCalls[0].payload.url, 'https://example.com/101.jpg');
+
+    // User advances to photo B before photo A detection finishes.
+    context.currentSerial = 202;
+    context.currentItem = { serial: 202, url: 'https://example.com/202.jpg' };
+    const photoBBoxes = [{ cx: 0.3, cy: 0.4, w: 0.2, h: 0.2 }];
+    const photoBTiles = [{ tile: 'b-tile' }];
+    context.currentBoxes = photoBBoxes.map((b) => ({ ...b }));
+    context.currentSamMaskTiles = photoBTiles.slice();
+    context.selectedBoxIdx = 0;
+    context.boxesTouched = false;
+    context.boxEditRevision += 1;
+    context.setDetectEntry('202', '0.3 0.4 0.2 0.2', '0.3 0.4 0.2 0.2', true, null, [], photoBTiles);
+    h.statuses.push('Ready - sn202');
+
+    // Photo A resolves late.
+    h.apiCalls[0].gate.resolve({
+        boxes_yolo: '0.5 0.5 0.4 0.4',
+        raw_boxes_yolo: '0.5 0.5 0.4 0.4',
+        sam_refined: true,
+        sam_mask_tiles: [{ tile: 'a-tile' }],
+    });
+    await detectA;
+
+    assert.deepEqual(context.currentBoxes, photoBBoxes);
+    assert.deepEqual(context.currentSamMaskTiles, photoBTiles);
+    assert.equal(h.detectPrefetch.get('202').refined, '0.3 0.4 0.2 0.2');
+    assert.equal(h.detectPrefetch.has('101'), false);
+    assert.equal(context.detectExtraRefinedSerials.has('101'), false);
+    assert.equal(context.detectExtraRefinedSerials.has('202'), false);
+    assert.equal(h.statuses.at(-1), 'Ready - sn202');
+    assert.equal(h.drawCalls, 0);
+    assert.equal(h.updateInfoCalls, 0);
 }
 
-async function testLoadPredictionsQueuedRerunAndForcePreservation() {
-    // 1. Overlapping non-forced loadPredictions after a stale item switch.
-    {
-        const { context, identifyRequests, renderSnapshots } = createLoadPredictionsHarness();
+async function testAdvanceDuringDetectionRetryAndStaleNoImageSkip() {
+    // 1. Advance during retry loop stops subsequent warm/wait/retry calls and uses captured serial.
+    const h = createDetectorHarness();
+    const { context } = h;
 
-        const firstRun = context.loadPredictions();
-        assert.equal(context.loadPredictionsBusy, true);
-        assert.equal(identifyRequests.length, 1);
-        assert.equal(identifyRequests[0].serial, 101);
+    const detectA = context.runDetection();
+    assert.equal(h.apiCalls.length, 1);
 
-        // User advances to item 202 while item 101's request is still in flight.
-        context.currentSerial = 202;
-        context.currentItem = { serial: 202, url: '/img/202.jpg' };
-        context.currentPredictions = [];
-        await context.loadPredictions();
-        assert.equal(context.loadPredictionsQueued, true);
-        assert.equal(context.loadPredictionsQueuedForce, false);
-        assert.equal(identifyRequests.length, 1, 'Queued call must wait for in-flight call');
+    // First attempt fails with no-image error.
+    h.apiCalls[0].gate.reject(new ApiError('API error: 400 No image available', { status: 400 }));
+    await new Promise((resolve) => setImmediate(resolve));
 
-        // Settle stale item 101 request -> must exit early and rerun for item 202.
-        identifyRequests[0].gate.resolve({
-            results: [{ predictions: [{ name: 'StaleCat' }] }],
-        });
-        await firstRun;
-        await flushMicrotasks();
+    assert.equal(h.warmCalls.length, 1);
+    assert.equal(h.warmCalls[0].serial, 101);
 
-        assert.equal(identifyRequests.length, 2, 'Queued non-forced rerun must fire for item 202');
-        assert.equal(identifyRequests[1].serial, 202);
-        assert.equal(context.loadPredictionsQueued, false);
-        assert.equal(context.loadPredictionsQueuedForce, false);
-        assert.equal(renderSnapshots.length, 0, 'Stale item 101 predictions must not render');
+    // Advance to photo B while warmCachedImage is awaiting.
+    context.currentSerial = 202;
+    context.currentItem = { serial: 202, url: 'https://example.com/202.jpg' };
+    context.currentBoxes = [{ cx: 0.2, cy: 0.2, w: 0.1, h: 0.1 }];
+    context.boxEditRevision += 1;
+    h.statuses.push('Ready - sn202');
 
-        identifyRequests[1].gate.resolve({
-            results: [{ predictions: [{ name: 'FreshCat' }] }],
-        });
-        await flushMicrotasks();
+    h.warmCalls[0].gate.resolve();
+    await detectA;
 
-        assert.equal(context.loadPredictionsBusy, false);
-        assert.equal(context.loadPredictionsQueued, false);
-        assert.equal(context.loadPredictionsQueuedForce, false);
-        assert.equal(renderSnapshots.length, 1);
-        assert.equal(renderSnapshots[0].serial, 202);
-        assert.deepEqual(renderSnapshots[0].names, ['FreshCat']);
-    }
+    assert.equal(h.waitCalls.length, 0, 'Must not call waitMs after becoming stale');
+    assert.equal(h.apiCalls.length, 1, 'Must not issue retry detect after becoming stale');
+    assert.equal(h.autoSkips.length, 0, 'Must not auto-skip photo B');
+    assert.equal(h.statuses.at(-1), 'Ready - sn202');
+    assert.deepEqual(context.currentBoxes, [{ cx: 0.2, cy: 0.2, w: 0.1, h: 0.1 }]);
 
-    // 2. Forced call followed by non-forced call while busy must preserve force=true.
-    {
-        const { context, identifyRequests, renderSnapshots } = createLoadPredictionsHarness();
+    // 2. Stale no-image error on initial call after advancing never calls autoSkipCurrentItem.
+    const h2 = createDetectorHarness();
+    const detectA2 = h2.context.runDetection();
+    h2.context.currentSerial = 303;
+    h2.context.currentItem = { serial: 303, url: 'https://example.com/303.jpg' };
+    h2.context.boxEditRevision += 1;
+    h2.statuses.push('Ready - sn303');
 
-        const firstRun = context.loadPredictions();
-        assert.equal(identifyRequests.length, 1);
+    h2.apiCalls[0].gate.reject(new ApiError('API error: 400 No image available', { status: 400 }));
+    await detectA2;
 
-        await context.loadPredictions(true);
-        await context.loadPredictions(false);
-        assert.equal(context.loadPredictionsQueued, true);
-        assert.equal(context.loadPredictionsQueuedForce, true);
-
-        // Even though firstRun populates currentPredictions & predCache for item 101,
-        // the queued rerun must preserve force=true and issue a fresh identify call.
-        identifyRequests[0].gate.resolve({
-            results: [{ predictions: [{ name: 'InitialCat' }] }],
-        });
-        await firstRun;
-        await flushMicrotasks();
-
-        assert.equal(identifyRequests.length, 2, 'Queued forced rerun must bypass cache');
-        assert.equal(context.loadPredictionsQueued, false);
-        assert.equal(context.loadPredictionsQueuedForce, false);
-
-        identifyRequests[1].gate.resolve({
-            results: [{ predictions: [{ name: 'RefreshedCat' }] }],
-        });
-        await flushMicrotasks();
-
-        assert.equal(context.loadPredictionsBusy, false);
-        assert.deepEqual(renderSnapshots.at(-1).names, ['RefreshedCat']);
-    }
-
-    // 3. Non-forced queued call for same photo serves from currentPredictions without a 2nd request.
-    {
-        const { context, identifyRequests, renderSnapshots } = createLoadPredictionsHarness();
-
-        const firstRun = context.loadPredictions();
-        assert.equal(identifyRequests.length, 1);
-
-        // Simulate onImageLoad calling loadPredictions() without force while busy.
-        await context.loadPredictions();
-        assert.equal(context.loadPredictionsQueued, true);
-        assert.equal(context.loadPredictionsQueuedForce, false);
-
-        identifyRequests[0].gate.resolve({
-            results: [{ predictions: [{ name: 'CachedCat' }] }],
-        });
-        await firstRun;
-        await flushMicrotasks();
-
-        assert.equal(identifyRequests.length, 1, 'Same-photo non-forced rerun should hit currentPredictions fast path');
-        assert.equal(context.loadPredictionsBusy, false);
-        assert.equal(context.loadPredictionsQueued, false);
-        assert.equal(context.loadPredictionsQueuedForce, false);
-        assert.equal(renderSnapshots.length, 2);
-        assert.deepEqual(renderSnapshots.at(-1).names, ['CachedCat']);
-    }
+    assert.equal(h2.warmCalls.length, 0);
+    assert.equal(h2.autoSkips.length, 0);
+    assert.equal(h2.statuses.at(-1), 'Ready - sn303');
 }
 
-async function testLoadPredictionsModeSwitchCancelsQueuedRerun() {
-    const { context, identifyRequests, renderSnapshots } = createLoadPredictionsHarness();
-
-    const firstRun = context.loadPredictions();
-    assert.equal(context.loadPredictionsBusy, true);
-    assert.equal(identifyRequests.length, 1);
-
-    await context.loadPredictions(true);
-    assert.equal(context.loadPredictionsQueued, true);
-    assert.equal(context.loadPredictionsQueuedForce, true);
-
-    // Leave classify mode before the in-flight request settles.
-    context.labelerMode = 'detect';
-    identifyRequests[0].gate.reject(new Error('aborted'));
-    await firstRun;
-    await flushMicrotasks();
-
-    assert.equal(identifyRequests.length, 1, 'Mode switch must cancel queued rerun');
-    assert.equal(renderSnapshots.length, 0);
-    assert.equal(context.loadPredictionsBusy, false);
-    assert.equal(context.loadPredictionsQueued, false);
-    assert.equal(context.loadPredictionsQueuedForce, false);
-    assert.equal(context.classifierWarmItemKey, '');
-
-    // Ensure teardownLabeler also resets loadPredictionsQueued.
-    assert.match(extract('teardownLabeler'), /loadPredictionsQueued\s*=\s*false;/);
-}
-
-async function testCropAdvancementDoesNotBlankPredictionsList() {
-    const actions = [
-        {
-            name: 'selectPrediction',
-            run: (ctx) => ctx.selectPrediction(1),
-            expectedLabel: 'Twix',
-        },
-        {
-            name: 'markNeedsReview',
-            run: (ctx) => ctx.markNeedsReview(),
-            expectedLabel: 'NeedsReview',
-        },
-        {
-            name: 'rejectCrop',
-            run: (ctx) => ctx.rejectCrop(),
-            expectedLabel: 'Rejected',
-        },
-    ];
-
-    for (const action of actions) {
-        const twoCropPreds = [
-            { predictions: [{ name: 'Twix' }] },
-            { predictions: [{ name: 'Mango' }] },
+async function testManualEditDuringSamRefineDiscardsStaleResponse() {
+    for (const editKind of ['nudge', 'add', 'delete']) {
+        const initialBoxes = [
+            { cx: 0.5, cy: 0.5, w: 0.3, h: 0.3 },
+            { cx: 0.2, cy: 0.2, w: 0.1, h: 0.1 },
         ];
-        const { context, identifyRequests, renderSnapshots, listEl } = createLoadPredictionsHarness({
-            currentBoxes: [
-                { cx: 0.25, cy: 0.5, w: 0.2, h: 0.2 },
-                { cx: 0.75, cy: 0.5, w: 0.2, h: 0.2 },
-            ],
+        const h = createDetectorHarness({
+            currentBoxes: initialBoxes.map((b) => ({ ...b })),
+            currentSamMaskTiles: [null, null],
             currentLabels: ['', ''],
-            currentCropIdx: 0,
-            currentPredictions: twoCropPreds,
         });
+        const { context } = h;
+        const revBefore = context.boxEditRevision;
 
-        // Initial render for crop 0 so selectPrediction can read .pred-name.
-        context.renderPredictions();
-        assert.equal(listEl.innerHTML, 'Twix');
-        renderSnapshots.length = 0;
+        const refinePromise = context.runSamRefine();
+        assert.equal(h.apiCalls.length, 1);
+        assert.equal(h.apiCalls[0].endpoint, '/api/labeler/refine');
 
-        action.run(context);
-        await flushMicrotasks();
+        if (editKind === 'nudge') {
+            context.nudgeBox('br', 20, 10);
+        } else if (editKind === 'add') {
+            context.addBox();
+        } else {
+            context.deleteSelectedBox();
+        }
+        assert.equal(context.boxEditRevision, revBefore + 1, `Expected ${editKind} to increment boxEditRevision`);
+        const boxesAfterEdit = context.currentBoxes.map((b) => ({ ...b }));
+        const statusAfterEdit = h.statuses.at(-1);
+        const drawsAfterEdit = h.drawCalls;
 
-        assert.equal(context.currentLabels[0], action.expectedLabel, `${action.name} should record crop 0 label`);
-        assert.equal(context.currentCropIdx, 1, `${action.name} should advance to crop 1`);
-        assert.equal(context.currentPredictions.length, 2, `${action.name} must not clear currentPredictions`);
-        assert.equal(identifyRequests.length, 0, `${action.name} should reuse currentPredictions for crop 1`);
-        assert.equal(renderSnapshots.length, 1, `${action.name} should render once during advanceCrop`);
-        assert.equal(renderSnapshots[0].cropIdx, 1);
-        assert.equal(renderSnapshots[0].predCount, 2);
-        assert.deepEqual(renderSnapshots[0].names, ['Mango']);
-        assert.equal(listEl.innerHTML, 'Mango');
+        h.apiCalls[0].gate.resolve({
+            boxes_yolo: '0.8 0.8 0.1 0.1',
+            sam_mask_tiles: [{ tile: 'stale-refine' }],
+            refine_diag: { ok: true },
+        });
+        await refinePromise;
+
+        assert.deepEqual(context.currentBoxes.map((b) => ({ ...b })), boxesAfterEdit, `Manual ${editKind} must be preserved`);
+        assert.equal(h.detectPrefetch.has('101'), false, `Stale refine after ${editKind} must not write cache`);
+        assert.equal(context.detectExtraRefinedSerials.has('101'), false);
+        assert.equal(h.statuses.at(-1), statusAfterEdit);
+        assert.equal(h.drawCalls, drawsAfterEdit);
     }
+}
+
+async function testManualEditBeforeSamRefineAppliesRefinement() {
+    const h = createDetectorHarness({
+        currentBoxes: [{ cx: 0.5, cy: 0.5, w: 0.3, h: 0.3 }],
+        currentSamMaskTiles: [null],
+    });
+    const { context } = h;
+
+    // User manually nudges the box first (boxesTouched becomes true).
+    context.nudgeBox('br', 20, 10);
+    assert.equal(context.boxesTouched, true);
+    assert.equal(context.boxEditRevision, 1);
+
+    // Then user presses 'e' to refine the edited box, with no further edits while in flight.
+    const refinePromise = context.runSamRefine();
+    assert.equal(h.apiCalls.length, 1);
+    assert.equal(h.apiCalls[0].endpoint, '/api/labeler/refine');
+
+    h.apiCalls[0].gate.resolve({
+        boxes_yolo: '0.52 0.51 0.31 0.31',
+        sam_mask_tiles: [{ tile: 'refined-tile' }],
+        refine_diag: { ok: true },
+    });
+    await refinePromise;
+
+    assert.deepEqual(context.currentBoxes, [{ cx: 0.52, cy: 0.51, w: 0.31, h: 0.31 }]);
+    assert.deepEqual(context.currentSamMaskTiles, [{ tile: 'refined-tile' }]);
+    assert.equal(h.detectPrefetch.get('101').refined, '0.52 0.51 0.31 0.31');
+    assert.equal(context.detectExtraRefinedSerials.has('101'), true);
+    assert.equal(h.statuses.at(-1), 'Refined 1 box(es)');
+    assert.equal(h.updateInfoCalls, 1);
+}
+
+async function testModeSwitchAndTeardownDuringDetectorFlows() {
+    // 1. Mode switch during autoRefineCurrent drops response and cleans up in-flight tracking.
+    const hAuto = createDetectorHarness({
+        currentBoxes: [{ cx: 0.4, cy: 0.4, w: 0.2, h: 0.2 }],
+        currentSamMaskTiles: [null],
+    });
+    const autoPromise = hAuto.context.autoRefineCurrent();
+    assert.equal(hAuto.apiCalls.length, 1);
+    assert.equal(hAuto.context.detectAutoRefineInFlight.has('101'), true);
+
+    hAuto.context.labelerMode = 'classify';
+    hAuto.context.loadCurrentItemModeToken += 1;
+    hAuto.statuses.push('Switching to classify...');
+
+    hAuto.apiCalls[0].gate.resolve({
+        boxes_yolo: '0.9 0.9 0.1 0.1',
+        sam_mask_tiles: [{ tile: 'stale-auto' }],
+        refine_diag: { ok: true },
+    });
+    await autoPromise;
+
+    assert.equal(hAuto.context.detectAutoRefineInFlight.has('101'), false);
+    assert.deepEqual(hAuto.context.currentBoxes, [{ cx: 0.4, cy: 0.4, w: 0.2, h: 0.2 }]);
+    assert.equal(hAuto.detectPrefetch.has('101'), false);
+    assert.equal(hAuto.context.detectExtraRefinedSerials.has('101'), false);
+    assert.equal(hAuto.statuses.at(-1), 'Switching to classify...');
+    assert.equal(hAuto.drawCalls, 0);
+
+    // 2. Teardown / aborted failures during runDetection and runSamRefine exit silently.
+    const hDetect = createDetectorHarness();
+    const detectPromise = hDetect.context.runDetection();
+    hDetect.context.labelerActive = false;
+    hDetect.context.loadCurrentItemModeToken += 1;
+    const detectStatusBefore = hDetect.statuses.at(-1);
+    hDetect.apiCalls[0].gate.reject(new ApiError('API request canceled', { code: 'aborted' }));
+    await detectPromise;
+    assert.equal(hDetect.autoSkips.length, 0);
+    assert.equal(hDetect.statuses.at(-1), detectStatusBefore);
+
+    const hRefine = createDetectorHarness({
+        currentBoxes: [{ cx: 0.4, cy: 0.4, w: 0.2, h: 0.2 }],
+        currentSamMaskTiles: [null],
+    });
+    const refinePromise = hRefine.context.runSamRefine();
+    hRefine.context.labelerActive = false;
+    hRefine.context.loadCurrentItemModeToken += 1;
+    const refineStatusBefore = hRefine.statuses.at(-1);
+    hRefine.apiCalls[0].gate.reject(new ApiError('API request canceled', { code: 'aborted' }));
+    await refinePromise;
+    assert.equal(hRefine.statuses.at(-1), refineStatusBefore);
+    assert.equal(hRefine.detectPrefetch.has('101'), false);
 }
 
 async function main() {
     await testSaveSurvivesModeSwitchAndTeardown();
     await testPreclaimDeduplication();
     await testAuth401StopsRetriesAndTimers();
-    await testLoadPredictionsQueuedRerunAndForcePreservation();
-    await testLoadPredictionsModeSwitchCancelsQueuedRerun();
-    await testCropAdvancementDoesNotBlankPredictionsList();
+    await testAdvanceDuringDetection();
+    await testAdvanceDuringDetectionRetryAndStaleNoImageSkip();
+    await testManualEditDuringSamRefineDiscardsStaleResponse();
+    await testManualEditBeforeSamRefineAppliesRefinement();
+    await testModeSwitchAndTeardownDuringDetectorFlows();
     console.log('labeler lifecycle guards: all checks passed');
 }
 

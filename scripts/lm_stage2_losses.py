@@ -42,10 +42,10 @@ much many well now one two get got go going went come came make made know think 
 rofl omg wtf wow damn dang
 """.split())
 # Laughter and stretched forms: one regex so "lolol", "lmaooo", "hahaha", "hehe", "xdd", "ahhh" all match.
-LAUGH = re.compile(r"^(?:l+o+l+[ol]*|l+m+f*a+o+|(?:h+a+)+h*|(?:h+e+)+h*|(?:a+h+)+|(?:x+d+)|(?:k+e+k+)+|"
+LAUGH = re.compile(r"^(?:l+o+l[ol]*|l+m+f*a+o+|(?:h+a+)+h*|(?:h+e+)+h*|(?:a+h+)+|(?:x+d+)|k+e+(?:k{2,}e+)*k+|"
                    r"(?:j+a+)+|w+|o+m+g+|a+|o+|e+|m+|h+m+)$")
 # Cat sounds are exempt from the repeat penalty (members write "meow meow" on purpose).
-CAT_SOUND = re.compile(r"^(?:m+e+o+w+|m+e+w+|m+r+o*w*|m+r+r+p*|p+u+r+r*|n+y+a+n*|h+i+s+s+|m+o+w+|m+i+a+u+)$")
+CAT_SOUND = re.compile(r"^(?:m+e+o+w+|m+e+w+|m+r+o*w*|m+r{2,}p*|p+u+r+|n+y+a+n*|h+i+s{2,}|m+o+w+|m+i+a+u+)$")
 
 POLARITY = [("yes", "no"), ("yeah", "nah"), ("yep", "nope"), ("like", "hate"), ("love", "hate"), ("good", "bad"),
             ("great", "terrible"), ("best", "worst"), ("better", "worse"), ("always", "never"),

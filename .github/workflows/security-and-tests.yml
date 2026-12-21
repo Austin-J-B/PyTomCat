@@ -88,6 +88,7 @@ jobs:
           python scripts/test_no_torch_import.py
           python scripts/test_tomcatgpt.py
           python scripts/test_embed_backend_boundary.py
+          python scripts/test_vision_concurrency.py
           python scripts/test_image_decode.py
           python scripts/test_log_isolation.py
 

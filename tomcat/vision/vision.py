@@ -3,6 +3,7 @@
 from __future__ import annotations
 from concurrent.futures import ThreadPoolExecutor, as_completed
 import io
+import hashlib
 import os
 import math
 import warnings
@@ -153,7 +154,12 @@ _sam: Optional[Any] = None
 _sam_lock = threading.Lock()
 _sam_failed: bool = False
 _clf: Optional[Any] = None  #a torch.nn.Module, once the local encoder loads
+_clf_loaded_checkpoint_path: Optional[str] = None
+_clf_loaded_checkpoint_sha256: Optional[str] = None
 _clf_lock = threading.Lock()
+_appearance_models: Optional[dict[str, Any]] = None
+_appearance_models_lock = threading.Lock()
+_appearance_models_load_failed = False
 _gallery_lock = threading.Lock()
 _gallery_publish_gen: int = 0
 #numpy, not torch: see "Gallery arithmetic" below.
@@ -805,6 +811,9 @@ class IdentifyResult:
     results: List[dict]
     crops: List[bytes] = field(default_factory=list)
     image_size: Tuple[int, int] = (0, 0)
+    # Positive appearance phrases only; raw backbone features and scores stay
+    # inside the vision pipeline and never enter the Discord result payload.
+    appearance_descriptions: List[dict] = field(default_factory=list)
 
 @dataclass
 class Det:
@@ -852,12 +861,22 @@ def _dinov3_wrapper_class() -> type:
             )
 
         def forward(self, x):
-            # Silence flash attention warning for Windows
-            with warnings.catch_warnings():
-                warnings.filterwarnings("ignore", message=".*Torch was not compiled with flash attention.*")
-                feat = self.backbone(x)
+            feat = self.forward_backbone_features(x)
             emb = self.head(feat)
             return torch.nn.functional.normalize(emb, p=2, dim=1)
+
+        def forward_backbone_features(self, x):
+            """Return the pooled 1024-D final backbone output before the ID head."""
+            # Silence flash attention warning for Windows.
+            with warnings.catch_warnings():
+                warnings.filterwarnings("ignore", message=".*Torch was not compiled with flash attention.*")
+                return self.backbone(x)
+
+        def forward_with_backbone_features(self, x):
+            """Return the normal 512-D embedding and its source 1024-D feature."""
+            feat = self.forward_backbone_features(x)
+            emb = self.head(feat)
+            return torch.nn.functional.normalize(emb, p=2, dim=1), feat
 
     _dinov3_wrapper_cls = DINOv3Wrapper
     return _dinov3_wrapper_cls
@@ -929,7 +948,7 @@ def _ensure_encoder() -> None:
     Used by LocalBackend. ModalBackend has no encoder locally — the host
     process only needs the gallery in that case.
     """
-    global _clf
+    global _clf, _clf_loaded_checkpoint_path, _clf_loaded_checkpoint_sha256
     _ensure_device_only()
     if _clf is not None:
         return
@@ -939,18 +958,27 @@ def _ensure_encoder() -> None:
         try:
             import torch
 
+            checkpoint_path = Path(settings.cv_encoder_weights).resolve()
+            hasher = hashlib.sha256()
+            with checkpoint_path.open("rb") as checkpoint_stream:
+                for block in iter(lambda: checkpoint_stream.read(1024 * 1024), b""):
+                    hasher.update(block)
             encoder = _dinov3_wrapper_class()()
             try:
-                state = torch.load(settings.cv_encoder_weights, map_location=_device, weights_only=True)
+                state = torch.load(checkpoint_path, map_location=_device, weights_only=True)
             except Exception:
-                state = torch.load(settings.cv_encoder_weights, map_location=_device)
+                state = torch.load(checkpoint_path, map_location=_device)
             encoder.load_state_dict(state, strict=True)
             encoder.to(_device).eval()
             _clf = encoder
+            _clf_loaded_checkpoint_path = str(checkpoint_path)
+            _clf_loaded_checkpoint_sha256 = hasher.hexdigest()
             log_action("viz_encoder_load_info", "encoder_ready", str(settings.cv_encoder_weights))
         except Exception as e:
             log_action("viz_encoder_load_error", f"type={type(e).__name__}", str(e))
             _clf = None
+            _clf_loaded_checkpoint_path = None
+            _clf_loaded_checkpoint_sha256 = None
 
 
 def _compute_gallery_file_signature(path_str: str) -> str:
@@ -1741,13 +1769,68 @@ def identify(image_bytes: bytes) -> IdentifyResult:
     img.save(enc_buf, format="JPEG", quality=92)
     backend_image_bytes = enc_buf.getvalue()
 
-    backend_result = backend.detect_and_embed(
-        backend_image_bytes,
+    backend_kwargs = dict(
         conf=float(settings.cv_conf or _DEFAULT_CONF),
         detect_imgsz=int(settings.cv_detect_imgsz),
         pad_pct=float(settings.cv_pad_pct),
     )
+    if settings.cv_research_appearance_descriptions:
+        try:
+            backend_result = backend.detect_and_embed(
+                backend_image_bytes,
+                **backend_kwargs,
+                include_backbone_features=True,
+            )
+        except TypeError as exc:
+            # A custom/older backend may not implement the optional research
+            # feature field. Retry its original call and omit descriptions.
+            if "include_backbone_features" not in str(exc):
+                raise
+            backend_result = backend.detect_and_embed(backend_image_bytes, **backend_kwargs)
+    else:
+        backend_result = backend.detect_and_embed(backend_image_bytes, **backend_kwargs)
     detections = list(backend_result.get("detections") or [])
+    appearance_descriptions: List[dict] = []
+
+    if settings.cv_research_appearance_descriptions:
+        feature_contract = backend_result.get("feature_contract")
+        if isinstance(feature_contract, dict):
+            models = _get_research_appearance_models()
+            if models is not None:
+                from .appearance_description import describe_backbone_features
+
+                for i, detection in enumerate(detections):
+                    features = detection.get("backbone_features")
+                    if features is None:
+                        continue
+                    try:
+                        scored = describe_backbone_features(
+                            features,
+                            models,
+                            encoder_revision=feature_contract.get("encoder_revision"),
+                            weight_sha256=feature_contract.get("weight_sha256"),
+                            feature_space=feature_contract.get("feature_space"),
+                            feature_stage=feature_contract.get("feature_stage"),
+                            input_region=feature_contract.get("input_region"),
+                            preprocessing=feature_contract.get("preprocessing"),
+                        )
+                    except Exception as exc:
+                        # Feature-stage or checkpoint mismatch abstains from
+                        # descriptions while leaving identity results intact.
+                        log_action(
+                            "appearance_description_abstain",
+                            f"detection={i + 1} type={type(exc).__name__}",
+                            str(exc)[:300],
+                        )
+                        continue
+                    if scored.get("description"):
+                        appearance_descriptions.append({
+                            "index": i + 1,
+                            "description": str(scored["description"]),
+                            "experimental": True,
+                            "research_only": True,
+                            "actual_ID_explanation": False,
+                        })
 
     # Reconstruct Det objects for annotation drawing.
     dets = [Det(tuple(d["box"]), float(d["conf"])) for d in detections]
@@ -1846,7 +1929,44 @@ def identify(image_bytes: bytes) -> IdentifyResult:
 
     buf = io.BytesIO()
     annotated.save(buf, format="JPEG")
-    return IdentifyResult(boxed_jpeg=buf.getvalue(), results=results)
+    return IdentifyResult(
+        boxed_jpeg=buf.getvalue(),
+        results=results,
+        appearance_descriptions=appearance_descriptions,
+    )
+
+
+def _get_research_appearance_models() -> Optional[dict[str, Any]]:
+    """Load the frozen research heads lazily; disabled by default in config."""
+    global _appearance_models, _appearance_models_load_failed
+    if _appearance_models is not None or _appearance_models_load_failed:
+        return _appearance_models
+    with _appearance_models_lock:
+        if _appearance_models is not None or _appearance_models_load_failed:
+            return _appearance_models
+        try:
+            from .appearance_description import load_appearance_description_models
+
+            repo_root = Path(__file__).resolve().parents[2]
+
+            def configured_path(value: str) -> Path:
+                path = Path(value).expanduser()
+                return path if path.is_absolute() else repo_root / path
+
+            _appearance_models = load_appearance_description_models(
+                configured_path(settings.cv_research_appearance_head),
+                configured_path(settings.cv_research_appearance_policy),
+                configured_path(settings.cv_research_assessability_gate),
+                configured_path(settings.cv_research_assessability_policy),
+            )
+        except Exception as exc:
+            _appearance_models_load_failed = True
+            log_action(
+                "appearance_description_unavailable",
+                f"type={type(exc).__name__}",
+                str(exc)[:300],
+            )
+        return _appearance_models
 
 def _gallery_refs_for_candidate(
     *,

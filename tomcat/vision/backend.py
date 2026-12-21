@@ -47,6 +47,14 @@ if TYPE_CHECKING:
 MODAL_APP_NAME = "tomcat-cv"
 MODAL_CLASS_NAME = "CVInference"
 
+_RESEARCH_FEATURE_CONTRACT = {
+    "encoder_revision": "R6",
+    "feature_space": "backbone_output",
+    "feature_stage": "final_backbone_pooled_before_identity_projection",
+    "input_region": "whole_cat",
+    "preprocessing": "source photo EXIF-transposed RGB max-edge-limited by CV_MAX_IMAGE_DIM (default 5000) then JPEG quality92 transport, worker decode, padded detector crop, square448 ImageNet normalization",
+}
+
 
 _remote_call_state = threading.local()
 
@@ -139,6 +147,7 @@ class CVBackend(ABC):
         conf: float,
         detect_imgsz: int,
         pad_pct: float,
+        include_backbone_features: bool = False,
     ) -> Dict[str, Any]:
         """One-shot YOLO12 + crop + DINOv3 embed. The hot identify path.
 
@@ -151,6 +160,8 @@ class CVBackend(ABC):
                         'crop_box': (cx1, cy1, cx2, cy2),  # padded crop box used
                         'conf': float,
                         'embedding': list[float],         # length 512
+                        # Only present when include_backbone_features=True.
+                        'backbone_features': list[float], # length 1024
                     },
                     ...
                 ],
@@ -220,6 +231,23 @@ class CVBackend(ABC):
 
 class LocalBackend(CVBackend):
     """Runs models in-process using the loaders defined in vision.py."""
+
+    def __init__(self) -> None:
+        pass
+
+    def _research_feature_contract(self) -> Optional[Dict[str, str]]:
+        """Return worker-measured model metadata for the opt-in research path."""
+        from pathlib import Path
+        from . import vision as V
+
+        path = str(Path(V.settings.cv_encoder_weights).resolve())
+        if (path != V._clf_loaded_checkpoint_path
+                or not V._clf_loaded_checkpoint_sha256):
+            return None
+        return {
+            **_RESEARCH_FEATURE_CONTRACT,
+            "weight_sha256": V._clf_loaded_checkpoint_sha256,
+        }
 
     @property
     def supports_local_tensor_embed(self) -> bool:
@@ -387,6 +415,7 @@ class LocalBackend(CVBackend):
         conf: float,
         detect_imgsz: int,
         pad_pct: float,
+        include_backbone_features: bool = False,
     ) -> Dict[str, Any]:
         import torch
 
@@ -423,13 +452,34 @@ class LocalBackend(CVBackend):
             return {"image_size": (img_w, img_h), "detections": []}
 
         batch = torch.stack([V._prep_tensor(c) for c in crops]).to(V._device)
+        backbone_features = None
         with torch.inference_mode():
             with V._clf_lock:
-                embs = V._clf(batch).detach().cpu().tolist()
-        for rec, emb in zip(det_records, embs):
+                if include_backbone_features:
+                    try:
+                        emb_tensor, feature_tensor = V._clf.forward_with_backbone_features(batch)
+                        backbone_features = feature_tensor.detach().cpu().tolist()
+                    except Exception:
+                        # Preserve identification if a local encoder wrapper
+                        # cannot expose the optional research feature vector.
+                        emb_tensor = V._clf(batch)
+                else:
+                    emb_tensor = V._clf(batch)
+                embs = emb_tensor.detach().cpu().tolist()
+        for index, (rec, emb) in enumerate(zip(det_records, embs)):
             rec["embedding"] = emb
+            if backbone_features is not None:
+                rec["backbone_features"] = backbone_features[index]
 
-        return {"image_size": (img_w, img_h), "detections": det_records}
+        result = {"image_size": (img_w, img_h), "detections": det_records}
+        if include_backbone_features and backbone_features is not None:
+            contract = self._research_feature_contract()
+            if contract is not None:
+                result["feature_contract"] = contract
+            else:
+                for rec in det_records:
+                    rec.pop("backbone_features", None)
+        return result
 
 
 class ModalBackend(CVBackend):
@@ -523,15 +573,26 @@ class ModalBackend(CVBackend):
         conf: float,
         detect_imgsz: int,
         pad_pct: float,
+        include_backbone_features: bool = False,
     ) -> Dict[str, Any]:
         self._ensure_connected()
-        return self._invoke_with_half(
-            "detect_and_embed",
-            image_bytes,
-            conf=conf,
-            detect_imgsz=detect_imgsz,
-            pad_pct=pad_pct,
-        )
+        kwargs = dict(conf=conf, detect_imgsz=detect_imgsz, pad_pct=pad_pct)
+        if include_backbone_features:
+            try:
+                return self._invoke_with_half(
+                    "detect_and_embed", image_bytes,
+                    **kwargs, include_backbone_features=True,
+                )
+            except Exception as exc:
+                message = str(exc).lower()
+                unsupported = "include_backbone_features" in message and any(
+                    token in message for token in ("unexpected", "keyword", "argument", "unsupported")
+                )
+                if not unsupported:
+                    raise
+                # Existing deployed Modal workers may not expose the opt-in
+                # feature field yet. Keep the standard identity path usable.
+        return self._invoke_with_half("detect_and_embed", image_bytes, **kwargs)
 
     def detect(self, img: Image.Image, *, raw_bytes: Optional[bytes] = None) -> List["Det"]:
         from . import vision as V

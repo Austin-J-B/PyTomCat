@@ -80,6 +80,7 @@ jobs:
           python scripts/test_intent_router.py
           python scripts/test_logger.py
           python scripts/test_schedule_store.py
+          python scripts/test_feeding_checklist.py
           python scripts/test_vision_handlers.py
           python scripts/test_profile_cache.py
           python scripts/test_image_budget.py

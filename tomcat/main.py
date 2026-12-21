@@ -2375,7 +2375,9 @@ def _build_web_app(bot) -> web.Application:
         q_from = request.query.get("from")
         q_to = request.query.get("to")
         payload = _feed.get_feeding_snapshot(q_from, q_to)
-        return _with_cors(web.json_response(payload), request)
+        resp = web.json_response(payload)
+        resp.headers["Cache-Control"] = "no-store, no-cache, must-revalidate"
+        return _with_cors(resp, request)
 
     async def save_feeding_checklist(request):
         """Officer-only: replace station fed/unfed state for a date."""
@@ -2392,7 +2394,9 @@ def _build_web_app(bot) -> web.Application:
             status_clean = {_feed._canonical_station(k) or k: bool(v) for k, v in status_map.items()}
             await _feed.set_feeding_day_status(date_iso, status_clean)
             snap = _feed.get_feeding_snapshot(date_iso, date_iso)
-            return _with_cors(web.json_response(snap), request)
+            resp = web.json_response(snap)
+            resp.headers["Cache-Control"] = "no-store, no-cache, must-revalidate"
+            return _with_cors(resp, request)
         except ValueError:
             return _with_cors(web.Response(status=400, text="Invalid date format"), request)
         except Exception as e:

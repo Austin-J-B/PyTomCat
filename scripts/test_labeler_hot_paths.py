@@ -756,6 +756,566 @@ def test_labeler_cv_endpoints_return_504_and_release_semaphores() -> None:
     asyncio.run(run())
 
 
+def _is_pil_closed(img) -> bool:
+    im = getattr(img, "_im", None)
+    if im is None:
+        return True
+    return isinstance(getattr(im, "ex", None), Exception)
+
+
+def test_labeler_open_rgb_image_skips_noop_copies_and_closes_intermediates() -> None:
+    """_open_rgb_image skips no-op transpose/convert and closes superseded intermediates."""
+    import io
+    from unittest.mock import patch
+    from PIL import Image, ImageOps
+    from tomcat.handlers import labeler
+
+    def encode_img(img: Image.Image, fmt: str = "JPEG", **kw) -> bytes:
+        buf = io.BytesIO()
+        img.save(buf, format=fmt, **kw)
+        img.close()
+        return buf.getvalue()
+
+    upright_bytes = encode_img(Image.new("RGB", (40, 20), color=(10, 20, 30)), "JPEG", quality=90)
+    exif_1 = Image.Exif()
+    exif_1[labeler._EXIF_ORIENTATION_TAG] = 1
+    orient1_bytes = encode_img(Image.new("RGB", (40, 20), color=(10, 20, 30)), "JPEG", quality=90, exif=exif_1)
+    exif_6 = Image.Exif()
+    exif_6[labeler._EXIF_ORIENTATION_TAG] = 6
+    orient6_bytes = encode_img(Image.new("RGB", (40, 20), color=(10, 20, 30)), "JPEG", quality=90, exif=exif_6)
+    rgba_bytes = encode_img(Image.new("RGBA", (30, 18), color=(10, 20, 30, 255)), "PNG")
+
+    transpose_calls = 0
+    convert_calls = 0
+    opened_imgs: list[Image.Image] = []
+    real_open = Image.open
+    real_transpose = ImageOps.exif_transpose
+    real_convert = Image.Image.convert
+
+    def spy_open(*args, **kwargs):
+        im = real_open(*args, **kwargs)
+        opened_imgs.append(im)
+        return im
+
+    def spy_transpose(im, *args, **kwargs):
+        nonlocal transpose_calls
+        transpose_calls += 1
+        return real_transpose(im, *args, **kwargs)
+
+    def spy_convert(self, *args, **kwargs):
+        nonlocal convert_calls
+        convert_calls += 1
+        return real_convert(self, *args, **kwargs)
+
+    with patch.object(labeler.Image, "open", side_effect=spy_open), \
+            patch.object(labeler.ImageOps, "exif_transpose", side_effect=spy_transpose), \
+            patch.object(Image.Image, "convert", autospec=True, side_effect=spy_convert):
+        img = labeler._open_rgb_image(io.BytesIO(upright_bytes))
+        try:
+            check("upright RGB skips exif_transpose", transpose_calls == 0, f"calls={transpose_calls}")
+            check("upright RGB skips convert('RGB')", convert_calls == 0, f"calls={convert_calls}")
+            check("upright RGB loads pixels", not _is_pil_closed(img) and img.im is not None)
+        finally:
+            img.close()
+
+        img = labeler._open_rgb_image(io.BytesIO(orient1_bytes))
+        try:
+            check("orientation=1 skips exif_transpose", transpose_calls == 0, f"calls={transpose_calls}")
+            check("orientation=1 skips convert('RGB')", convert_calls == 0, f"calls={convert_calls}")
+        finally:
+            img.close()
+
+        opened_imgs.clear()
+        img = labeler._open_rgb_image(io.BytesIO(orient6_bytes))
+        try:
+            check("orientation=6 calls exif_transpose", transpose_calls == 1, f"calls={transpose_calls}")
+            check("orientation=6 swaps dimensions", img.size == (20, 40), f"size={img.size}")
+            check("orientation=6 closes superseded original image",
+                  len(opened_imgs) == 1 and _is_pil_closed(opened_imgs[0]))
+        finally:
+            img.close()
+
+        opened_imgs.clear()
+        transpose_calls = 0
+        convert_calls = 0
+        img = labeler._open_rgb_image(io.BytesIO(rgba_bytes))
+        try:
+            check("RGBA skips exif_transpose", transpose_calls == 0, f"calls={transpose_calls}")
+            check("RGBA calls convert('RGB')", convert_calls == 1, f"calls={convert_calls}")
+            check("RGBA returns RGB image", img.mode == "RGB", f"mode={img.mode}")
+            check("RGBA closes superseded intermediate image",
+                  len(opened_imgs) == 1 and _is_pil_closed(opened_imgs[0]))
+        finally:
+            img.close()
+
+
+def test_labeler_budgeted_image_cleanup() -> None:
+    """PIL images in crop rendering, quality decode, and size probe close before budget exit."""
+    import contextlib
+    import io
+    from unittest.mock import patch
+    from PIL import Image
+    from tomcat.handlers import labeler
+
+    buf = io.BytesIO()
+    Image.new("RGB", (120, 80), color=(80, 120, 160)).save(buf, format="JPEG", quality=90)
+    jpeg_bytes = buf.getvalue()
+
+    real_open = Image.open
+    real_crop = Image.Image.crop
+    real_reserve = labeler.image_budget.BUDGET.reserve
+
+    def run_and_check_closed(fn):
+        tracked_imgs: list[Image.Image] = []
+        tracked_crops: list[Image.Image] = []
+        closed_at_budget_exit: list[bool] = []
+
+        def spy_open(*args, **kwargs):
+            im = real_open(*args, **kwargs)
+            tracked_imgs.append(im)
+            return im
+
+        def spy_crop(self, *args, **kwargs):
+            c = real_crop(self, *args, **kwargs)
+            tracked_crops.append(c)
+            return c
+
+        @contextlib.contextmanager
+        def spy_reserve(cost):
+            with real_reserve(cost):
+                try:
+                    yield
+                finally:
+                    # Assert inside the budget context right before it releases.
+                    all_handles = list(tracked_imgs) + list(tracked_crops)
+                    closed_at_budget_exit.append(bool(all_handles) and all(_is_pil_closed(h) for h in all_handles))
+
+        with patch.object(labeler.Image, "open", side_effect=spy_open), \
+                patch.object(Image.Image, "crop", autospec=True, side_effect=spy_crop), \
+                patch.object(labeler.image_budget.BUDGET, "reserve", side_effect=spy_reserve):
+            result = fn()
+        return result, tracked_imgs, tracked_crops, closed_at_budget_exit
+
+    # 1. _oriented_image_size closes its header-only handle.
+    header_imgs: list[Image.Image] = []
+
+    def spy_header_open(*args, **kwargs):
+        im = real_open(*args, **kwargs)
+        header_imgs.append(im)
+        return im
+
+    with patch.object(labeler.Image, "open", side_effect=spy_header_open):
+        size = labeler._oriented_image_size(jpeg_bytes)
+    check("_oriented_image_size returns dimensions", size == (120, 80), f"size={size}")
+    check("_oriented_image_size closes PIL handle",
+          len(header_imgs) == 1 and _is_pil_closed(header_imgs[0]))
+
+    # 2. _render_ref_crop_jpeg normal path.
+    (out_bytes, err, _detail), imgs, crops, closed_before_exit = run_and_check_closed(
+        lambda: labeler._render_ref_crop_jpeg(jpeg_bytes, (0.5, 0.5, 0.5, 0.5), 64, 0.1)
+    )
+    check("_render_ref_crop_jpeg succeeds", out_bytes is not None and err is None)
+    check("_render_ref_crop_jpeg closes img and crop before budget exits",
+          len(crops) == 1 and closed_before_exit == [True],
+          f"imgs={len(imgs)} crops={len(crops)} closed={closed_before_exit}")
+
+    # 3. _render_ref_crop_jpeg invalid_bounds path.
+    (out_bytes, err, _detail), imgs, crops, closed_before_exit = run_and_check_closed(
+        lambda: labeler._render_ref_crop_jpeg(jpeg_bytes, (2.5, 2.5, 0.1, 0.1), 64, 0.0)
+    )
+    check("_render_ref_crop_jpeg returns invalid_bounds", out_bytes is None and err == "invalid_bounds")
+    check("_render_ref_crop_jpeg closes img on invalid_bounds before budget exits",
+          closed_before_exit == [True], f"closed={closed_before_exit}")
+
+    # 4. _render_ref_crop_jpeg exception during save.
+    save_raised = False
+
+    def fail_save(self, *args, **kwargs):
+        raise RuntimeError("synthetic jpeg save failure")
+
+    try:
+        with patch.object(Image.Image, "save", autospec=True, side_effect=fail_save):
+            run_and_check_closed(
+                lambda: labeler._render_ref_crop_jpeg(jpeg_bytes, (0.5, 0.5, 0.5, 0.5), 64, 0.1)
+            )
+    except RuntimeError:
+        save_raised = True
+    check("_render_ref_crop_jpeg propagates save error", save_raised)
+
+    tracked_imgs_err: list[Image.Image] = []
+    tracked_crops_err: list[Image.Image] = []
+    closed_on_err: list[bool] = []
+
+    @contextlib.contextmanager
+    def spy_reserve_err(cost):
+        with real_reserve(cost):
+            try:
+                yield
+            finally:
+                all_h = list(tracked_imgs_err) + list(tracked_crops_err)
+                closed_on_err.append(bool(all_h) and all(_is_pil_closed(h) for h in all_h))
+
+    try:
+        with patch.object(labeler.Image, "open", side_effect=lambda *a, **kw: (tracked_imgs_err.append(im := real_open(*a, **kw)) or im)), \
+                patch.object(Image.Image, "crop", autospec=True, side_effect=lambda self, *a, **kw: (tracked_crops_err.append(c := real_crop(self, *a, **kw)) or c)), \
+                patch.object(Image.Image, "save", autospec=True, side_effect=fail_save), \
+                patch.object(labeler.image_budget.BUDGET, "reserve", side_effect=spy_reserve_err):
+            labeler._render_ref_crop_jpeg(jpeg_bytes, (0.5, 0.5, 0.5, 0.5), 64, 0.1)
+    except RuntimeError:
+        pass
+    check("_render_ref_crop_jpeg closes img and crop on save error before budget exits",
+          len(tracked_crops_err) == 1 and closed_on_err == [True],
+          f"closed={closed_on_err}")
+
+    # 5. _decode_classify_quality_metrics normal path.
+    (w, h, blur), imgs, _crops, closed_before_exit = run_and_check_closed(
+        lambda: labeler._decode_classify_quality_metrics(jpeg_bytes)
+    )
+    check("_decode_classify_quality_metrics returns dimensions and blur",
+          w == 120 and h == 80 and isinstance(blur, float))
+    check("_decode_classify_quality_metrics closes img before budget exits",
+          closed_before_exit == [True], f"closed={closed_before_exit}")
+
+
+def test_post_refine_does_not_cache_passthrough_no_image() -> None:
+    """Transient missing-image fallback in post_refine is not cached, so retries succeed."""
+    import io
+    import json
+    from types import SimpleNamespace
+    from unittest.mock import patch
+    from PIL import Image
+    from tomcat.handlers import labeler
+
+    buf = io.BytesIO()
+    Image.new("RGB", (100, 100), color=(90, 90, 90)).save(buf, format="JPEG")
+    jpeg_bytes = buf.getvalue()
+
+    class FakeRequest:
+        def __init__(self, payload: dict):
+            self._payload = payload
+            self.headers: dict[str, str] = {}
+
+        async def json(self):
+            return dict(self._payload)
+
+    async def run() -> None:
+        state = {"image_bytes": None, "cv_calls": 0}
+
+        async def fake_cached_image(_serial: int):
+            return state["image_bytes"]
+
+        async def fake_fetch_image(_serial, _url):
+            return state["image_bytes"]
+
+        async def fake_meta_rows(ttl_sec=None):
+            return []
+
+        async def fake_run_cv(fn, *args, timeout_sec=None, **kwargs):
+            state["cv_calls"] += 1
+            return SimpleNamespace(
+                boxes=[(10.0, 10.0, 90.0, 90.0)],
+                polygons=[[]],
+                mask_tiles=[{}],
+                summary={"accepted_boxes": 1},
+            )
+
+        labeler._refine_result_cache.clear()
+        try:
+            with patch.object(labeler.labeler_cache, "get_cached_image_async", side_effect=fake_cached_image), \
+                    patch.object(labeler, "_fetch_image_bytes_for_labeler", side_effect=fake_fetch_image), \
+                    patch.object(labeler, "_get_photo_metadata_rows_async", side_effect=fake_meta_rows), \
+                    patch.object(labeler, "_run_labeler_cv", side_effect=fake_run_cv):
+                req_payload = {"serial": 2001, "boxes": ["0.5 0.5 0.4 0.4"]}
+
+                # First attempt: image unavailable -> fail-soft passthrough, NOT cached.
+                resp1 = await labeler.post_refine(FakeRequest(req_payload))
+                body1 = json.loads(resp1.text)
+                check("missing image returns 200 fail-soft response", resp1.status == 200)
+                check("missing image sets passthrough_no_image fallback",
+                      body1.get("fallback") == "passthrough_no_image")
+                check("passthrough_no_image is not stored in _refine_result_cache",
+                      len(labeler._refine_result_cache) == 0,
+                      f"cache_len={len(labeler._refine_result_cache)}")
+
+                # Retry after image becomes available -> runs SAM refinement and caches result.
+                state["image_bytes"] = jpeg_bytes
+                resp2 = await labeler.post_refine(FakeRequest(req_payload))
+                body2 = json.loads(resp2.text)
+                check("retry after image recovery returns 200", resp2.status == 200)
+                check("retry runs SAM refinement instead of serving stale fallback",
+                      state["cv_calls"] == 1 and "fallback" not in body2,
+                      f"cv_calls={state['cv_calls']} fallback={body2.get('fallback')!r}")
+                check("successful SAM refinement is cached", len(labeler._refine_result_cache) == 1)
+
+                # Third call hits the cache for the successful SAM result.
+                resp3 = await labeler.post_refine(FakeRequest(req_payload))
+                body3 = json.loads(resp3.text)
+                check("subsequent call serves cached SAM refinement",
+                      resp3.status == 200
+                      and state["cv_calls"] == 1
+                      and bool((body3.get("refine_diag") or {}).get("cache_hit")))
+        finally:
+            labeler._refine_result_cache.clear()
+
+    asyncio.run(run())
+
+
+def test_post_identify_warms_manual_metadata_ref_cache_on_demand() -> None:
+    """post_identify warms _manual_metadata_ref_cache on demand and fails soft on error."""
+    import io
+    import json
+    from types import SimpleNamespace
+    from unittest.mock import patch
+    from PIL import Image
+    from tomcat.handlers import labeler
+
+    buf = io.BytesIO()
+    Image.new("RGB", (80, 80), color=(110, 120, 130)).save(buf, format="JPEG")
+    jpeg_bytes = buf.getvalue()
+
+    class FakeRequest:
+        def __init__(self, payload: dict):
+            self._payload = payload
+            self.headers: dict[str, str] = {}
+
+        async def json(self):
+            return dict(self._payload)
+
+    async def fake_cached_image(_serial: int):
+        return jpeg_bytes
+
+    async def fake_ensure_crop_index(force: bool = False):
+        return None
+
+    async def run() -> None:
+        orig_manual_cache = labeler._manual_metadata_ref_cache
+        orig_manual_built = labeler._manual_metadata_ref_built_mono
+        orig_crop_index = labeler._photo_crop_index_cache
+        orig_crop_built = labeler._photo_crop_index_built_mono
+
+        try:
+            # Case 1: Empty fallback cache + candidate with 0 gallery refs -> warms cache on demand.
+            labeler._identify_result_cache.clear()
+            labeler._manual_metadata_ref_cache = {}
+            labeler._manual_metadata_ref_built_mono = 0.0
+            labeler._photo_crop_index_cache = {
+                (501, 1): {"serial": 501, "crop": 1, "url": "", "box": "0.5 0.5 0.3 0.3"},
+                (502, 1): {"serial": 502, "crop": 1, "url": "", "box": "0.5 0.5 0.3 0.3"},
+            }
+            labeler._photo_crop_index_built_mono = time.monotonic()
+
+            catalog_calls = 0
+            warm_calls = 0
+
+            def fake_load_catalog():
+                nonlocal catalog_calls
+                catalog_calls += 1
+                return {"miso": {"name": "Miso"}}, ["Miso"], {}
+
+            async def fake_ensure_manual(alias_lookup, force: bool = False):
+                nonlocal warm_calls
+                warm_calls += 1
+                labeler._manual_metadata_ref_cache = {
+                    "Miso": [
+                        {"serial": 501, "crop": 1, "box": "0.5 0.5 0.3 0.3", "source": "metadata_fallback"},
+                        {"serial": 502, "crop": 1, "box": "0.5 0.5 0.3 0.3", "source": "metadata_fallback"},
+                    ]
+                }
+                labeler._manual_metadata_ref_built_mono = time.monotonic()
+
+            async def fake_run_cv_sparse(fn, *args, timeout_sec=None, **kwargs):
+                return SimpleNamespace(
+                    results=[{"crop": 1, "candidates": [{"name": "Miso", "score": 0.9, "refs": []}]}]
+                )
+
+            with patch.object(labeler.settings, "labeler_ref_per_candidate", 2, create=True), \
+                    patch.object(labeler.labeler_cache, "get_cached_image_async", side_effect=fake_cached_image), \
+                    patch.object(labeler, "_ensure_photo_crop_index_cache", side_effect=fake_ensure_crop_index), \
+                    patch.object(labeler, "_load_profile_catalog", side_effect=fake_load_catalog), \
+                    patch.object(labeler, "_ensure_manual_metadata_ref_cache", side_effect=fake_ensure_manual), \
+                    patch.object(labeler, "_run_labeler_cv", side_effect=fake_run_cv_sparse), \
+                    patch.object(labeler, "_schedule_ref_crop_warm", lambda *a, **kw: None):
+                resp = await labeler.post_identify(FakeRequest({
+                    "serial": 3001,
+                    "boxes": ["0.5 0.5 0.4 0.4"],
+                }))
+                body = json.loads(resp.text)
+                refs = body["results"][0]["candidates"][0]["refs"]
+                check("post_identify warms empty fallback cache on demand",
+                      resp.status == 200 and catalog_calls == 1 and warm_calls == 1,
+                      f"status={resp.status} catalog={catalog_calls} warm={warm_calls}")
+                check("post_identify supplements candidate refs from warmed cache",
+                      len(refs) == 2 and {r["serial"] for r in refs} == {501, 502},
+                      f"refs={refs!r}")
+
+                # Case 2: Cache is now warm -> second identify with different serial skips warming.
+                resp2 = await labeler.post_identify(FakeRequest({
+                    "serial": 3002,
+                    "boxes": ["0.5 0.5 0.4 0.4"],
+                }))
+                check("post_identify skips warming when fallback cache is already warm",
+                      resp2.status == 200 and catalog_calls == 1 and warm_calls == 1,
+                      f"catalog={catalog_calls} warm={warm_calls}")
+
+                # Case 3a: Cache is invalidated (built_mono == 0.0) even on a freshly booted host
+                # where time.monotonic() < _MANUAL_METADATA_REF_TTL_SEC -> warms again on demand.
+                labeler._manual_metadata_ref_built_mono = 0.0
+                with patch.object(labeler.time, "monotonic", return_value=15.0):
+                    resp3 = await labeler.post_identify(FakeRequest({
+                        "serial": 3003,
+                        "boxes": ["0.5 0.5 0.4 0.4"],
+                    }))
+                check("post_identify re-warms invalidated fallback cache under low monotonic uptime",
+                      resp3.status == 200 and catalog_calls == 2 and warm_calls == 2,
+                      f"catalog={catalog_calls} warm={warm_calls}")
+
+                # Case 3b: Cache is TTL-expired with a positive built_mono -> warms again on demand.
+                now_expired = float(labeler._MANUAL_METADATA_REF_TTL_SEC) + 100.0
+                labeler._manual_metadata_ref_built_mono = 50.0
+                with patch.object(labeler.time, "monotonic", return_value=now_expired):
+                    resp3b = await labeler.post_identify(FakeRequest({
+                        "serial": 3006,
+                        "boxes": ["0.5 0.5 0.4 0.4"],
+                    }))
+                check("post_identify re-warms expired fallback cache on demand",
+                      resp3b.status == 200 and catalog_calls == 3 and warm_calls == 3,
+                      f"catalog={catalog_calls} warm={warm_calls}")
+
+            # Case 4: Candidates already meet ref_target -> skips warming even when cache is empty.
+            labeler._identify_result_cache.clear()
+            labeler._manual_metadata_ref_cache = {}
+            labeler._manual_metadata_ref_built_mono = 0.0
+            catalog_calls = 0
+            warm_calls = 0
+
+            async def fake_run_cv_full(fn, *args, timeout_sec=None, **kwargs):
+                return SimpleNamespace(
+                    results=[{
+                        "crop": 1,
+                        "candidates": [{
+                            "name": "Miso",
+                            "score": 0.9,
+                            "refs": [
+                                {"serial": 501, "crop": 1, "img": ""},
+                                {"serial": 502, "crop": 1, "img": ""},
+                            ],
+                        }],
+                    }]
+                )
+
+            with patch.object(labeler.settings, "labeler_ref_per_candidate", 2, create=True), \
+                    patch.object(labeler.labeler_cache, "get_cached_image_async", side_effect=fake_cached_image), \
+                    patch.object(labeler, "_ensure_photo_crop_index_cache", side_effect=fake_ensure_crop_index), \
+                    patch.object(labeler, "_load_profile_catalog", side_effect=fake_load_catalog), \
+                    patch.object(labeler, "_ensure_manual_metadata_ref_cache", side_effect=fake_ensure_manual), \
+                    patch.object(labeler, "_run_labeler_cv", side_effect=fake_run_cv_full), \
+                    patch.object(labeler, "_schedule_ref_crop_warm", lambda *a, **kw: None):
+                resp4 = await labeler.post_identify(FakeRequest({
+                    "serial": 3004,
+                    "boxes": ["0.5 0.5 0.4 0.4"],
+                }))
+                check("post_identify skips warming when DINO gallery already meets ref_target",
+                      resp4.status == 200 and catalog_calls == 0 and warm_calls == 0,
+                      f"catalog={catalog_calls} warm={warm_calls}")
+
+            # Case 5: Warming error fails soft and keeps existing DINO gallery refs.
+            labeler._identify_result_cache.clear()
+            labeler._manual_metadata_ref_cache = {}
+            labeler._manual_metadata_ref_built_mono = 0.0
+            logged_events: list[str] = []
+
+            def fail_catalog():
+                raise RuntimeError("synthetic sheet outage")
+
+            async def fake_run_cv_partial(fn, *args, timeout_sec=None, **kwargs):
+                return SimpleNamespace(
+                    results=[{
+                        "crop": 1,
+                        "candidates": [{
+                            "name": "Miso",
+                            "score": 0.9,
+                            "refs": [{"serial": 501, "crop": 1, "img": ""}],
+                        }],
+                    }]
+                )
+
+            with patch.object(labeler.settings, "labeler_ref_per_candidate", 2, create=True), \
+                    patch.object(labeler.labeler_cache, "get_cached_image_async", side_effect=fake_cached_image), \
+                    patch.object(labeler, "_ensure_photo_crop_index_cache", side_effect=fake_ensure_crop_index), \
+                    patch.object(labeler, "_load_profile_catalog", side_effect=fail_catalog), \
+                    patch.object(labeler, "_run_labeler_cv", side_effect=fake_run_cv_partial), \
+                    patch.object(labeler, "_schedule_ref_crop_warm", lambda *a, **kw: None), \
+                    patch.object(labeler, "log_action", side_effect=lambda ev, *a, **kw: logged_events.append(ev)):
+                resp5 = await labeler.post_identify(FakeRequest({
+                    "serial": 3005,
+                    "boxes": ["0.5 0.5 0.4 0.4"],
+                }))
+                body5 = json.loads(resp5.text)
+                refs5 = body5["results"][0]["candidates"][0]["refs"]
+                check("post_identify fails soft on fallback cache warm error",
+                      resp5.status == 200 and len(refs5) == 1 and refs5[0]["serial"] == 501,
+                      f"status={resp5.status} refs={refs5!r}")
+                check("post_identify logs fallback cache warm error",
+                      "labeler_manual_metadata_ref_cache_error" in logged_events,
+                      f"logged={logged_events!r}")
+        finally:
+            labeler._identify_result_cache.clear()
+            labeler._manual_metadata_ref_cache = orig_manual_cache
+            labeler._manual_metadata_ref_built_mono = orig_manual_built
+            labeler._photo_crop_index_cache = orig_crop_index
+            labeler._photo_crop_index_built_mono = orig_crop_built
+
+    asyncio.run(run())
+
+
+def main() -> int:
+    print("labeler hot paths")
+    print("=" * 70)
+    print("executor isolation")
+    test_labeler_work_does_not_wait_for_default_executor()
+    print("labeler CV deadline propagation")
+    test_labeler_cv_deadline_frees_worker()
+    print("detector warm timeout")
+    test_detector_warm_task_uses_bounded_timeout()
+    print("labeler CV endpoint 504 handling")
+    test_labeler_cv_endpoints_return_504_and_release_semaphores()
+    print("labeler image decode copy guards")
+    test_labeler_open_rgb_image_skips_noop_copies_and_closes_intermediates()
+    print("labeler budgeted PIL cleanup")
+    test_labeler_budgeted_image_cleanup()
+    print("post_refine passthrough_no_image caching")
+    test_post_refine_does_not_cache_passthrough_no_image()
+    print("post_identify on-demand fallback ref warming")
+    test_post_identify_warms_manual_metadata_ref_cache_on_demand()
+    print("reference-cache memory bound")
+    test_reference_cache_builds_in_bounded_batches()
+    print("crop index rebuild")
+    test_crop_index_rebuild_is_shared()
+    print("ref crop eviction on save")
+    test_save_evicts_only_touched_serials()
+    print("discord context backoff")
+    test_unresolvable_author_is_not_refetched()
+    print("local photo lookup")
+    test_missing_serial_does_not_rescan_every_time()
+    print("annotation save validation")
+    test_annotation_saves_are_validated_and_reported()
+    print("legacy wildlife recovery")
+    test_legacy_wildlife_manifest()
+    print("gallery rebuild notifications")
+    test_gallery_rebuild_notification_transport()
+    print("failed ref crop record")
+    test_failed_ref_crops_do_not_accumulate()
+    print("rendered crop cache budget")
+    test_rendered_crop_cache_has_a_byte_budget()
+
+    print("\n" + "=" * 70)
+    if FAILURES:
+        print("FAILED (%d): %s" % (len(FAILURES), ", ".join(FAILURES)))
+        return 1
+    print("All checks passed.")
+    return 0
+
+
 def test_identify_prefetch_shares_cache_and_singleflight_with_foreground() -> None:
     """Foreground post_identify reuses prefetch cache and in-flight singleflight entries."""
     import io
@@ -972,47 +1532,6 @@ def test_identify_prefetch_shares_cache_and_singleflight_with_foreground() -> No
     asyncio.run(run())
 
 
-def main() -> int:
-    print("labeler hot paths")
-    print("=" * 70)
-    print("executor isolation")
-    test_labeler_work_does_not_wait_for_default_executor()
-    print("labeler CV deadline propagation")
-    test_labeler_cv_deadline_frees_worker()
-    print("detector warm timeout")
-    test_detector_warm_task_uses_bounded_timeout()
-    print("labeler CV endpoint 504 handling")
-    test_labeler_cv_endpoints_return_504_and_release_semaphores()
-    print("identify prefetch/foreground cache and singleflight sharing")
-    test_identify_prefetch_shares_cache_and_singleflight_with_foreground()
-    print("reference-cache memory bound")
-    test_reference_cache_builds_in_bounded_batches()
-    print("crop index rebuild")
-    test_crop_index_rebuild_is_shared()
-    print("ref crop eviction on save")
-    test_save_evicts_only_touched_serials()
-    print("discord context backoff")
-    test_unresolvable_author_is_not_refetched()
-    print("local photo lookup")
-    test_missing_serial_does_not_rescan_every_time()
-    print("annotation save validation")
-    test_annotation_saves_are_validated_and_reported()
-    print("legacy wildlife recovery")
-    test_legacy_wildlife_manifest()
-    print("gallery rebuild notifications")
-    test_gallery_rebuild_notification_transport()
-    print("failed ref crop record")
-    test_failed_ref_crops_do_not_accumulate()
-    print("rendered crop cache budget")
-    test_rendered_crop_cache_has_a_byte_budget()
-
-    print("\n" + "=" * 70)
-    if FAILURES:
-        print("FAILED (%d): %s" % (len(FAILURES), ", ".join(FAILURES)))
-        return 1
-    print("All checks passed.")
-    return 0
-
-
 if __name__ == "__main__":
+    test_identify_prefetch_shares_cache_and_singleflight_with_foreground()
     raise SystemExit(main())

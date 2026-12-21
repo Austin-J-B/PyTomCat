@@ -360,6 +360,7 @@ class Settings:
     cv_conf: float = float(os.getenv("CV_CONF", "0.552"))
     cv_detect_imgsz: int = int(os.getenv("CV_DETECT_IMGSZ", "640"))
     cv_clf_imgsz: int = int(os.getenv("CV_CLF_IMGSZ", "448")) #Set to 448 for DINOv3
+    cv_sam_max_dim: int = int(os.getenv("CV_SAM_MAX_DIM", "1024") or "1024")
     cv_pad_pct: float = float(os.getenv("CV_PAD_PCT", "0.03"))
 
     #Safety/limits

@@ -840,6 +840,7 @@ def _labeler_runtime_snapshot() -> Dict[str, Any]:
         "claims": _claim_snapshot(),
         "inflight": {
             "identify_singleflight": int(len(_identify_inflight)),
+            "manual_singleflight": int(len(_manual_inflight)),
             "quality_eval": int(len(_classify_quality_inflight)),
             "auto_reject_quality": int(len(_auto_reject_quality_inflight)),
             "quality_scan": int(len(_classify_quality_scan_inflight)),
@@ -964,6 +965,8 @@ _identify_result_cache: Dict[str, Tuple[float, Dict[str, Any]]] = {}
 _manual_result_cache: Dict[str, Tuple[float, Dict[str, Any]]] = {}
 _identify_inflight_lock = asyncio.Lock()
 _identify_inflight: Dict[str, asyncio.Future] = {}
+_manual_inflight_lock = asyncio.Lock()
+_manual_inflight: Dict[str, asyncio.Future] = {}
 _classify_quality_inflight_lock = asyncio.Lock()
 _classify_quality_inflight: Dict[int, asyncio.Future] = {}
 _classify_quality_cache: Dict[int, Tuple[float, bool, int, int, float]] = {}
@@ -4676,6 +4679,37 @@ async def _identify_singleflight_finish(
         fut.set_result({})
 
 
+async def _manual_singleflight_enter(cache_key: str) -> Tuple[asyncio.Future, bool]:
+    """Return (future, is_owner) for keyed manual-candidates single-flight."""
+    key = str(cache_key or "")
+    loop = asyncio.get_running_loop()
+    async with _manual_inflight_lock:
+        existing = _manual_inflight.get(key)
+        if existing is not None and not existing.done():
+            return existing, False
+        fut: asyncio.Future = loop.create_future()
+        _manual_inflight[key] = fut
+        return fut, True
+
+
+async def _manual_singleflight_finish(
+    cache_key: str,
+    fut: asyncio.Future,
+    payload: Optional[Dict[str, Any]],
+) -> None:
+    key = str(cache_key or "")
+    async with _manual_inflight_lock:
+        current = _manual_inflight.get(key)
+        if current is fut:
+            _manual_inflight.pop(key, None)
+    if fut.done():
+        return
+    if isinstance(payload, dict):
+        fut.set_result(dict(payload))
+    else:
+        fut.set_result({})
+
+
 async def _classify_quality_singleflight_enter(serial: int) -> Tuple[asyncio.Future, bool]:
     """Return (future, is_owner) for per-serial classify quality eval single-flight."""
     sn = int(serial)
@@ -7037,104 +7071,131 @@ async def post_manual_candidates(request: web.Request) -> web.Response:
         if cached_payload is not None:
             return _with_cors(web.json_response(cached_payload), request)
 
-        # Warm lightweight manual-review state in background, but do not block.
-        try:
-            await V.warm_labeler_manual_refs(force=False)
-        except Exception:
-            pass
-
-        image_bytes = None
-        if serial_i is not None:
+        singleflight_future, singleflight_owner = await _manual_singleflight_enter(cache_key)
+        if not singleflight_owner:
+            wait_timeout = max(75.0, _MANUAL_TIMEOUT_SEC + 30.0)
             try:
-                image_bytes = await labeler_cache.get_cached_image_async(int(serial_i))
+                shared = await asyncio.wait_for(
+                    asyncio.shield(singleflight_future),
+                    timeout=wait_timeout,
+                )
+                if isinstance(shared, dict) and shared.get("candidates") is not None:
+                    return _with_cors(web.json_response(shared), request)
+            except asyncio.TimeoutError:
+                cached_after_wait = _cache_get(_manual_result_cache, cache_key)
+                if cached_after_wait is not None:
+                    return _with_cors(web.json_response(cached_after_wait), request)
+                return _with_cors(web.Response(status=429, text="Busy"), request)
             except Exception:
-                image_bytes = None
+                cached_after_wait = _cache_get(_manual_result_cache, cache_key)
+                if cached_after_wait is not None:
+                    return _with_cors(web.json_response(cached_after_wait), request)
+                return _with_cors(web.Response(status=429, text="Busy"), request)
 
-        if not image_bytes and not url:
-            return _with_cors(web.Response(status=400, text="Missing url or serial"), request)
-
-        if not image_bytes:
-            image_bytes = await _fetch_image_bytes_for_labeler(serial_i, url)
-
-        if not image_bytes:
-            return _with_cors(web.Response(status=400, text="No image available"), request)
-
-        raw_candidates: List[Dict[str, Any]] = []
-        acquired = False
+        payload_for_singleflight: Optional[Dict[str, Any]] = None
         try:
-            await _manual_sem.acquire()
-            acquired = True
-            raw_candidates = await asyncio.wait_for(
-                _run_labeler_cv(
-                    V.manual_review_candidates,
-                    image_bytes,
-                    box,
-                    refs_per=_MANUAL_QUERY_REFS_PER_CAT,
-                    query_ref_cat_limit=_MANUAL_QUERY_REF_CAT_LIMIT,
-                    gallery_ref_search_pool=_MANUAL_QUERY_REF_SEARCH_POOL,
-                    rerank=False,
-                    timeout_sec=_MANUAL_TIMEOUT_SEC,
+            # Warm lightweight manual-review state in background, but do not block.
+            try:
+                await V.warm_labeler_manual_refs(force=False)
+            except Exception:
+                pass
+
+            image_bytes = None
+            if serial_i is not None:
+                try:
+                    image_bytes = await labeler_cache.get_cached_image_async(int(serial_i))
+                except Exception:
+                    image_bytes = None
+
+            if not image_bytes and not url:
+                return _with_cors(web.Response(status=400, text="Missing url or serial"), request)
+
+            if not image_bytes:
+                image_bytes = await _fetch_image_bytes_for_labeler(serial_i, url)
+
+            if not image_bytes:
+                return _with_cors(web.Response(status=400, text="No image available"), request)
+
+            raw_candidates: List[Dict[str, Any]] = []
+            acquired = False
+            try:
+                await _manual_sem.acquire()
+                acquired = True
+                raw_candidates = await asyncio.wait_for(
+                    _run_labeler_cv(
+                        V.manual_review_candidates,
+                        image_bytes,
+                        box,
+                        refs_per=_MANUAL_QUERY_REFS_PER_CAT,
+                        query_ref_cat_limit=_MANUAL_QUERY_REF_CAT_LIMIT,
+                        gallery_ref_search_pool=_MANUAL_QUERY_REF_SEARCH_POOL,
+                        rerank=False,
+                        timeout_sec=_MANUAL_TIMEOUT_SEC,
+                    ),
+                    timeout=_MANUAL_TIMEOUT_SEC,
+                )
+            except (asyncio.TimeoutError, TimeoutError):
+                log_action("labeler_manual_candidates_timeout", f"serial={serial}", "manual_review")
+                return _with_cors(web.Response(status=504, text="Manual candidates timed out"), request)
+            except Exception as e:
+                # Fail soft: still return full CatDatabase list + fallback refs.
+                log_action(
+                    "labeler_manual_candidates_score_error",
+                    f"serial={serial}",
+                    f"{type(e).__name__}: {e!r}",
+                )
+                raw_candidates = []
+            finally:
+                if acquired:
+                    _manual_sem.release()
+
+            alias_lookup, ordered_profile, _ = await asyncio.to_thread(_load_profile_catalog)
+            try:
+                await _ensure_manual_metadata_ref_cache(alias_lookup, force=False)
+                await _ensure_photo_crop_index_cache(force=False)
+            except Exception as e:
+                # Keep manual mode usable even if metadata reference sampling fails.
+                log_action(
+                    "labeler_manual_metadata_ref_cache_error",
+                    "error",
+                    f"{type(e).__name__}: {e!r}",
+                )
+
+            candidates = await asyncio.to_thread(
+                _build_manual_candidate_catalog,
+                raw_candidates or [],
+                alias_lookup=alias_lookup,
+                ordered_profile=ordered_profile,
+                prefer_serial=serial_i,
+            )
+            total_known = len(ordered_profile) if ordered_profile else len(candidates)
+            status = _manual_ref_cache_status_payload(total_hint=total_known)
+
+            payload = {
+                "ready": True,
+                "cache_status": status,
+                "candidates": candidates,
+            }
+            payload_for_singleflight = payload
+            _cache_set(
+                _manual_result_cache,
+                cache_key,
+                payload,
+                max_items=_MANUAL_RESULT_CACHE_MAX,
+            )
+            _schedule_ref_crop_warm(
+                _collect_manual_candidate_ref_pairs(
+                    candidates,
+                    max_candidates=_MANUAL_REF_CROP_WARM_MAX_CANDIDATES,
+                    max_refs_per_candidate=_MANUAL_REF_CROP_WARM_MAX_REFS,
                 ),
-                timeout=_MANUAL_TIMEOUT_SEC,
+                thumb_size=_REF_CROP_WARM_SIZE,
+                force=False,
             )
-        except (asyncio.TimeoutError, TimeoutError):
-            log_action("labeler_manual_candidates_timeout", f"serial={serial}", "manual_review")
-            return _with_cors(web.Response(status=504, text="Manual candidates timed out"), request)
-        except Exception as e:
-            # Fail soft: still return full CatDatabase list + fallback refs.
-            log_action(
-                "labeler_manual_candidates_score_error",
-                f"serial={serial}",
-                f"{type(e).__name__}: {e!r}",
-            )
-            raw_candidates = []
+            return _with_cors(web.json_response(payload), request)
         finally:
-            if acquired:
-                _manual_sem.release()
-
-        alias_lookup, ordered_profile, _ = await asyncio.to_thread(_load_profile_catalog)
-        try:
-            await _ensure_manual_metadata_ref_cache(alias_lookup, force=False)
-            await _ensure_photo_crop_index_cache(force=False)
-        except Exception as e:
-            # Keep manual mode usable even if metadata reference sampling fails.
-            log_action(
-                "labeler_manual_metadata_ref_cache_error",
-                "error",
-                f"{type(e).__name__}: {e!r}",
-            )
-
-        candidates = await asyncio.to_thread(
-            _build_manual_candidate_catalog,
-            raw_candidates or [],
-            alias_lookup=alias_lookup,
-            ordered_profile=ordered_profile,
-            prefer_serial=serial_i,
-        )
-        total_known = len(ordered_profile) if ordered_profile else len(candidates)
-        status = _manual_ref_cache_status_payload(total_hint=total_known)
-
-        payload = {
-            "ready": True,
-            "cache_status": status,
-            "candidates": candidates,
-        }
-        _cache_set(
-            _manual_result_cache,
-            cache_key,
-            payload,
-            max_items=_MANUAL_RESULT_CACHE_MAX,
-        )
-        _schedule_ref_crop_warm(
-            _collect_manual_candidate_ref_pairs(
-                candidates,
-                max_candidates=_MANUAL_REF_CROP_WARM_MAX_CANDIDATES,
-                max_refs_per_candidate=_MANUAL_REF_CROP_WARM_MAX_REFS,
-            ),
-            thumb_size=_REF_CROP_WARM_SIZE,
-            force=False,
-        )
-        return _with_cors(web.json_response(payload), request)
+            if singleflight_owner:
+                await _manual_singleflight_finish(cache_key, singleflight_future, payload_for_singleflight)
     except Exception as e:
         log_action("labeler_manual_candidates_error", "error", f"{type(e).__name__}: {e!r}")
         return _internal_error_response(request)

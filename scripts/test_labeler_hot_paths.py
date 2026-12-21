@@ -1565,6 +1565,152 @@ def test_post_refine_and_detect_offload_and_o1_serial_lookup() -> None:
         labeler._refine_result_cache.clear()
 
 
+def test_manual_candidates_singleflight() -> None:
+    """Concurrent post_manual_candidates misses coalesce into one CV/catalog run and clean up on errors."""
+    import json
+    from unittest.mock import patch
+    from tomcat.handlers import labeler
+
+    class FakeRequest:
+        def __init__(self, body: dict):
+            self._body = body
+            self.headers = {}
+
+        async def json(self) -> dict:
+            return dict(self._body)
+
+    async def run() -> None:
+        labeler._manual_result_cache.clear()
+        labeler._manual_inflight.clear()
+
+        async def fake_cached_image(_serial: int) -> bytes:
+            return b"fake-jpeg-bytes"
+
+        async def fake_warm_refs(force: bool = False) -> None:
+            return None
+
+        async def fake_ensure_meta(_alias_lookup, force: bool = False) -> None:
+            return None
+
+        async def fake_ensure_crop_idx(force: bool = False) -> None:
+            return None
+
+        try:
+            # 1. Two concurrent identical cache misses execute CV and catalog build once.
+            cv_started = asyncio.Event()
+            cv_release = asyncio.Event()
+            counts = {"cv": 0, "catalog": 0}
+
+            async def gated_run_cv(fn, *args, **kwargs):
+                counts["cv"] += 1
+                cv_started.set()
+                await cv_release.wait()
+                return [{"name": "Miso", "score": 0.91}]
+
+            def fake_catalog(raw, *, alias_lookup, ordered_profile, prefer_serial=None):
+                counts["catalog"] += 1
+                return [{"name": "Miso", "display_name": "1. Miso", "cat_id": 1, "conf": 0.91, "refs": []}]
+
+            with patch.object(labeler.labeler_cache, "get_cached_image_async", side_effect=fake_cached_image), \
+                    patch.object(labeler.V, "warm_labeler_manual_refs", side_effect=fake_warm_refs), \
+                    patch.object(labeler, "_run_labeler_cv", side_effect=gated_run_cv), \
+                    patch.object(labeler, "_load_profile_catalog", return_value=({}, [], {})), \
+                    patch.object(labeler, "_ensure_manual_metadata_ref_cache", side_effect=fake_ensure_meta), \
+                    patch.object(labeler, "_ensure_photo_crop_index_cache", side_effect=fake_ensure_crop_idx), \
+                    patch.object(labeler, "_build_manual_candidate_catalog", side_effect=fake_catalog), \
+                    patch.object(labeler, "_schedule_ref_crop_warm"):
+                req_body = {"serial": 2001, "box": "0.5 0.5 0.3 0.3"}
+                t1 = asyncio.create_task(labeler.post_manual_candidates(FakeRequest(req_body)))
+                await asyncio.wait_for(cv_started.wait(), timeout=2.0)
+                t2 = asyncio.create_task(labeler.post_manual_candidates(FakeRequest(req_body)))
+                await asyncio.sleep(0.02)
+                check("singleflight tracks active manual key", len(labeler._manual_inflight) == 1,
+                      f"inflight={len(labeler._manual_inflight)}")
+                cv_release.set()
+                r1, r2 = await asyncio.wait_for(asyncio.gather(t1, t2), timeout=2.0)
+                p1 = json.loads(r1.text)
+                p2 = json.loads(r2.text)
+                check("both coalesced requests return 200", r1.status == 200 and r2.status == 200,
+                      f"statuses={(r1.status, r2.status)}")
+                check("both coalesced requests receive identical candidates",
+                      p1.get("candidates") == p2.get("candidates") and len(p1.get("candidates") or []) == 1)
+                check("V.manual_review_candidates runs once for concurrent misses",
+                      counts["cv"] == 1, f"cv_calls={counts['cv']}")
+                check("_build_manual_candidate_catalog runs once for concurrent misses",
+                      counts["catalog"] == 1, f"catalog_calls={counts['catalog']}")
+                check("_manual_inflight is empty after success",
+                      len(labeler._manual_inflight) == 0, f"inflight={len(labeler._manual_inflight)}")
+
+            # 2. Timeout path cleans up _manual_inflight and allows subsequent requests to succeed.
+            labeler._manual_result_cache.clear()
+            timeout_started = asyncio.Event()
+            timeout_release = asyncio.Event()
+            timeout_calls = {"n": 0}
+
+            async def timeout_then_succeed(fn, *args, **kwargs):
+                timeout_calls["n"] += 1
+                if timeout_calls["n"] == 1:
+                    timeout_started.set()
+                    await timeout_release.wait()
+                    raise asyncio.TimeoutError("simulated manual timeout")
+                return [{"name": "Twix", "score": 0.85}]
+
+            with patch.object(labeler.labeler_cache, "get_cached_image_async", side_effect=fake_cached_image), \
+                    patch.object(labeler.V, "warm_labeler_manual_refs", side_effect=fake_warm_refs), \
+                    patch.object(labeler, "_run_labeler_cv", side_effect=timeout_then_succeed), \
+                    patch.object(labeler, "_load_profile_catalog", return_value=({}, [], {})), \
+                    patch.object(labeler, "_ensure_manual_metadata_ref_cache", side_effect=fake_ensure_meta), \
+                    patch.object(labeler, "_ensure_photo_crop_index_cache", side_effect=fake_ensure_crop_idx), \
+                    patch.object(labeler, "_build_manual_candidate_catalog", return_value=[{"name": "Twix", "refs": []}]), \
+                    patch.object(labeler, "_schedule_ref_crop_warm"):
+                req_body = {"serial": 2002, "box": "0.4 0.4 0.2 0.2"}
+                t_owner = asyncio.create_task(labeler.post_manual_candidates(FakeRequest(req_body)))
+                await asyncio.wait_for(timeout_started.wait(), timeout=2.0)
+                t_waiter = asyncio.create_task(labeler.post_manual_candidates(FakeRequest(req_body)))
+                await asyncio.sleep(0.02)
+                timeout_release.set()
+                r_owner, r_waiter = await asyncio.wait_for(asyncio.gather(t_owner, t_waiter), timeout=2.0)
+                check("owner returns 504 on timeout", r_owner.status == 504, f"status={r_owner.status}")
+                check("waiter recovers cleanly after owner timeout", r_waiter.status == 200, f"status={r_waiter.status}")
+                check("_manual_inflight is empty after timeout", len(labeler._manual_inflight) == 0,
+                      f"inflight={len(labeler._manual_inflight)}")
+
+            # 3. Unhandled exception path cleans up _manual_inflight so next request is not stuck.
+            labeler._manual_result_cache.clear()
+            err_calls = {"n": 0}
+
+            def fail_once_profile():
+                err_calls["n"] += 1
+                if err_calls["n"] == 1:
+                    raise RuntimeError("boom")
+                return ({}, [], {})
+
+            async def quick_cv(fn, *args, **kwargs):
+                return [{"name": "Mango", "score": 0.77}]
+
+            with patch.object(labeler.labeler_cache, "get_cached_image_async", side_effect=fake_cached_image), \
+                    patch.object(labeler.V, "warm_labeler_manual_refs", side_effect=fake_warm_refs), \
+                    patch.object(labeler, "_run_labeler_cv", side_effect=quick_cv), \
+                    patch.object(labeler, "_load_profile_catalog", side_effect=fail_once_profile), \
+                    patch.object(labeler, "_ensure_manual_metadata_ref_cache", side_effect=fake_ensure_meta), \
+                    patch.object(labeler, "_ensure_photo_crop_index_cache", side_effect=fake_ensure_crop_idx), \
+                    patch.object(labeler, "_build_manual_candidate_catalog", return_value=[{"name": "Mango", "refs": []}]), \
+                    patch.object(labeler, "_schedule_ref_crop_warm"):
+                req_body = {"serial": 2003, "box": "0.3 0.3 0.2 0.2"}
+                r_err = await labeler.post_manual_candidates(FakeRequest(req_body))
+                check("unhandled error returns 500", r_err.status == 500, f"status={r_err.status}")
+                check("_manual_inflight is empty after exception", len(labeler._manual_inflight) == 0,
+                      f"inflight={len(labeler._manual_inflight)}")
+                r_retry = await labeler.post_manual_candidates(FakeRequest(req_body))
+                check("subsequent request after error succeeds with 200", r_retry.status == 200,
+                      f"status={r_retry.status}")
+        finally:
+            labeler._manual_result_cache.clear()
+            labeler._manual_inflight.clear()
+
+    asyncio.run(run())
+
+
 def main() -> int:
     print("labeler hot paths")
     print("=" * 70)
@@ -1834,4 +1980,5 @@ if __name__ == "__main__":
     test_item_context_cache_signature_and_reuse()
     test_post_identify_avoids_sync_has_local_photo()
     test_post_refine_and_detect_offload_and_o1_serial_lookup()
+    test_manual_candidates_singleflight()
     raise SystemExit(main())

@@ -97,6 +97,7 @@ jobs:
         run: |
           node scripts/test_labeler_api.js
           node scripts/test_labeler_save_queue.js
+          node scripts/test_labeler_manual_prefetch.js
           node scripts/test_ui_security.js
           node scripts/test_discord_sdk_lazy_load.js
           node scripts/test_lazy_bootstrap.js

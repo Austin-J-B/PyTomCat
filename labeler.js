@@ -146,6 +146,7 @@
     const IMAGE_PREFETCH_RETRY_MAX_MS = 20000;
     const IMAGE_PREFETCH_RETRY_MAX_ATTEMPTS = 5;
     const IMAGE_PREFETCH_STALL_BYPASS_MS = 2800;
+    const IMAGE_PREFETCH_LOAD_TIMEOUT_MS = 18000;
     const CACHED_IMAGE_PATH_PROBE_COOLDOWN_MS = 8000;
 
     function _flagEnabled(flagName, defaultOn = true) {
@@ -486,6 +487,8 @@
     let imagePrefetchRetryTimers = new Map();
     let imagePrefetchQueue = [];
     let imagePrefetchQueued = new Set();
+    let imagePrefetchInFlight = new Set();
+    let imagePrefetchWatchdogs = new Map();
     let imagePrefetchWorkerRunning = false;
     let cachedImagePathByIntent = new Map();
     let cachedImagePathLatest = new Map();
@@ -3518,7 +3521,8 @@
         prefetchInFlight.clear();
         prefetchRunning = false;
         prefetchRequested = false;
-        for (const img of imagePrefetch.values()) {
+        for (const entry of imagePrefetch.values()) {
+            const img = entry && entry.img ? entry.img : entry;
             if (!img) continue;
             img.onload = null;
             img.onerror = null;
@@ -3528,7 +3532,14 @@
         imagePrefetchState.clear();
         imagePrefetchQueue = [];
         imagePrefetchQueued.clear();
+        imagePrefetchInFlight.clear();
         imagePrefetchWorkerRunning = false;
+        if (imagePrefetchWatchdogs.size) {
+            for (const timer of imagePrefetchWatchdogs.values()) {
+                clearTimeout(timer);
+            }
+            imagePrefetchWatchdogs.clear();
+        }
         cachedImagePathByIntent.clear();
         cachedImagePathLatest.clear();
         cachedImagePathProbeInFlight.clear();
@@ -4013,6 +4024,14 @@
         }
     }
 
+    function _clearImagePrefetchWatchdog(key) {
+        const timer = imagePrefetchWatchdogs.get(key);
+        if (timer) {
+            clearTimeout(timer);
+            imagePrefetchWatchdogs.delete(key);
+        }
+    }
+
     function _scheduleImagePrefetchRetry(serial, key, attempts) {
         if (!FLAG_PREFETCH_RETRY_FIX) return;
         if (!key || imagePrefetchRetryTimers.has(key)) return;
@@ -4057,61 +4076,54 @@
     }
 
     function processImagePrefetchQueue() {
+        if (!labelerActive) return;
         if (imagePrefetchWorkerRunning) return;
         if (!imagePrefetchQueue.length) return;
         imagePrefetchWorkerRunning = true;
-        void (async () => {
-            try {
-                while (labelerActive && imagePrefetchQueue.length > 0) {
-                    //Launch up to IMAGE_PREFETCH_PARALLEL loads concurrently
-                    const batch = [];
-                    while (batch.length < IMAGE_PREFETCH_PARALLEL && imagePrefetchQueue.length > 0) {
-                        const work = imagePrefetchQueue.shift();
-                        if (!work || !work.serial) continue;
-                        const key = _imagePrefetchKey(work.serial);
-                        if (!key) continue;
-                        imagePrefetchQueued.delete(key);
-                        prefetchImageSerial(work.serial, {
-                            force: !!work.force,
-                            cacheBust: work.cacheBust || null,
-                        });
-                        batch.push(key);
-                    }
-                    if (!batch.length) continue;
-                    await _waitFor(() => {
-                        return batch.every(k => {
-                            const st = imagePrefetchState.get(k);
-                            const state = String(st?.state || 'idle');
-                            return state !== 'loading';
-                        });
-                    }, API_PREFETCH_TIMEOUT_MS + 3000, 70);
-                }
-            } finally {
-                imagePrefetchWorkerRunning = false;
-                if (labelerActive && imagePrefetchQueue.length > 0) {
-                    processImagePrefetchQueue();
-                }
+        try {
+            while (
+                labelerActive
+                && imagePrefetchInFlight.size < IMAGE_PREFETCH_PARALLEL
+                && imagePrefetchQueue.length > 0
+            ) {
+                const work = imagePrefetchQueue.shift();
+                if (!work || !work.serial) continue;
+                const key = _imagePrefetchKey(work.serial);
+                if (!key) continue;
+                imagePrefetchQueued.delete(key);
+                prefetchImageSerial(work.serial, {
+                    force: !!work.force,
+                    cacheBust: work.cacheBust || null,
+                });
             }
-        })();
+        } finally {
+            imagePrefetchWorkerRunning = false;
+        }
     }
 
     function prefetchImageSerial(serial, opts = {}) {
         const key = _imagePrefetchKey(serial);
-        if (!key) return;
+        if (!key) return false;
         const force = !!opts.force;
         const existing = imagePrefetch.get(key);
         const rec = imagePrefetchState.get(key) || { state: 'idle', attempts: 0, nextRetryTs: 0 };
         const now = Date.now();
         if (!force) {
-            if (rec.state === 'loading' && existing && existing.img) return;
-            if (rec.state === 'ready' && existing && existing.img) return;
-            if (rec.state === 'error' && Number(rec.nextRetryTs || 0) > now) return;
+            if (rec.state === 'loading' && existing && existing.img) return false;
+            if (rec.state === 'ready' && existing && existing.img) return false;
+            if (rec.state === 'error' && Number(rec.nextRetryTs || 0) > now) return false;
         }
 
         const cacheBust = opts.cacheBust || (force ? Date.now() : null);
         const url = buildCachedImageUrl(serial, { intent: 'prefetch', cacheBust });
-        if (!url) return;
+        if (!url) return false;
         _clearImagePrefetchRetryTimer(key);
+        _clearImagePrefetchWatchdog(key);
+        if (existing && existing.img) {
+            existing.img.onload = null;
+            existing.img.onerror = null;
+            try { existing.img.src = ''; } catch (e) { /* ignore */ }
+        }
         const img = new Image();
         img.decoding = 'async';
         img.loading = 'eager';
@@ -4123,10 +4135,80 @@
             error: '',
             updatedAt: now,
         });
+        imagePrefetchInFlight.add(key);
+
+        let finished = false;
+        let watchdog = null;
+        const _onFinish = () => {
+            if (finished) return;
+            finished = true;
+            if (watchdog) {
+                clearTimeout(watchdog);
+                if (imagePrefetchWatchdogs.get(key) === watchdog) {
+                    imagePrefetchWatchdogs.delete(key);
+                }
+                watchdog = null;
+            }
+            const current = imagePrefetch.get(key);
+            if (!current || current.img === img) {
+                imagePrefetchInFlight.delete(key);
+            }
+            processImagePrefetchQueue();
+        };
+
+        const _recordError = (errorCode) => {
+            const attempts = Number(rec.attempts || 0) + 1;
+            const exp = Math.max(0, Math.min(8, attempts - 1));
+            const delayMs = Math.min(
+                IMAGE_PREFETCH_RETRY_MAX_MS,
+                IMAGE_PREFETCH_RETRY_BASE_MS * Math.pow(2, exp),
+            );
+            imagePrefetchState.set(key, {
+                state: 'error',
+                attempts,
+                nextRetryTs: Date.now() + delayMs,
+                error: errorCode,
+                updatedAt: Date.now(),
+            });
+            _scheduleImagePrefetchRetry(serial, key, attempts);
+        };
+
+        watchdog = setTimeout(() => {
+            if (finished) return;
+            const current = imagePrefetch.get(key);
+            if (!current || current.img !== img) {
+                finished = true;
+                if (watchdog) {
+                    clearTimeout(watchdog);
+                    if (imagePrefetchWatchdogs.get(key) === watchdog) {
+                        imagePrefetchWatchdogs.delete(key);
+                    }
+                    watchdog = null;
+                }
+                return;
+            }
+            img.onload = null;
+            img.onerror = null;
+            try { img.src = ''; } catch (e) { /* ignore */ }
+            _recordError('load_timeout');
+            _onFinish();
+        }, IMAGE_PREFETCH_LOAD_TIMEOUT_MS);
+        imagePrefetchWatchdogs.set(key, watchdog);
 
         img.onload = () => {
+            if (finished) return;
             const current = imagePrefetch.get(key);
-            if (!current || current.img !== img) return;
+            if (!current || current.img !== img) {
+                finished = true;
+                if (watchdog) {
+                    clearTimeout(watchdog);
+                    if (imagePrefetchWatchdogs.get(key) === watchdog) {
+                        imagePrefetchWatchdogs.delete(key);
+                    }
+                    watchdog = null;
+                }
+                return;
+            }
             const naturalW = Number(img.naturalWidth || 0);
             const naturalH = Number(img.naturalHeight || 0);
             if (naturalW > 0 && naturalH > 0) {
@@ -4137,45 +4219,34 @@
                     error: '',
                     updatedAt: Date.now(),
                 });
+                _onFinish();
                 return;
             }
-            const attempts = Number(rec.attempts || 0) + 1;
-            const exp = Math.max(0, Math.min(8, attempts - 1));
-            const delayMs = Math.min(
-                IMAGE_PREFETCH_RETRY_MAX_MS,
-                IMAGE_PREFETCH_RETRY_BASE_MS * Math.pow(2, exp),
-            );
-            imagePrefetchState.set(key, {
-                state: 'error',
-                attempts,
-                nextRetryTs: Date.now() + delayMs,
-                error: 'load_complete_zero_dimensions',
-                updatedAt: Date.now(),
-            });
-            _scheduleImagePrefetchRetry(serial, key, attempts);
+            _recordError('load_complete_zero_dimensions');
+            _onFinish();
         };
 
         img.onerror = () => {
+            if (finished) return;
             const current = imagePrefetch.get(key);
-            if (!current || current.img !== img) return;
-            const attempts = Number(rec.attempts || 0) + 1;
-            const exp = Math.max(0, Math.min(8, attempts - 1));
-            const delayMs = Math.min(
-                IMAGE_PREFETCH_RETRY_MAX_MS,
-                IMAGE_PREFETCH_RETRY_BASE_MS * Math.pow(2, exp),
-            );
-            imagePrefetchState.set(key, {
-                state: 'error',
-                attempts,
-                nextRetryTs: Date.now() + delayMs,
-                error: 'load_error',
-                updatedAt: Date.now(),
-            });
-            _scheduleImagePrefetchRetry(serial, key, attempts);
+            if (!current || current.img !== img) {
+                finished = true;
+                if (watchdog) {
+                    clearTimeout(watchdog);
+                    if (imagePrefetchWatchdogs.get(key) === watchdog) {
+                        imagePrefetchWatchdogs.delete(key);
+                    }
+                    watchdog = null;
+                }
+                return;
+            }
+            _recordError('load_error');
+            _onFinish();
         };
 
         img.src = url;
         _evictImagePrefetchOverflow();
+        return true;
     }
 
     //Drop the oldest retained full-size photos once we are over budget. Only
@@ -4202,7 +4273,9 @@
             }
             imagePrefetch.delete(evictKey);
             imagePrefetchState.delete(evictKey);
+            imagePrefetchInFlight.delete(evictKey);
             _clearImagePrefetchRetryTimer(evictKey);
+            _clearImagePrefetchWatchdog(evictKey);
             overflow -= 1;
         }
     }

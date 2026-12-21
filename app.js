@@ -1252,11 +1252,19 @@
 
         //--- KEYBOARD (Grid Actions) ---
         document.addEventListener('keydown', (e) => {
-            if (e.target.tagName === 'INPUT') {
+            if (activeView !== 'schedule') return;
+
+            const target = e.target;
+            if (target && target === searchInput) {
                 if (e.key === 'Escape') {
                     searchInput.blur();
                     resultsBox.style.display = 'none';
                 }
+                return;
+            }
+
+            const tagName = target && target.tagName ? String(target.tagName).toUpperCase() : '';
+            if (tagName === 'INPUT' || tagName === 'TEXTAREA' || tagName === 'SELECT' || Boolean(target && target.isContentEditable)) {
                 return;
             }
 
@@ -1273,7 +1281,9 @@
             } else if (e.key === 'Escape') {
                 selectedCells.clear();
                 updateVisualsOnly();
-            } else if (e.key.startsWith('Arrow')) {
+            } else if (typeof e.key === 'string' && e.key.startsWith('Arrow')) {
+                if (STATIONS.length === 0) return;
+
                 e.preventDefault();
                 if (!anchor) anchor = { r: 0, c: 0 };
 
@@ -1307,14 +1317,26 @@
         });
 
         function applyValue(val) {
+            if (activeView !== 'schedule') return;
             if (scheduleReadOnly) return;
             if (selectedCells.size === 0) return;
 
+            let changed = false;
             selectedCells.forEach(coord => {
                 const [r, c] = coord.split('|').map(Number);
-                scheduleData[STATIONS[r]][c] = val;
+                if (!Number.isInteger(r) || !Number.isInteger(c)) return;
+                if (r < 0 || r >= STATIONS.length) return;
+                const station = STATIONS[r];
+                const row = station !== undefined ? scheduleData[station] : null;
+                if (!Array.isArray(row) || c < 0 || c >= row.length) return;
+                if (row[c] !== val) {
+                    row[c] = val;
+                    changed = true;
+                }
             });
-            renderGrid();
+            if (changed) {
+                renderGrid();
+            }
         }
 
         async function saveSchedule() {

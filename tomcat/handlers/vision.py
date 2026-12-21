@@ -409,6 +409,20 @@ async def handle_cv_identify(intent: 'Intent', ctx: Dict[str, Any]) -> None:
             description="\n".join(lines) if lines else "_no cat detected_",
             color=0x2F3136,
         )
+        if getattr(run.out, "appearance_descriptions", None):
+            cue_lines = [
+                f"Cat {int(row['index'])}: {row['description']}"
+                for row in run.out.appearance_descriptions
+                if row.get("description")
+            ]
+            if cue_lines:
+                embed.add_field(
+                    name="Experimental appearance cues (not an ID explanation)",
+                    value="\n".join(cue_lines)[:1024],
+                    inline=False,
+                )
+                if not run.out.results:
+                    embed.description = "_No known-cat match returned._"
         if run.out.results:
             embed.set_footer(text="Was I right? React ✅/❌. React ❓ to see top 5 guesses.")
         embed.set_image(url="attachment://identified.jpg")

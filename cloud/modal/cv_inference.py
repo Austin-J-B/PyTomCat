@@ -21,6 +21,7 @@ from __future__ import annotations
 import contextlib
 import io
 import threading
+import hashlib
 import warnings
 from pathlib import Path
 from typing import List, Tuple
@@ -32,6 +33,14 @@ WEIGHTS_DIR = "/opt/weights"
 YOLO_PATH = f"{WEIGHTS_DIR}/yolo12s.pt"
 ENCODER_PATH = f"{WEIGHTS_DIR}/dinov3_encoder.pth"
 SAM_PATH = f"{WEIGHTS_DIR}/sam2_s.pt"
+
+
+def _sha256_file(path: str) -> str:
+    digest = hashlib.sha256()
+    with open(path, "rb") as stream:
+        for block in iter(lambda: stream.read(1024 * 1024), b""):
+            digest.update(block)
+    return digest.hexdigest()
 
 
 # Local weight resolution only runs when this module is imported on the deploy
@@ -125,13 +134,22 @@ def _build_encoder():
             )
 
         def forward(self, x):
+            feat = self.forward_backbone_features(x)
+            emb = self.head(feat)
+            return torch.nn.functional.normalize(emb.float(), p=2, dim=1)
+
+        def forward_backbone_features(self, x):
+            """Return the pooled 1024-D feature before the identity head."""
             with warnings.catch_warnings():
                 warnings.filterwarnings(
                     "ignore", message=".*Torch was not compiled with flash attention.*"
                 )
-                feat = self.backbone(x)
+                return self.backbone(x)
+
+        def forward_with_backbone_features(self, x):
+            feat = self.forward_backbone_features(x)
             emb = self.head(feat)
-            return torch.nn.functional.normalize(emb.float(), p=2, dim=1)
+            return torch.nn.functional.normalize(emb.float(), p=2, dim=1), feat
 
     return DINOv3Wrapper()
 
@@ -191,6 +209,9 @@ class CVInference:
         encoder.load_state_dict(state, strict=True)
         encoder.eval()
         self._encoder = encoder
+        # Compute from the actual checkpoint loaded by this worker; the host
+        # must not synthesize or trust caller-supplied revision/hash labels.
+        self._encoder_weight_sha256 = _sha256_file(ENCODER_PATH)
 
         # ImageNet normalization tensors (built once, snapshotted).
         from torchvision.transforms import Compose, Normalize, Resize, ToTensor
@@ -275,6 +296,7 @@ class CVInference:
         detect_imgsz: int = 640,
         pad_pct: float = 0.03,
         half: bool = True,
+        include_backbone_features: bool = False,
     ) -> dict:
         """Hot path: YOLO detect → crop → DINOv3 embed.
 
@@ -335,6 +357,7 @@ class CVInference:
         if not crops:
             return {"image_size": (img_w, img_h), "detections": []}
 
+        backbone_features = None
         batch_cpu = torch.stack([self._prep(c) for c in crops])
         autocast_ctx = (
             torch.autocast(device_type="cuda", dtype=torch.float16)
@@ -344,11 +367,33 @@ class CVInference:
         with self._get_gpu_lock(), torch.inference_mode():
             batch = batch_cpu.to(self._device)
             with autocast_ctx:
-                embs = self._encoder(batch).detach().cpu().tolist()
-        for rec, emb in zip(det_records, embs):
+                if include_backbone_features:
+                    try:
+                        emb_tensor, feature_tensor = self._encoder.forward_with_backbone_features(batch)
+                        backbone_features = feature_tensor.detach().cpu().tolist()
+                    except Exception:
+                        # Keep the existing identity result if optional feature
+                        # extraction is unavailable for this worker revision.
+                        emb_tensor = self._encoder(batch)
+                else:
+                    emb_tensor = self._encoder(batch)
+                embs = emb_tensor.detach().cpu().tolist()
+        for index, (rec, emb) in enumerate(zip(det_records, embs)):
             rec["embedding"] = emb
+            if backbone_features is not None:
+                rec["backbone_features"] = backbone_features[index]
 
-        return {"image_size": (img_w, img_h), "detections": det_records}
+        out = {"image_size": (img_w, img_h), "detections": det_records}
+        if include_backbone_features and backbone_features is not None:
+            out["feature_contract"] = {
+                "encoder_revision": "R6",
+                "weight_sha256": self._encoder_weight_sha256,
+                "feature_space": "backbone_output",
+                "feature_stage": "final_backbone_pooled_before_identity_projection",
+                "input_region": "whole_cat",
+                "preprocessing": "source photo EXIF-transposed RGB max-edge-limited by CV_MAX_IMAGE_DIM (default 5000) then JPEG quality92 transport, worker decode, padded detector crop, square448 ImageNet normalization",
+            }
+        return out
 
     @modal.method()
     def embed_crops(

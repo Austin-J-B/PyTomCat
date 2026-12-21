@@ -34,6 +34,8 @@ Messages go through a rule-based intent router with aliases, fuzzy matching, and
 
 Use `tom show me sn12345` to retrieve a specific photo. Its reply includes a **photo origin** link to the original Discord message, the date it was posted, and any labeled cats when that metadata is available.
 
+An offline [CCC language-model research project](projects/ccc-language-model/) is exploring lightweight, domain-specific language understanding. Training data and research checkpoints stay local.
+
 ```mermaid
 flowchart LR
     D[Discord messages and reactions] --> R[Intent router]

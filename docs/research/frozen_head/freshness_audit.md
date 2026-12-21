@@ -1,0 +1,9 @@
+# Frozen-head freshness and provenance audit
+
+Audited 2026-10-23. The original training report records the SHA-256 of `cache/trait_poc/anatomical_review/production_CatDatabase.csv` (`043e1c3b…e262`). The expanded report used `cache/trait_poc/production_CatDatabase.csv` (`f5d024a5…7a4d`), as confirmed by the recorded training invocation. That file is byte-identical to `cache/trait_poc/CatDatabase.csv`. The raw file hashes differ, but a field-by-field comparison of all 176 profile rows found no differences in `Physical Description` values. The expanded run therefore used a different CSV snapshot/file content, but not different physical descriptions.
+
+The later tail-study snapshot has SHA-256 `7149dfa3…2900`; prior research notes say its changes from the preceding source were sightings/count fields for Faye and Boots. This source should be kept separate from both model-training snapshots to preserve reproducibility.
+
+The authoritative production-host SSH audit completed at `2026-10-23T05:19:20.711389Z`. The active Modal backend reported R6 with CUDA available. The active R6 gallery SHA-256 is `afc61112…9ec8a`; current CatDatabase SHA-256 is `043e1c3b…e262`, with physical descriptions matching the expanded run's older `f5d024a5…7a4d` snapshot. Fresh photo metadata (`cache/trait_poc/freshness_20261023/production_photos.csv`) is 4,759,640 bytes with 13,834 rows through `2026-10-23T02:48:28.623000Z`. All 51 selected source names and boxes were unchanged. Fresh production embeddings for those 51 sources were saved to `cache/trait_poc/freshness_20261023/embeddings.npz` (SHA-256 `5aed7f7d…fecb8`), with minimum local-to-production cosine `0.9999999999999998` and the same source manifest SHA-256 `f7ddf0a4…36f8`.
+
+See [freshness_audit.json](freshness_audit.json) for full paths and hashes.

@@ -371,6 +371,27 @@ class Settings:
     #CV backend selection: 'local' runs models in-process; 'modal' routes the
     #GPU forward passes to a remote Modal function (Phase 2 of cloud migration).
     cv_backend: str = os.getenv("CV_BACKEND", "local").strip().lower()
+    #Experimental appearance descriptions are research-only and opt-in. The
+    #default identify flow returns exactly its existing candidate output.
+    cv_research_appearance_descriptions: bool = _get_env_bool(
+        "CV_RESEARCH_APPEARANCE_DESCRIPTIONS", False
+    )
+    cv_research_appearance_head: str = os.getenv(
+        "CV_RESEARCH_APPEARANCE_HEAD",
+        "docs/research/frozen_head/automatic_descriptions/transfer_head.npz",
+    )
+    cv_research_appearance_policy: str = os.getenv(
+        "CV_RESEARCH_APPEARANCE_POLICY",
+        "docs/research/frozen_head/automatic_descriptions/trait_policy.json",
+    )
+    cv_research_assessability_gate: str = os.getenv(
+        "CV_RESEARCH_ASSESSABILITY_GATE",
+        "docs/research/frozen_head/automatic_descriptions/assessability_gate.npz",
+    )
+    cv_research_assessability_policy: str = os.getenv(
+        "CV_RESEARCH_ASSESSABILITY_POLICY",
+        "docs/research/frozen_head/automatic_descriptions/assessability_policy.json",
+    )
 
     #Temp folder for downloads (repo-local, not hidden OS temp)
     cv_temp_dir: str = os.getenv("CV_TEMP_DIR", "./temp_images")

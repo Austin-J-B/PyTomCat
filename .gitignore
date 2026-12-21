@@ -108,3 +108,16 @@ R4_5_cat_DINOv3(notebook).ipynb
 
 /.claude/worktrees/interesting-germain
 backups/
+
+# Private research inputs, generated outputs and local working notes
+/docs/research/**/*.csv
+/docs/research/**/*.json
+/docs/research/**/*.npz
+/docs/research/**/*.jpg
+/docs/research/**/*.png
+/docs/research/visual_labels/annotations.txt
+/docs/research/tomcat_lm_*.md
+/docs/research/tomcat_judge_followup.md
+/docs/research/nerman_plan.md
+/docs/research/judge_plan.md
+/weights/R6_cat_DINOv3_gallery.pt

@@ -3542,7 +3542,9 @@ def _sam_refine_boxes_batch(
     List[Dict[str, Any]],
 ]:
     """Use SAM to refine detector boxes while keeping outputs inside guard rails."""
-    from .backend import get_backend
+    from .backend import get_backend, ModalBackend
+
+    sam_max_dim = int(getattr(settings, "cv_sam_max_dim", 1024) or 0)
 
     det_boxes = [
         [float(v) for v in (detector_boxes[i] if detector_boxes and i < len(detector_boxes) else prompt_boxes[i])]
@@ -3603,6 +3605,13 @@ def _sam_refine_boxes_batch(
 
         crop_h = int(getattr(crop, "shape", [0, 0])[0] or 0)
         crop_w = int(getattr(crop, "shape", [0, 0])[1] or 0)
+        # The batch RPC slices full-resolution crops. Preserve the configured
+        # per-crop bound and inverse coordinate transform for oversized inputs.
+        if isinstance(backend, ModalBackend) and 0 < sam_max_dim < max(crop_w, crop_h):
+            per_box_results[i] = _sam_refine_one_box(
+                img_array, prompt_box, detector_box=detector_box, guard_box=guard_box,
+            )
+            continue
         rel_prompt = _clip_box_xyxy(
             (
                 float(prompt_box[0]) - float(gx1),

@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import contextlib
 import io
+import threading
 import warnings
 from pathlib import Path
 from typing import List
@@ -146,6 +147,7 @@ def _build_encoder():
     timeout=180,
     max_containers=2,  # cap fan-out; bot is low-concurrency
 )
+@modal.concurrent(max_inputs=4, target_inputs=2)
 class CVInference:
     # Per the Modal memory-snapshot pattern: load models to CPU during the
     # snap=True enter (gets snapshotted), then move to GPU after restore.
@@ -206,6 +208,7 @@ class CVInference:
     def move_to_gpu(self):
         import torch
 
+        self._gpu_lock = threading.Lock()
         self._device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
         self._encoder = self._encoder.to(self._device).eval()
         try:
@@ -216,6 +219,13 @@ class CVInference:
             self._sam.model.to(self._device)
         except Exception:
             pass
+
+    def _get_gpu_lock(self) -> threading.Lock:
+        lock = getattr(self, "_gpu_lock", None)
+        if lock is None:
+            lock = threading.Lock()
+            self._gpu_lock = lock
+        return lock
 
     @modal.method()
     def detect_only(
@@ -233,15 +243,20 @@ class CVInference:
         img = Image.open(io.BytesIO(image_bytes)).convert("RGB")
         img_w, img_h = img.size
         use_half = bool(half and self._device.type == "cuda")
-        with torch.inference_mode():
+        with self._get_gpu_lock(), torch.inference_mode():
             results = self._yolo.predict(
                 img, conf=conf, imgsz=detect_imgsz, verbose=False, half=use_half
             )
+            raw_detections = [
+                (
+                    r.boxes.xyxy.detach().cpu().numpy(),
+                    r.boxes.conf.detach().cpu().numpy(),
+                )
+                for r in results
+            ]
 
         detections = []
-        for r in results:
-            boxes = r.boxes.xyxy.detach().cpu().numpy()
-            confs = r.boxes.conf.detach().cpu().numpy()
+        for boxes, confs in raw_detections:
             for b, c in zip(boxes, confs):
                 detections.append(
                     {
@@ -284,16 +299,21 @@ class CVInference:
         img_w, img_h = img.size
 
         use_half = bool(half and self._device.type == "cuda")
-        with torch.inference_mode():
+        with self._get_gpu_lock(), torch.inference_mode():
             results = self._yolo.predict(
                 img, conf=conf, imgsz=detect_imgsz, verbose=False, half=use_half
             )
+            raw_detections = [
+                (
+                    r.boxes.xyxy.detach().cpu().numpy(),
+                    r.boxes.conf.detach().cpu().numpy(),
+                )
+                for r in results
+            ]
 
         det_records = []
         crops = []
-        for r in results:
-            boxes = r.boxes.xyxy.detach().cpu().numpy()
-            confs = r.boxes.conf.detach().cpu().numpy()
+        for boxes, confs in raw_detections:
             for b, c in zip(boxes, confs):
                 x1, y1, x2, y2 = float(b[0]), float(b[1]), float(b[2]), float(b[3])
                 cw, ch = x2 - x1, y2 - y1
@@ -315,13 +335,14 @@ class CVInference:
         if not crops:
             return {"image_size": (img_w, img_h), "detections": []}
 
-        batch = torch.stack([self._prep(c) for c in crops]).to(self._device)
+        batch_cpu = torch.stack([self._prep(c) for c in crops])
         autocast_ctx = (
             torch.autocast(device_type="cuda", dtype=torch.float16)
             if use_half
             else contextlib.nullcontext()
         )
-        with torch.inference_mode():
+        with self._get_gpu_lock(), torch.inference_mode():
+            batch = batch_cpu.to(self._device)
             with autocast_ctx:
                 embs = self._encoder(batch).detach().cpu().tolist()
         for rec, emb in zip(det_records, embs):
@@ -343,14 +364,15 @@ class CVInference:
         if not crops_bytes:
             return []
         imgs = [Image.open(io.BytesIO(b)).convert("RGB") for b in crops_bytes]
-        batch = torch.stack([self._prep(im) for im in imgs]).to(self._device)
+        batch_cpu = torch.stack([self._prep(im) for im in imgs])
         use_half = bool(half and self._device.type == "cuda")
         autocast_ctx = (
             torch.autocast(device_type="cuda", dtype=torch.float16)
             if use_half
             else contextlib.nullcontext()
         )
-        with torch.inference_mode():
+        with self._get_gpu_lock(), torch.inference_mode():
+            batch = batch_cpu.to(self._device)
             with autocast_ctx:
                 embs = self._encoder(batch).detach().cpu().tolist()
         return embs
@@ -374,23 +396,26 @@ class CVInference:
 
         img = Image.open(io.BytesIO(crop_bytes)).convert("RGB")
 
-        with torch.inference_mode():
-            results = self._sam(
-                img,
-                bboxes=[list(prompt_box)],
-                verbose=False,
-                half=bool(half and self._device.type == "cuda"),
-            )
+        with self._get_gpu_lock():
+            with torch.inference_mode():
+                results = self._sam(
+                    img,
+                    bboxes=[list(prompt_box)],
+                    verbose=False,
+                    half=bool(half and self._device.type == "cuda"),
+                )
+            mask_arrays = []
+            for r in results:
+                masks = getattr(r, "masks", None)
+                if masks is None:
+                    continue
+                data = getattr(masks, "data", None)
+                if data is None:
+                    continue
+                mask_arrays.append(data.detach().cpu().numpy())
 
         out: List[bytes] = []
-        for r in results:
-            masks = getattr(r, "masks", None)
-            if masks is None:
-                continue
-            data = getattr(masks, "data", None)
-            if data is None:
-                continue
-            arr = data.detach().cpu().numpy()
+        for arr in mask_arrays:
             for i in range(arr.shape[0]):
                 m = (arr[i] > 0.5).astype("uint8") * 255
                 pil = Image.fromarray(m, mode="L")

@@ -138,6 +138,15 @@ async def _run_labeler_executor(
     return await loop.run_in_executor(executor, context.run, invoke)
 
 
+async def _notify_modal_activity_safe() -> None:
+    """Bump the Modal keep-warm window. No-op on local backend / keep-warm off."""
+    try:
+        from ..vision.backend import notify_modal_activity
+        await notify_modal_activity()
+    except Exception as e:
+        log_action("modal_keep_warm_notify_error", f"err={type(e).__name__}", str(e))
+
+
 async def _run_labeler_cv(
     fn: Any,
     *args: Any,
@@ -145,6 +154,7 @@ async def _run_labeler_cv(
     **kwargs: Any,
 ) -> Any:
     """Run model inference on the bounded labeler CV executor."""
+    await _notify_modal_activity_safe()
     if timeout_sec is None:
         return await _run_labeler_executor(_LABELER_CV_EXECUTOR, "cv", fn, *args, **kwargs)
 

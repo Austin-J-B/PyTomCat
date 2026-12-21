@@ -204,6 +204,10 @@ _CROP_NUM_PATTERN = re.compile(
 _RERANK_ENABLED = str(os.getenv("LABELER_RERANK_ENABLED", "1")).strip().lower() in {"1", "true", "yes", "on"}
 _RERANK_TOP_N = max(1, int(os.getenv("LABELER_RERANK_TOP_N", "15") or "15"))
 _RERANK_HFLIP = str(os.getenv("LABELER_RERANK_HFLIP", "0")).strip().lower() in {"1", "true", "yes", "on"}
+_RERANK_EMBED_BATCH_SIZE = max(
+    1,
+    int(os.getenv("LABELER_RERANK_EMBED_BATCH_SIZE", "48") or "48"),
+)
 _LABELER_REF_SEARCH_POOL = max(5, int(os.getenv("LABELER_REF_SEARCH_POOL", "250") or "250"))
 _DEFAULT_LABELER_REF_BUILD_WORKERS = max(4, min(32, int(os.cpu_count() or 8)))
 _LABELER_REF_BUILD_WORKERS = max(
@@ -504,6 +508,7 @@ def _rank_unique_candidates_for_similarity(
     *,
     crop: Optional[Image.Image] = None,
     rerank: bool = True,
+    rerank_embs: Optional[np.ndarray] = None,
     gallery: Optional[_GallerySnapshot] = None,
 ) -> List[Tuple[str, float, float]]:
     """Return one scored row per cat, optionally reranked, sorted best-first."""
@@ -548,9 +553,19 @@ def _rank_unique_candidates_for_similarity(
             rows.append((cat_name, base_conf, base_conf))
             seen.add(cat_name)
 
-    if bool(rerank) and bool(_RERANK_ENABLED) and crop is not None and rows:
+    if bool(rerank) and bool(_RERANK_ENABLED) and rows and (rerank_embs is not None or crop is not None):
         rerank_pool = [name for name, _, _ in rows[: min(len(rows), int(_RERANK_TOP_N))]]
-        reranked = _rerank_scores_for_crop(crop, rerank_pool, gallery=snap)
+        if rerank_embs is not None:
+            base_scores = {name: base_conf for name, _, base_conf in rows}
+            reranked = _rerank_scores_from_embeddings(
+                rerank_embs,
+                rerank_pool,
+                base_scores=base_scores,
+                gallery=snap,
+            )
+        else:
+            assert crop is not None
+            reranked = _rerank_scores_for_crop(crop, rerank_pool, gallery=snap)
         if reranked:
             updated: List[Tuple[str, float, float]] = []
             for name, _, base_conf in rows:
@@ -1043,15 +1058,22 @@ def _prep_tensor(pil: Image.Image) -> "Tensor":
     return tfm(pil)
 
 
-def _rerank_variant_crops(crop: Image.Image) -> List[Image.Image]:
+def _rerank_variant_crops(
+    crop: Image.Image,
+    *,
+    include_base: bool = True,
+) -> List[Image.Image]:
     """Build rotation + optional mirror variants of a crop as PIL images.
 
     Returning PIL (not tensors) lets the backend own preprocessing — required
     so ModalBackend can ship JPEG bytes rather than raw normalized tensors.
+    When ``include_base`` is False, the unmirrored 0-degree crop is omitted so
+    callers that already embedded the base crop do not encode and send it twice.
     """
     variants: List[Image.Image] = []
     for angle in _RERANK_ANGLES:
-        if abs(float(angle)) < 1e-6:
+        is_zero = abs(float(angle)) < 1e-6
+        if is_zero:
             rotated = crop
         else:
             try:
@@ -1063,10 +1085,74 @@ def _rerank_variant_crops(crop: Image.Image) -> List[Image.Image]:
                 )
             except Exception:
                 rotated = crop.rotate(float(angle), expand=False)
-        variants.append(rotated)
+        if include_base or not is_zero:
+            variants.append(rotated)
         if _RERANK_HFLIP:
             variants.append(ImageOps.mirror(rotated))
     return variants
+
+
+def _embed_crops_batched(
+    crops: List[Image.Image],
+    *,
+    batch_size: Optional[int] = None,
+) -> np.ndarray:
+    """Embed PIL crops in one backend RPC, chunking only above the GPU batch cap."""
+    from .backend import get_backend
+
+    if not crops:
+        return np.zeros((0, 512), dtype=np.float32)
+
+    backend = get_backend()
+    limit = max(1, int(batch_size if batch_size is not None else _RERANK_EMBED_BATCH_SIZE))
+    if len(crops) <= limit:
+        return _as_embeddings(backend.embed_crops(crops))
+
+    out: List[np.ndarray] = []
+    for i in range(0, len(crops), limit):
+        chunk = crops[i:i + limit]
+        try:
+            out.append(_as_embeddings(backend.embed_crops(chunk)))
+        except RuntimeError as e:
+            if "out of memory" not in str(e).lower():
+                raise
+            _empty_cuda_cache()
+            for c in chunk:
+                out.append(_as_embeddings(backend.embed_crops([c])))
+    return np.concatenate(out, axis=0) if out else np.zeros((0, 512), dtype=np.float32)
+
+
+def _rerank_scores_from_embeddings(
+    rerank_embs: np.ndarray,
+    candidate_names: List[str],
+    base_scores: Optional[dict[str, float]] = None,
+    *,
+    gallery: Optional[_GallerySnapshot] = None,
+) -> dict[str, float]:
+    """Return max similarity per candidate cat across base_conf and precomputed variant embeddings."""
+    if not candidate_names:
+        return {}
+    snap = gallery if gallery is not None else _current_gallery_snapshot()
+    if snap.emb is None:
+        return {}
+
+    q = _as_embeddings(rerank_embs)
+    has_variants = q.ndim == 2 and q.shape[0] > 0
+
+    out: dict[str, float] = {}
+    for name in candidate_names:
+        best: Optional[float] = None
+        if base_scores is not None and name in base_scores:
+            best = float(base_scores[name])
+        if has_variants:
+            idxs = snap.cat_indices.get(name)
+            if idxs is not None and idxs.size > 0:
+                sim = q @ snap.emb[idxs].T
+                variant_max = float(sim.max())
+                best = variant_max if best is None else max(best, variant_max)
+        if best is not None:
+            out[name] = best
+    return out
 
 
 def _rerank_scores_for_crop(
@@ -1657,18 +1743,53 @@ def identify(image_bytes: bytes) -> IdentifyResult:
         query_embs = _as_embeddings(emb_list)
         similarities = query_embs @ gallery.emb.T
 
-        # Rerank now goes through backend.embed_crops which works on both
-        # LocalBackend and ModalBackend (Phase 3a). On Modal it costs one
-        # extra round-trip per detected cat — acceptable for the quality gain.
-        candidate_rows_by_crop = [
-            _rank_unique_candidates_for_similarity(
-                similarities[i],
-                crop=tile_crops[i] if i < len(tile_crops) else None,
-                rerank=True,
-                gallery=gallery,
-            )
-            for i in range(len(detections))
-        ]
+        # Batch all non-zero (and mirrored, if enabled) rerank variants across
+        # detections into at most one embed_crops RPC instead of N sequential calls.
+        variant_crops: List[Image.Image] = []
+        variant_slices: List[Tuple[int, int]] = []
+        try:
+            if bool(_RERANK_ENABLED):
+                for crop in tile_crops:
+                    variants = _rerank_variant_crops(crop, include_base=False)
+                    start = len(variant_crops)
+                    variant_crops.extend(variants)
+                    variant_slices.append((start, len(variant_crops)))
+                emb_dim = int(query_embs.shape[1]) if query_embs.ndim == 2 else 512
+                all_variant_embs = (
+                    _embed_crops_batched(variant_crops)
+                    if variant_crops
+                    else np.zeros((0, emb_dim), dtype=np.float32)
+                )
+            else:
+                all_variant_embs = None
+
+            candidate_rows_by_crop = [
+                _rank_unique_candidates_for_similarity(
+                    similarities[i],
+                    crop=None,
+                    rerank=True,
+                    rerank_embs=(
+                        all_variant_embs[variant_slices[i][0]:variant_slices[i][1]]
+                        if all_variant_embs is not None and i < len(variant_slices)
+                        else None
+                    ),
+                    gallery=gallery,
+                )
+                for i in range(len(detections))
+            ]
+        finally:
+            for crop in variant_crops:
+                try:
+                    crop.close()
+                except Exception:
+                    pass
+            variant_crops.clear()
+            for crop in tile_crops:
+                try:
+                    crop.close()
+                except Exception:
+                    pass
+            tile_crops.clear()
         candidate_rows_by_crop = _apply_identify_station_prior(candidate_rows_by_crop)
         assigned_names = _assign_unique_cat_names(candidate_rows_by_crop)
 
@@ -1898,10 +2019,22 @@ def identify_boxes(
     if not tile_crops:
         return IdentifyResult(boxed_jpeg=b"", results=[])
 
+    extra_variants: List[Image.Image] = []
     try:
         embed_t0 = time.perf_counter()
-        from .backend import get_backend
-        query_embs = _as_embeddings(get_backend().embed_crops(tile_crops))
+        do_rerank = bool(rerank) and bool(_RERANK_ENABLED)
+        all_crops: List[Image.Image] = list(tile_crops)
+        variant_slices: List[Tuple[int, int]] = []
+        if do_rerank:
+            for crop in tile_crops:
+                variants = _rerank_variant_crops(crop, include_base=False)
+                start = len(all_crops)
+                all_crops.extend(variants)
+                extra_variants.extend(variants)
+                variant_slices.append((start, len(all_crops)))
+
+        all_embs = _embed_crops_batched(all_crops)
+        query_embs = all_embs[:len(tile_crops)]
         #The scoring is numpy on the CPU, so there is no device to come back from.
         #This used to matmul on the GPU and then copy the result down, because each
         #.item() in the ranking loop below blocked on pending GPU work.
@@ -1912,8 +2045,13 @@ def identify_boxes(
         candidate_rows_by_crop = [
             _rank_unique_candidates_for_similarity(
                 similarities_cpu[i],
-                crop=tile_crops[i] if i < len(tile_crops) else None,
-                rerank=bool(rerank),
+                crop=None,
+                rerank=do_rerank,
+                rerank_embs=(
+                    all_embs[variant_slices[i][0]:variant_slices[i][1]]
+                    if do_rerank and i < len(variant_slices)
+                    else None
+                ),
                 gallery=gallery,
             )
             for i in range(similarities_cpu.shape[0])
@@ -1925,6 +2063,12 @@ def identify_boxes(
         )
         rank_ms = (time.perf_counter() - rank_t0) * 1000.0
     finally:
+        for crop in extra_variants:
+            try:
+                crop.close()
+            except Exception:
+                pass
+        extra_variants.clear()
         for crop in tile_crops:
             try:
                 crop.close()

@@ -47,6 +47,7 @@ _LABELER_ALLOWED_ORIGINS = {
     for origin in os.getenv("UI_ALLOWED_ORIGINS", "http://localhost:8080").split(",")
     if origin.strip()
 }
+_LABELER_CORS_MAX_AGE_SECONDS = max(0, int(os.getenv("UI_CORS_MAX_AGE_SECONDS", "7200") or "7200"))
 _SAVE_BATCH_MAX = max(1, int(os.getenv("LABELER_SAVE_BATCH_MAX", "500") or "500"))
 
 #Column indices in local photo metadata rows (0-indexed)
@@ -68,10 +69,6 @@ _IDENTIFY_CONCURRENCY = max(1, int(os.getenv("LABELER_IDENTIFY_CONCURRENCY", "2"
 _IDENTIFY_TIMEOUT_SEC = float(os.getenv("LABELER_IDENTIFY_TIMEOUT_SEC", "60") or "60")
 _IDENTIFY_PREFETCH_TIMEOUT_SEC = float(os.getenv("LABELER_IDENTIFY_PREFETCH_TIMEOUT_SEC", "20") or "20")
 _IDENTIFY_PREFETCH_MAX_BOXES = max(1, int(os.getenv("LABELER_IDENTIFY_PREFETCH_MAX_BOXES", "12") or "12"))
-_IDENTIFY_PREFETCH_REFS_PER_CANDIDATE = max(
-    1,
-    int(os.getenv("LABELER_IDENTIFY_PREFETCH_REFS_PER_CANDIDATE", "5") or "5"),
-)
 _MANUAL_CONCURRENCY = max(1, int(os.getenv("LABELER_MANUAL_CONCURRENCY", "1") or "1"))
 _MANUAL_TIMEOUT_SEC = float(os.getenv("LABELER_MANUAL_TIMEOUT_SEC", "60") or "60")
 _DETECT_CONCURRENCY = max(1, int(os.getenv("LABELER_DETECT_CONCURRENCY", "2") or "2"))
@@ -843,6 +840,7 @@ def _labeler_runtime_snapshot() -> Dict[str, Any]:
         "claims": _claim_snapshot(),
         "inflight": {
             "identify_singleflight": int(len(_identify_inflight)),
+            "manual_singleflight": int(len(_manual_inflight)),
             "quality_eval": int(len(_classify_quality_inflight)),
             "auto_reject_quality": int(len(_auto_reject_quality_inflight)),
             "quality_scan": int(len(_classify_quality_scan_inflight)),
@@ -967,6 +965,8 @@ _identify_result_cache: Dict[str, Tuple[float, Dict[str, Any]]] = {}
 _manual_result_cache: Dict[str, Tuple[float, Dict[str, Any]]] = {}
 _identify_inflight_lock = asyncio.Lock()
 _identify_inflight: Dict[str, asyncio.Future] = {}
+_manual_inflight_lock = asyncio.Lock()
+_manual_inflight: Dict[str, asyncio.Future] = {}
 _classify_quality_inflight_lock = asyncio.Lock()
 _classify_quality_inflight: Dict[int, asyncio.Future] = {}
 _classify_quality_cache: Dict[int, Tuple[float, bool, int, int, float]] = {}
@@ -1151,6 +1151,8 @@ _FLAG_INCORRECT_QUEUE_RETRY_DELAY_SEC = max(
 )
 _PROFILE_REFRESH_MIN_SEC = max(60, int(os.getenv("LABELER_PROFILE_REFRESH_MIN_SEC", "300") or "300"))
 _profile_refresh_mono: float = 0.0
+_profile_refresh_lock = threading.Lock()
+_profile_refresh_in_flight: bool = False
 _UI_DIAG_VERBOSE = str(
     os.getenv("LABELER_UI_DIAG_VERBOSE", "0")
 ).strip().lower() in {"1", "true", "yes", "on"}
@@ -1251,6 +1253,8 @@ _QUEUE_LOCAL_FILTER_LOG_COOLDOWN_SEC = max(
 _queue_local_filter_next_log_mono: Dict[str, float] = {}
 _photo_item_context_cache: Dict[int, Dict[str, Any]] = {}
 _photo_item_context_cache_built_mono: float = 0.0
+_photo_item_context_cache_sig: Optional[Tuple[str, int, int]] = None
+_photo_item_context_cache_write_gen: int = -1
 _photo_item_context_cache_lock = asyncio.Lock()
 _discord_member_display_cache: Dict[Tuple[int, int], Tuple[float, str]] = {}
 _discord_user_display_cache: Dict[int, Tuple[float, str]] = {}
@@ -2010,19 +2014,28 @@ def _build_photo_item_context_cache_sync() -> Dict[int, Dict[str, Any]]:
     return out
 
 
+def _photo_item_context_csv_state_sync() -> Tuple[Optional[Tuple[str, int, int]], int]:
+    """Return the metadata CSV (path, mtime_ns, size) signature and local write generation."""
+    sig = local_photos.metadata_csv_signature()
+    write_gen = int(getattr(local_photos, "_METADATA_WRITE_GENERATION", 0) or 0)
+    return sig, write_gen
+
+
 async def _get_photo_item_context_cache_async(
     *,
     force: bool = False,
     serials: Optional[List[int]] = None,
 ) -> Dict[int, Dict[str, Any]]:
     global _photo_item_context_cache, _photo_item_context_cache_built_mono
+    global _photo_item_context_cache_sig, _photo_item_context_cache_write_gen
     now_mono = time.monotonic()
     clean_serials = [
         int(sn)
         for sn in list(serials or [])
         if isinstance(sn, int) and int(sn) > 0
     ]
-    needs_refresh = bool(force) or not _photo_item_context_cache
+    has_built = float(_photo_item_context_cache_built_mono or 0.0) > 0.0
+    needs_refresh = bool(force) or not has_built
     if not needs_refresh:
         age_sec = now_mono - float(_photo_item_context_cache_built_mono or 0.0)
         needs_refresh = age_sec >= float(_PHOTO_ITEM_CONTEXT_CACHE_TTL_SEC)
@@ -2032,16 +2045,36 @@ async def _get_photo_item_context_cache_async(
         return _photo_item_context_cache
     async with _photo_item_context_cache_lock:
         now_mono = time.monotonic()
-        needs_refresh = bool(force) or not _photo_item_context_cache
+        has_built = float(_photo_item_context_cache_built_mono or 0.0) > 0.0
+        needs_refresh = bool(force) or not has_built
         if not needs_refresh:
             age_sec = now_mono - float(_photo_item_context_cache_built_mono or 0.0)
             needs_refresh = age_sec >= float(_PHOTO_ITEM_CONTEXT_CACHE_TTL_SEC)
         if not needs_refresh and clean_serials:
             needs_refresh = any(int(sn) not in _photo_item_context_cache for sn in clean_serials)
         if needs_refresh:
+            current_sig, current_write_gen = await asyncio.to_thread(_photo_item_context_csv_state_sync)
+            if (
+                has_built
+                and current_sig is not None
+                and _photo_item_context_cache_sig is not None
+                and current_sig == _photo_item_context_cache_sig
+                and current_write_gen == _photo_item_context_cache_write_gen
+            ):
+                _photo_item_context_cache_built_mono = time.monotonic()
+                return _photo_item_context_cache
             _photo_item_context_cache = await asyncio.to_thread(_build_photo_item_context_cache_sync)
+            _photo_item_context_cache_sig = current_sig
+            _photo_item_context_cache_write_gen = current_write_gen
             _photo_item_context_cache_built_mono = time.monotonic()
     return _photo_item_context_cache
+
+
+async def _lookup_photo_url_for_serial_async(serial: int) -> str:
+    """Resolve a photo's Discord URL by serial in O(1) from the cached item context map."""
+    raw_context_cache = await _get_photo_item_context_cache_async(serials=[int(serial)])
+    entry = raw_context_cache.get(int(serial)) or {}
+    return str(entry.get("url") or "").strip()
 
 
 async def _ensure_labeler_bot_ready() -> Any:
@@ -2257,6 +2290,7 @@ async def _warm_item_context_cache_for_items(
     items: List[Dict[str, Any]],
     *,
     force_raw: bool = False,
+    raw_context_cache: Optional[Dict[int, Dict[str, Any]]] = None,
 ) -> None:
     serials: List[int] = []
     seen_serials: Set[int] = set()
@@ -2272,7 +2306,8 @@ async def _warm_item_context_cache_for_items(
     if not serials:
         return
 
-    raw_context_cache = await _get_photo_item_context_cache_async(force=force_raw, serials=serials)
+    if raw_context_cache is None:
+        raw_context_cache = await _get_photo_item_context_cache_async(force=force_raw, serials=serials)
     author_targets: List[Tuple[int, int]] = []
     channel_targets: List[int] = []
     seen_authors: Set[Tuple[int, int]] = set()
@@ -2355,9 +2390,9 @@ async def _get_resolved_item_context_payload(
     if allow_fetch:
         await _warm_item_context_cache_for_items(
             [{"serial": int(clean_serial)}],
-            force_raw=force_raw,
+            force_raw=False,
+            raw_context_cache=raw_context_cache,
         )
-        raw_context_cache = await _get_photo_item_context_cache_async(serials=[int(clean_serial)])
     return _build_item_context_payload_from_caches(
         int(clean_serial),
         raw_context_cache.get(int(clean_serial)),
@@ -2603,25 +2638,68 @@ def _load_profile_catalog() -> Tuple[Dict[str, Dict[str, Any]], List[Dict[str, A
         )
     except Exception:
         generation = (0, int(time.monotonic() // _PROFILE_CATALOG_GALLERY_TTL_SEC))
-    if _profile_catalog_cache is not None and _profile_catalog_cache[0] == generation:
-        return _profile_catalog_cache[1]
+    cached = _profile_catalog_cache
+    if cached is not None and cached[0] == generation:
+        return cached[1]
     built = _build_profile_catalog()
     _profile_catalog_cache = (generation, built)
     return built
 
 
 def _refresh_profile_cache_if_due() -> None:
-    """Pull the CatDatabase sheet again, at most once per refresh window."""
-    global _profile_refresh_mono
-    now_mono = time.monotonic()
-    if (now_mono - float(_profile_refresh_mono or 0.0)) < _PROFILE_REFRESH_MIN_SEC:
-        return
+    """Serve warm caches non-blockingly and schedule at most one background refresh per window."""
+    global _profile_refresh_mono, _profile_refresh_in_flight
     try:
         from ..services import profile_cache
-        profile_cache.refresh_sync()
     except Exception:
-        pass
-    _profile_refresh_mono = now_mono
+        return
+
+    # Hydrate from memory/disk snapshots without network I/O.
+    has_cached = False
+    try:
+        has_cached = bool(profile_cache.cached_actual_names())
+    except Exception:
+        has_cached = False
+
+    if not has_cached:
+        # Cold start: wait on singleflight refresh so first-time callers still receive profiles.
+        if not profile_cache._in_failure_cooldown():
+            try:
+                profile_cache.refresh_sync()
+            except Exception:
+                pass
+            with _profile_refresh_lock:
+                _profile_refresh_mono = time.monotonic()
+        return
+
+    now_mono = time.monotonic()
+    with _profile_refresh_lock:
+        if _profile_refresh_in_flight:
+            return
+        if _profile_refresh_mono > 0.0 and (now_mono - float(_profile_refresh_mono)) < _PROFILE_REFRESH_MIN_SEC:
+            return
+        _profile_refresh_in_flight = True
+        _profile_refresh_mono = now_mono
+
+    def _run_background_refresh() -> None:
+        global _profile_refresh_in_flight
+        try:
+            profile_cache.refresh_sync()
+        except Exception:
+            pass
+        finally:
+            with _profile_refresh_lock:
+                _profile_refresh_in_flight = False
+
+    try:
+        threading.Thread(
+            target=_run_background_refresh,
+            name="labeler-profile-refresh",
+            daemon=True,
+        ).start()
+    except Exception:
+        with _profile_refresh_lock:
+            _profile_refresh_in_flight = False
 
 
 def _build_profile_catalog() -> Tuple[Dict[str, Dict[str, Any]], List[Dict[str, Any]], Dict[str, Dict[str, Any]]]:
@@ -2630,7 +2708,7 @@ def _build_profile_catalog() -> Tuple[Dict[str, Dict[str, Any]], List[Dict[str, 
     by_key: Dict[str, Dict[str, Any]] = {}
     try:
         from ..services import profile_cache
-        full_names = profile_cache.all_actual_names()
+        full_names = profile_cache.cached_actual_names()
         for full in full_names:
             raw = str(full or "").strip()
             if not raw:
@@ -3020,6 +3098,7 @@ async def _ensure_manual_metadata_ref_cache(alias_lookup: Dict[str, Dict[str, An
     if (
         not force
         and _manual_metadata_ref_cache
+        and float(_manual_metadata_ref_built_mono) > 0.0
         and (now - float(_manual_metadata_ref_built_mono)) < _MANUAL_METADATA_REF_TTL_SEC
     ):
         return
@@ -3028,6 +3107,7 @@ async def _ensure_manual_metadata_ref_cache(alias_lookup: Dict[str, Dict[str, An
         if (
             not force
             and _manual_metadata_ref_cache
+            and float(_manual_metadata_ref_built_mono) > 0.0
             and (now2 - float(_manual_metadata_ref_built_mono)) < _MANUAL_METADATA_REF_TTL_SEC
         ):
             return
@@ -3042,6 +3122,7 @@ def _fallback_refs_for_cat(
     include_uncropped: bool = True,
     prefer_cached: bool = False,
     prefer_serial: Optional[int] = None,
+    local_serials_snapshot: Optional[Set[int]] = None,
 ) -> List[Dict[str, Any]]:
     entries = list(_manual_metadata_ref_cache.get(str(cat_key or ""), []) or [])
     if entries:
@@ -3072,6 +3153,8 @@ def _fallback_refs_for_cat(
             sn = ent.get("serial")
             if sn is None:
                 return False
+            if local_serials_snapshot is not None:
+                return int(sn) in local_serials_snapshot
             return local_photos.has_local_photo(int(sn), force_refresh=False)
 
         for ent in cropped:
@@ -3157,6 +3240,7 @@ def _supplement_candidate_refs_with_fallback(
     ref_keep_limit: int,
     seen_sc: Set[Tuple[int, int]],
     prefer_serial: Optional[int] = None,
+    local_serials_snapshot: Optional[Set[int]] = None,
 ) -> Tuple[List[Dict[str, Any]], int]:
     out = list(selected_refs or [])
     target = max(1, int(ref_target or 1))
@@ -3174,6 +3258,7 @@ def _supplement_candidate_refs_with_fallback(
         include_uncropped=False,
         prefer_cached=True,
         prefer_serial=prefer_serial,
+        local_serials_snapshot=local_serials_snapshot,
     )
     added = 0
     for ref in fallback_refs:
@@ -3817,6 +3902,7 @@ def _with_cors(resp: web.Response, request: web.Request) -> web.Response:
     resp.headers["Vary"] = "Origin"
     if allow_origin:
         resp.headers["Access-Control-Allow-Origin"] = allow_origin
+        resp.headers["Access-Control-Max-Age"] = str(_LABELER_CORS_MAX_AGE_SECONDS)
     if allow_origin and allow_origin != "*":
         resp.headers["Access-Control-Allow-Credentials"] = "true"
     return resp
@@ -3828,7 +3914,72 @@ def _internal_error_response(
     message: str = "Internal server error",
 ) -> web.Response:
     """Return a generic 500 without exposing exception details to the client."""
-    return _with_cors(web.Response(status=500, text=message), request)
+    resp = web.Response(status=500, text=message)
+    resp.headers["Cache-Control"] = "no-store"
+    return _with_cors(resp, request)
+
+
+def _media_etag(payload: bytes) -> str:
+    """Deterministic content-based strong ETag for labeler media payloads."""
+    return f'"{hashlib.sha256(payload).hexdigest()[:32]}"'
+
+
+def _if_none_match_has(request: web.Request, etag: str) -> bool:
+    """Whether the client already holds this exact media version."""
+    header = request.headers.get("If-None-Match", "")
+    if not header:
+        return False
+    if header.strip() == "*":
+        return True
+    return any(
+        candidate.strip().removeprefix("W/") == etag
+        for candidate in header.split(",")
+    )
+
+
+def _cached_media_response(
+    request: web.Request,
+    payload: bytes,
+    *,
+    content_type: str,
+    cache_control: str,
+    extra_headers: Optional[Dict[str, str]] = None,
+) -> web.Response:
+    """Build a privately cacheable 200 or conditional 304 media response."""
+    etag = _media_etag(payload)
+    if _if_none_match_has(request, etag):
+        resp = web.Response(status=304)
+    else:
+        resp = web.Response(body=payload, content_type=content_type)
+    resp.headers["ETag"] = etag
+    resp.headers["Cache-Control"] = cache_control
+    if extra_headers:
+        resp.headers.update(extra_headers)
+    return _with_cors(resp, request)
+
+
+def _no_store_error_response(
+    request: web.Request,
+    *,
+    status: int,
+    text: str,
+) -> web.Response:
+    """Build an error response that must never be cached."""
+    resp = web.Response(status=status, text=text)
+    resp.headers["Cache-Control"] = "no-store"
+    return _with_cors(resp, request)
+
+
+_EXIF_ORIENTATION_TAG = 0x0112
+
+
+def _has_exif_orientation(img: Image.Image) -> bool:
+    """Whether this image carries a rotation ImageOps.exif_transpose would apply."""
+    try:
+        value = int((img.getexif() or {}).get(_EXIF_ORIENTATION_TAG, 1) or 1)
+    except Exception:
+        return False
+    return value in (2, 3, 4, 5, 6, 7, 8)
 
 
 def _open_rgb_image(
@@ -3845,16 +3996,39 @@ def _open_rgb_image(
     is a no-op for formats that cannot scale while decoding.
     """
     img = Image.open(source)
-    if draft_size is not None:
+    try:
+        if draft_size is not None:
+            try:
+                img.draft("RGB", (max(1, int(draft_size[0])), max(1, int(draft_size[1]))))
+            except Exception:
+                pass
+        if _has_exif_orientation(img):
+            try:
+                transposed = ImageOps.exif_transpose(img)
+            except Exception:
+                transposed = img
+            if transposed is not img:
+                try:
+                    img.close()
+                except Exception:
+                    pass
+                img = transposed
+        if img.mode != "RGB":
+            rgb = img.convert("RGB")
+            if rgb is not img:
+                try:
+                    img.close()
+                except Exception:
+                    pass
+            return rgb
+        img.load()
+        return img
+    except Exception:
         try:
-            img.draft("RGB", (max(1, int(draft_size[0])), max(1, int(draft_size[1]))))
+            img.close()
         except Exception:
             pass
-    try:
-        img = ImageOps.exif_transpose(img)
-    except Exception:
-        pass
-    return img.convert("RGB")
+        raise
 
 
 def _render_ref_crop_jpeg(
@@ -3895,38 +4069,52 @@ def _render_ref_crop_jpeg_inner(
 ) -> Tuple[Optional[bytes], Optional[str], Optional[str]]:
     """Decode and crop, with the memory reservation already held by the caller."""
     cx, cy, w, h = box
-    img = _open_rgb_image(io.BytesIO(image_bytes), draft_size=draft_size)
-    img_w, img_h = img.size
-    x1 = (cx - w / 2) * img_w
-    y1 = (cy - h / 2) * img_h
-    x2 = (cx + w / 2) * img_w
-    y2 = (cy + h / 2) * img_h
-    bw = x2 - x1
-    bh = y2 - y1
-    px = bw * float(pad)
-    py = bh * float(pad)
-    cx1 = max(0, int(round(x1 - px)))
-    cy1 = max(0, int(round(y1 - py)))
-    cx2 = min(int(img_w), int(round(x2 + px)))
-    cy2 = min(int(img_h), int(round(y2 + py)))
-    if cx2 <= cx1 or cy2 <= cy1:
-        return None, "invalid_bounds", f"img={int(img_w)}x{int(img_h)}"
+    img: Optional[Image.Image] = None
+    crop: Optional[Image.Image] = None
+    try:
+        img = _open_rgb_image(io.BytesIO(image_bytes), draft_size=draft_size)
+        img_w, img_h = img.size
+        x1 = (cx - w / 2) * img_w
+        y1 = (cy - h / 2) * img_h
+        x2 = (cx + w / 2) * img_w
+        y2 = (cy + h / 2) * img_h
+        bw = x2 - x1
+        bh = y2 - y1
+        px = bw * float(pad)
+        py = bh * float(pad)
+        cx1 = max(0, int(round(x1 - px)))
+        cy1 = max(0, int(round(y1 - py)))
+        cx2 = min(int(img_w), int(round(x2 + px)))
+        cy2 = min(int(img_h), int(round(y2 + py)))
+        if cx2 <= cx1 or cy2 <= cy1:
+            return None, "invalid_bounds", f"img={int(img_w)}x{int(img_h)}"
 
-    crop = img.crop((cx1, cy1, cx2, cy2))
-    crop.thumbnail((int(thumb_size), int(thumb_size)))
-    out = io.BytesIO()
-    crop.save(out, format="JPEG", quality=86)
-    return out.getvalue(), None, None
+        crop = img.crop((cx1, cy1, cx2, cy2))
+        crop.thumbnail((int(thumb_size), int(thumb_size)))
+        out = io.BytesIO()
+        crop.save(out, format="JPEG", quality=86)
+        return out.getvalue(), None, None
+    finally:
+        if crop is not None:
+            try:
+                crop.close()
+            except Exception:
+                pass
+        if img is not None:
+            try:
+                img.close()
+            except Exception:
+                pass
 
 
 def _oriented_image_size(image_bytes: bytes) -> Tuple[int, int]:
     """Return (width, height) after EXIF rotation, reading only the header."""
-    img = Image.open(io.BytesIO(image_bytes))
-    w, h = int(img.size[0]), int(img.size[1])
-    try:
-        orientation = int((img.getexif() or {}).get(0x0112, 1) or 1)
-    except Exception:
-        orientation = 1
+    with Image.open(io.BytesIO(image_bytes)) as img:
+        w, h = int(img.size[0]), int(img.size[1])
+        try:
+            orientation = int((img.getexif() or {}).get(_EXIF_ORIENTATION_TAG, 1) or 1)
+        except Exception:
+            orientation = 1
     #5-8 are the transposed/rotated orientations, which swap the axes.
     if orientation in (5, 6, 7, 8):
         w, h = h, w
@@ -4491,6 +4679,37 @@ async def _identify_singleflight_finish(
         fut.set_result({})
 
 
+async def _manual_singleflight_enter(cache_key: str) -> Tuple[asyncio.Future, bool]:
+    """Return (future, is_owner) for keyed manual-candidates single-flight."""
+    key = str(cache_key or "")
+    loop = asyncio.get_running_loop()
+    async with _manual_inflight_lock:
+        existing = _manual_inflight.get(key)
+        if existing is not None and not existing.done():
+            return existing, False
+        fut: asyncio.Future = loop.create_future()
+        _manual_inflight[key] = fut
+        return fut, True
+
+
+async def _manual_singleflight_finish(
+    cache_key: str,
+    fut: asyncio.Future,
+    payload: Optional[Dict[str, Any]],
+) -> None:
+    key = str(cache_key or "")
+    async with _manual_inflight_lock:
+        current = _manual_inflight.get(key)
+        if current is fut:
+            _manual_inflight.pop(key, None)
+    if fut.done():
+        return
+    if isinstance(payload, dict):
+        fut.set_result(dict(payload))
+    else:
+        fut.set_result({})
+
+
 async def _classify_quality_singleflight_enter(serial: int) -> Tuple[asyncio.Future, bool]:
     """Return (future, is_owner) for per-serial classify quality eval single-flight."""
     sn = int(serial)
@@ -4633,10 +4852,18 @@ def _decode_classify_quality_metrics(data: bytes) -> Tuple[int, int, float]:
     """
     src_w, src_h = _oriented_image_size(data)
     with image_budget.BUDGET.reserve(image_budget.estimate_decode_bytes(src_w, src_h)):
-        img = _open_rgb_image(io.BytesIO(data))
-        width, height = [int(x) for x in img.size]
-        blur = _compute_blur_score(img)
-        return int(width), int(height), float(blur)
+        img: Optional[Image.Image] = None
+        try:
+            img = _open_rgb_image(io.BytesIO(data))
+            width, height = [int(x) for x in img.size]
+            blur = _compute_blur_score(img)
+            return int(width), int(height), float(blur)
+        finally:
+            if img is not None:
+                try:
+                    img.close()
+                except Exception:
+                    pass
 
 
 def _classify_quality_report(
@@ -5437,7 +5664,7 @@ async def get_cached_image(request: web.Request) -> web.Response:
         sn_str = request.match_info.get("sn", "")
         sn = _parse_serial(sn_str)
         if sn is None:
-            return _with_cors(web.Response(status=400, text="Invalid serial"), request)
+            return _no_store_error_response(request, status=400, text="Invalid serial")
 
         # Local source of truth first. Resolving a path can rescan the photo
         # library, so it has to stay off the event loop -- this endpoint is hit
@@ -5449,22 +5676,29 @@ async def get_cached_image(request: web.Request) -> web.Response:
             except Exception:
                 local_data = None
             if local_data:
-                resp = web.Response(
-                    body=local_data,
+                return _cached_media_response(
+                    request,
+                    local_data,
                     content_type=local_photos.content_type_for_path(local_path),
+                    cache_control="private, max-age=86400",
+                    extra_headers={
+                        "X-Labeler-Cache": "local",
+                        "X-Labeler-Image-Path": "local",
+                    },
                 )
-                resp.headers["Cache-Control"] = "no-store"
-                resp.headers["X-Labeler-Cache"] = "local"
-                resp.headers["X-Labeler-Image-Path"] = "local"
-                return _with_cors(resp, request)
 
         data = await labeler_cache.get_cached_image_async(sn)
         if data:
-            resp = web.Response(body=data, content_type="image/jpeg")
-            resp.headers["Cache-Control"] = "no-store"
-            resp.headers["X-Labeler-Cache"] = "cache"
-            resp.headers["X-Labeler-Image-Path"] = "cache"
-            return _with_cors(resp, request)
+            return _cached_media_response(
+                request,
+                data,
+                content_type="image/jpeg",
+                cache_control="private, max-age=86400",
+                extra_headers={
+                    "X-Labeler-Cache": "cache",
+                    "X-Labeler-Image-Path": "cache",
+                },
+            )
 
         log_action(
             "labeler_local_image_missing",
@@ -5490,15 +5724,17 @@ async def get_ref_crop(request: web.Request) -> web.Response:
         req_t0 = time.perf_counter()
         sn = _parse_serial(str(request.match_info.get("sn", "")).strip())
         if sn is None:
-            return _with_cors(web.Response(status=400, text="Invalid serial"), request)
+            return _no_store_error_response(request, status=400, text="Invalid serial")
         try:
             crop_num = int(str(request.match_info.get("crop", "")).strip())
         except Exception:
             crop_num = 0
         if crop_num <= 0:
-            return _with_cors(web.Response(status=400, text="Invalid crop"), request)
+            return _no_store_error_response(request, status=400, text="Invalid crop")
         if _is_flagged_ref_serial(int(sn)):
-            return _with_cors(web.Response(status=410, text="Reference blacklisted pending relabel"), request)
+            return _no_store_error_response(
+                request, status=410, text="Reference blacklisted pending relabel"
+            )
 
         thumb_size = max(
             48,
@@ -5514,7 +5750,12 @@ async def get_ref_crop(request: web.Request) -> web.Response:
             ttl_sec=_REF_CROP_RESULT_TTL_SEC,
         )
         if cached:
-            return _with_cors(web.Response(body=cached, content_type="image/jpeg"), request)
+            return _cached_media_response(
+                request,
+                cached,
+                content_type="image/jpeg",
+                cache_control="private, max-age=3600",
+            )
 
         image_fetch_ms = 0.0
         render_ms = 0.0
@@ -5523,7 +5764,7 @@ async def get_ref_crop(request: web.Request) -> web.Response:
 
         # Avoid spamming downstream storage/network and logs for known-bad refs.
         if _ref_crop_recently_failed(sn, crop_num):
-            return _with_cors(web.Response(status=404, text="Crop not found"), request)
+            return _no_store_error_response(request, status=404, text="Crop not found")
 
         await _ensure_photo_crop_index_cache(force=False)
         entry = _photo_crop_index_cache.get((int(sn), int(crop_num)))
@@ -5533,13 +5774,13 @@ async def get_ref_crop(request: web.Request) -> web.Response:
         if not entry:
             _log_ref_crop_miss(int(sn), int(crop_num), "photo_entry_missing")
             _mark_ref_crop_failed(sn, crop_num, 600.0)
-            return _with_cors(web.Response(status=404, text="Crop not found"), request)
+            return _no_store_error_response(request, status=404, text="Crop not found")
 
         box = _parse_yolo_box_str(str(entry.get("box") or "").strip())
         if box is None:
             _log_ref_crop_miss(int(sn), int(crop_num), "box_missing")
             _mark_ref_crop_failed(sn, crop_num, 600.0)
-            return _with_cors(web.Response(status=404, text="Crop coordinates missing"), request)
+            return _no_store_error_response(request, status=404, text="Crop coordinates missing")
 
         t_image = time.perf_counter()
         image_bytes = await labeler_cache.get_cached_image_async(int(sn))
@@ -5558,7 +5799,7 @@ async def get_ref_crop(request: web.Request) -> web.Response:
             _log_ref_crop_miss(int(sn), int(crop_num), "image_unavailable")
             # Treat source-image fetch failures as transient; avoid long false negatives.
             _mark_ref_crop_failed(sn, crop_num, 20.0)
-            return _with_cors(web.Response(status=502, text="Source image unavailable"), request)
+            return _no_store_error_response(request, status=502, text="Source image unavailable")
 
         acquired = False
         try:
@@ -5587,8 +5828,10 @@ async def get_ref_crop(request: web.Request) -> web.Response:
                     str(crop_detail or ""),
                 )
                 _mark_ref_crop_failed(sn, crop_num, 600.0)
-                return _with_cors(web.Response(status=422, text="Invalid crop bounds"), request)
-            return _with_cors(web.Response(status=500, text="Failed to render reference crop"), request)
+                return _no_store_error_response(request, status=422, text="Invalid crop bounds")
+            return _no_store_error_response(
+                request, status=500, text="Failed to render reference crop"
+            )
 
         _cache_set_bytes(
             _ref_crop_result_cache,
@@ -5599,7 +5842,12 @@ async def get_ref_crop(request: web.Request) -> web.Response:
             ttl_sec=_REF_CROP_RESULT_TTL_SEC,
         )
         _remember_ref_crop_cache_key(int(sn), cache_key)
-        return _with_cors(web.Response(body=payload, content_type="image/jpeg"), request)
+        return _cached_media_response(
+            request,
+            payload,
+            content_type="image/jpeg",
+            cache_control="private, max-age=3600",
+        )
     except Exception as e:
         log_action("labeler_ref_crop_error", "error", f"{type(e).__name__}: {e!r}")
         return _internal_error_response(request)
@@ -5816,14 +6064,7 @@ async def post_detect(request: web.Request) -> web.Response:
 
         #If serial provided but not cached and no URL, look up URL by serial
         if serial_i is not None and not image_bytes and not url:
-            rows = await _get_photo_metadata_rows_async(ttl_sec=_queue_rows_ttl_sec())
-            for row in rows[1:]:
-                if len(row) <= COL_SERIAL:
-                    continue
-                row_sn = _parse_serial(row[COL_SERIAL] if len(row) > COL_SERIAL else "")
-                if row_sn == int(serial_i):
-                    url = row[COL_URL] if len(row) > COL_URL else ""
-                    break
+            url = await _lookup_photo_url_for_serial_async(int(serial_i))
 
         if not image_bytes:
             image_bytes = await _fetch_image_bytes_for_labeler(
@@ -6182,14 +6423,7 @@ async def post_refine(request: web.Request) -> web.Response:
             image_bytes = await labeler_cache.get_cached_image_async(int(serial_i))
 
         if serial_i is not None and not image_bytes and not url:
-            rows = await _get_photo_metadata_rows_async(ttl_sec=_queue_rows_ttl_sec())
-            for row in rows[1:]:
-                if len(row) <= COL_SERIAL:
-                    continue
-                row_sn = _parse_serial(row[COL_SERIAL] if len(row) > COL_SERIAL else "")
-                if row_sn == int(serial_i):
-                    url = row[COL_URL] if len(row) > COL_URL else ""
-                    break
+            url = await _lookup_photo_url_for_serial_async(int(serial_i))
 
         if not image_bytes:
             image_bytes = await _fetch_image_bytes_for_labeler(serial_i, url)
@@ -6235,12 +6469,6 @@ async def post_refine(request: web.Request) -> web.Response:
                         },
                     },
                 }
-                _cache_set(
-                    _refine_result_cache,
-                    cache_key,
-                    payload,
-                    max_items=_REFINE_RESULT_CACHE_MAX,
-                )
                 return _with_cors(web.json_response(payload), request)
             return _with_cors(web.Response(status=400, text="No image available"), request)
 
@@ -6286,7 +6514,7 @@ async def post_refine(request: web.Request) -> web.Response:
             if acquired:
                 _refine_sem.release()
 
-        iw, ih = _vision_working_image_size(image_bytes)
+        iw, ih = await asyncio.to_thread(_vision_working_image_size, image_bytes)
         yolo_boxes = []
         for (x1, y1, x2, y2) in refined:
             cx = (x1 + x2) / 2 / iw
@@ -6380,11 +6608,7 @@ async def post_identify(request: web.Request) -> web.Response:
         # Ask for a slightly deeper pool so filtered or broken refs do not leave
         # visible gaps in the UI.
         refs_per_keep = max(refs_per_target, refs_per_target + 4)
-        refs_per_query = (
-            max(refs_per_keep, int(_IDENTIFY_PREFETCH_REFS_PER_CANDIDATE))
-            if prefetch
-            else max(refs_per_keep, refs_per_target * 3)
-        )
+        refs_per_query = max(refs_per_keep, refs_per_target * 3)
         top_k = max(1, int(getattr(settings, "labeler_top_k", 9) or 9))
         # Serve classify refs through the existing ref-crop URL endpoint backed
         # by local serial/crop metadata instead of inlining thumbs in the hot path.
@@ -6653,6 +6877,8 @@ async def post_identify(request: web.Request) -> web.Response:
             try:
                 t_metadata_refs = time.perf_counter()
                 await _ensure_photo_crop_index_cache(force=False)
+                manual_ref_cache_warmed_or_attempted = False
+                local_serials_snapshot = await _local_serials_async(force_refresh=False)
 
                 for crop in [row for row in result.results if isinstance(row, dict)]:
                     for cand in crop.get("candidates", []) or []:
@@ -6716,6 +6942,28 @@ async def post_identify(request: web.Request) -> web.Response:
                             if len(selected_refs) >= ref_keep_limit:
                                 break
 
+                        if (
+                            len(selected_refs) < ref_target
+                            and str(cand.get("name") or "").strip()
+                            and not manual_ref_cache_warmed_or_attempted
+                            and (
+                                not _manual_metadata_ref_cache
+                                or float(_manual_metadata_ref_built_mono) <= 0.0
+                                or (time.monotonic() - float(_manual_metadata_ref_built_mono))
+                                >= _MANUAL_METADATA_REF_TTL_SEC
+                            )
+                        ):
+                            manual_ref_cache_warmed_or_attempted = True
+                            try:
+                                alias_lookup, _, _ = await asyncio.to_thread(_load_profile_catalog)
+                                await _ensure_manual_metadata_ref_cache(alias_lookup, force=False)
+                            except Exception as e:
+                                log_action(
+                                    "labeler_manual_metadata_ref_cache_error",
+                                    "error",
+                                    f"{type(e).__name__}: {e!r}",
+                                )
+
                         selected_refs, fallback_added = _supplement_candidate_refs_with_fallback(
                             selected_refs,
                             cat_name=str(cand.get("name") or ""),
@@ -6723,6 +6971,7 @@ async def post_identify(request: web.Request) -> web.Response:
                             ref_keep_limit=ref_keep_limit,
                             seen_sc=seen_sc,
                             prefer_serial=serial_i,
+                            local_serials_snapshot=local_serials_snapshot,
                         )
                         cand["refs"] = selected_refs
                         if cand["refs"]:
@@ -6822,104 +7071,131 @@ async def post_manual_candidates(request: web.Request) -> web.Response:
         if cached_payload is not None:
             return _with_cors(web.json_response(cached_payload), request)
 
-        # Warm lightweight manual-review state in background, but do not block.
-        try:
-            await V.warm_labeler_manual_refs(force=False)
-        except Exception:
-            pass
-
-        image_bytes = None
-        if serial_i is not None:
+        singleflight_future, singleflight_owner = await _manual_singleflight_enter(cache_key)
+        if not singleflight_owner:
+            wait_timeout = max(75.0, _MANUAL_TIMEOUT_SEC + 30.0)
             try:
-                image_bytes = await labeler_cache.get_cached_image_async(int(serial_i))
+                shared = await asyncio.wait_for(
+                    asyncio.shield(singleflight_future),
+                    timeout=wait_timeout,
+                )
+                if isinstance(shared, dict) and shared.get("candidates") is not None:
+                    return _with_cors(web.json_response(shared), request)
+            except asyncio.TimeoutError:
+                cached_after_wait = _cache_get(_manual_result_cache, cache_key)
+                if cached_after_wait is not None:
+                    return _with_cors(web.json_response(cached_after_wait), request)
+                return _with_cors(web.Response(status=429, text="Busy"), request)
             except Exception:
-                image_bytes = None
+                cached_after_wait = _cache_get(_manual_result_cache, cache_key)
+                if cached_after_wait is not None:
+                    return _with_cors(web.json_response(cached_after_wait), request)
+                return _with_cors(web.Response(status=429, text="Busy"), request)
 
-        if not image_bytes and not url:
-            return _with_cors(web.Response(status=400, text="Missing url or serial"), request)
-
-        if not image_bytes:
-            image_bytes = await _fetch_image_bytes_for_labeler(serial_i, url)
-
-        if not image_bytes:
-            return _with_cors(web.Response(status=400, text="No image available"), request)
-
-        raw_candidates: List[Dict[str, Any]] = []
-        acquired = False
+        payload_for_singleflight: Optional[Dict[str, Any]] = None
         try:
-            await _manual_sem.acquire()
-            acquired = True
-            raw_candidates = await asyncio.wait_for(
-                _run_labeler_cv(
-                    V.manual_review_candidates,
-                    image_bytes,
-                    box,
-                    refs_per=_MANUAL_QUERY_REFS_PER_CAT,
-                    query_ref_cat_limit=_MANUAL_QUERY_REF_CAT_LIMIT,
-                    gallery_ref_search_pool=_MANUAL_QUERY_REF_SEARCH_POOL,
-                    rerank=False,
-                    timeout_sec=_MANUAL_TIMEOUT_SEC,
+            # Warm lightweight manual-review state in background, but do not block.
+            try:
+                await V.warm_labeler_manual_refs(force=False)
+            except Exception:
+                pass
+
+            image_bytes = None
+            if serial_i is not None:
+                try:
+                    image_bytes = await labeler_cache.get_cached_image_async(int(serial_i))
+                except Exception:
+                    image_bytes = None
+
+            if not image_bytes and not url:
+                return _with_cors(web.Response(status=400, text="Missing url or serial"), request)
+
+            if not image_bytes:
+                image_bytes = await _fetch_image_bytes_for_labeler(serial_i, url)
+
+            if not image_bytes:
+                return _with_cors(web.Response(status=400, text="No image available"), request)
+
+            raw_candidates: List[Dict[str, Any]] = []
+            acquired = False
+            try:
+                await _manual_sem.acquire()
+                acquired = True
+                raw_candidates = await asyncio.wait_for(
+                    _run_labeler_cv(
+                        V.manual_review_candidates,
+                        image_bytes,
+                        box,
+                        refs_per=_MANUAL_QUERY_REFS_PER_CAT,
+                        query_ref_cat_limit=_MANUAL_QUERY_REF_CAT_LIMIT,
+                        gallery_ref_search_pool=_MANUAL_QUERY_REF_SEARCH_POOL,
+                        rerank=False,
+                        timeout_sec=_MANUAL_TIMEOUT_SEC,
+                    ),
+                    timeout=_MANUAL_TIMEOUT_SEC,
+                )
+            except (asyncio.TimeoutError, TimeoutError):
+                log_action("labeler_manual_candidates_timeout", f"serial={serial}", "manual_review")
+                return _with_cors(web.Response(status=504, text="Manual candidates timed out"), request)
+            except Exception as e:
+                # Fail soft: still return full CatDatabase list + fallback refs.
+                log_action(
+                    "labeler_manual_candidates_score_error",
+                    f"serial={serial}",
+                    f"{type(e).__name__}: {e!r}",
+                )
+                raw_candidates = []
+            finally:
+                if acquired:
+                    _manual_sem.release()
+
+            alias_lookup, ordered_profile, _ = await asyncio.to_thread(_load_profile_catalog)
+            try:
+                await _ensure_manual_metadata_ref_cache(alias_lookup, force=False)
+                await _ensure_photo_crop_index_cache(force=False)
+            except Exception as e:
+                # Keep manual mode usable even if metadata reference sampling fails.
+                log_action(
+                    "labeler_manual_metadata_ref_cache_error",
+                    "error",
+                    f"{type(e).__name__}: {e!r}",
+                )
+
+            candidates = await asyncio.to_thread(
+                _build_manual_candidate_catalog,
+                raw_candidates or [],
+                alias_lookup=alias_lookup,
+                ordered_profile=ordered_profile,
+                prefer_serial=serial_i,
+            )
+            total_known = len(ordered_profile) if ordered_profile else len(candidates)
+            status = _manual_ref_cache_status_payload(total_hint=total_known)
+
+            payload = {
+                "ready": True,
+                "cache_status": status,
+                "candidates": candidates,
+            }
+            payload_for_singleflight = payload
+            _cache_set(
+                _manual_result_cache,
+                cache_key,
+                payload,
+                max_items=_MANUAL_RESULT_CACHE_MAX,
+            )
+            _schedule_ref_crop_warm(
+                _collect_manual_candidate_ref_pairs(
+                    candidates,
+                    max_candidates=_MANUAL_REF_CROP_WARM_MAX_CANDIDATES,
+                    max_refs_per_candidate=_MANUAL_REF_CROP_WARM_MAX_REFS,
                 ),
-                timeout=_MANUAL_TIMEOUT_SEC,
+                thumb_size=_REF_CROP_WARM_SIZE,
+                force=False,
             )
-        except (asyncio.TimeoutError, TimeoutError):
-            log_action("labeler_manual_candidates_timeout", f"serial={serial}", "manual_review")
-            return _with_cors(web.Response(status=504, text="Manual candidates timed out"), request)
-        except Exception as e:
-            # Fail soft: still return full CatDatabase list + fallback refs.
-            log_action(
-                "labeler_manual_candidates_score_error",
-                f"serial={serial}",
-                f"{type(e).__name__}: {e!r}",
-            )
-            raw_candidates = []
+            return _with_cors(web.json_response(payload), request)
         finally:
-            if acquired:
-                _manual_sem.release()
-
-        alias_lookup, ordered_profile, _ = await asyncio.to_thread(_load_profile_catalog)
-        try:
-            await _ensure_manual_metadata_ref_cache(alias_lookup, force=False)
-            await _ensure_photo_crop_index_cache(force=False)
-        except Exception as e:
-            # Keep manual mode usable even if metadata reference sampling fails.
-            log_action(
-                "labeler_manual_metadata_ref_cache_error",
-                "error",
-                f"{type(e).__name__}: {e!r}",
-            )
-
-        candidates = await asyncio.to_thread(
-            _build_manual_candidate_catalog,
-            raw_candidates or [],
-            alias_lookup=alias_lookup,
-            ordered_profile=ordered_profile,
-            prefer_serial=serial_i,
-        )
-        total_known = len(ordered_profile) if ordered_profile else len(candidates)
-        status = _manual_ref_cache_status_payload(total_hint=total_known)
-
-        payload = {
-            "ready": True,
-            "cache_status": status,
-            "candidates": candidates,
-        }
-        _cache_set(
-            _manual_result_cache,
-            cache_key,
-            payload,
-            max_items=_MANUAL_RESULT_CACHE_MAX,
-        )
-        _schedule_ref_crop_warm(
-            _collect_manual_candidate_ref_pairs(
-                candidates,
-                max_candidates=_MANUAL_REF_CROP_WARM_MAX_CANDIDATES,
-                max_refs_per_candidate=_MANUAL_REF_CROP_WARM_MAX_REFS,
-            ),
-            thumb_size=_REF_CROP_WARM_SIZE,
-            force=False,
-        )
-        return _with_cors(web.json_response(payload), request)
+            if singleflight_owner:
+                await _manual_singleflight_finish(cache_key, singleflight_future, payload_for_singleflight)
     except Exception as e:
         log_action("labeler_manual_candidates_error", "error", f"{type(e).__name__}: {e!r}")
         return _internal_error_response(request)

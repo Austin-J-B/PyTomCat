@@ -48,6 +48,7 @@ _ALLOWED_ORIGINS = {
     for origin in os.getenv("UI_ALLOWED_ORIGINS", "http://localhost:8080").split(",")
     if origin.strip()
 }
+CORS_MAX_AGE_SECONDS = max(0, int(os.getenv("UI_CORS_MAX_AGE_SECONDS", "7200") or "7200"))
 
 _OAUTH_REDIRECT_URIS = {
     uri.strip()
@@ -115,6 +116,15 @@ def _week_start_iso(dt: datetime | None = None) -> str:
 #Rate limiting constants for the web API
 RATE_LIMIT_MAX_REQUESTS = 200
 RATE_LIMIT_WINDOW_SECONDS = 60
+API_AUTH_RATE_LIMIT_MAX_REQUESTS = max(
+    1, int(os.getenv("API_AUTH_RATE_LIMIT_MAX_REQUESTS", "300") or "300")
+)
+PREFLIGHT_RATE_LIMIT_MAX_REQUESTS = max(
+    1, int(os.getenv("PREFLIGHT_RATE_LIMIT_MAX_REQUESTS", "600") or "600")
+)
+STATIC_RATE_LIMIT_MAX_REQUESTS = max(
+    1, int(os.getenv("STATIC_RATE_LIMIT_MAX_REQUESTS", "1200") or "1200")
+)
 LABELER_RATE_LIMIT_MAX_REQUESTS = int(os.getenv("LABELER_RATE_LIMIT_MAX_REQUESTS", "700") or "700")
 LABELER_IMAGE_RATE_LIMIT_MAX_REQUESTS = int(os.getenv("LABELER_IMAGE_RATE_LIMIT_MAX_REQUESTS", "1800") or "1800")
 LABELER_CLAIM_RATE_LIMIT_MAX_REQUESTS = int(os.getenv("LABELER_CLAIM_RATE_LIMIT_MAX_REQUESTS", "2600") or "2600")
@@ -1710,8 +1720,8 @@ def _cors_headers(request: web.Request) -> Dict[str, str]:
     _debug(f"CORS origin={origin!r} allow_origin={allow_origin!r}")
     if allow_origin:
         headers["Access-Control-Allow-Origin"] = allow_origin
-    if allow_origin:
         headers["Access-Control-Allow-Credentials"] = "true"
+        headers["Access-Control-Max-Age"] = str(CORS_MAX_AGE_SECONDS)
     return headers
 
 
@@ -1772,13 +1782,13 @@ def _static_asset_route(
     prefix: bytes = b"",
     missing_text: Optional[str] = None,
 ):
-    """Build a revalidating handler that serves one repo-root file.
+    """Build a static asset handler that serves one repo-root file.
 
-    These were sent with no-store, so every page load re-downloaded all of them
-    -- ~540KB, of which labeler.js is 340KB, over whatever connection a
-    volunteer is on. "no-cache" keeps the same guarantee that matters, which is
-    that a browser never shows a stale labeler after a deploy: it still asks on
-    every load. It just gets a 304 and no body when the file has not changed.
+    When requested with a ``?v=`` query parameter matching the first 12
+    characters of the asset's ETag (as stamped into index.html), the response
+    is marked publicly cacheable and immutable so browsers and CDNs avoid
+    revalidation round trips. Unversioned or stale-version requests keep
+    ``Cache-Control: no-cache`` with ETag / 304 validation.
     """
     not_found = missing_text or f"{filename} not found"
 
@@ -1791,9 +1801,14 @@ def _static_asset_route(
             resp = web.Response(status=304)
         else:
             resp = web.Response(body=body, content_type=content_type, charset="utf-8")
+        asset_hash = etag.strip('"')[:12]
+        if request.query.get("v") == asset_hash:
+            cache_control = "public, max-age=31536000, immutable"
+        else:
+            cache_control = "no-cache"
         resp.headers["ETag"] = etag
-        resp.headers["Cache-Control"] = "no-cache"
-        return _with_cors(resp, request)
+        resp.headers["Cache-Control"] = cache_control
+        return resp
 
     handler.__name__ = "get_" + filename.replace("-", "_").replace(".", "_")
     return handler
@@ -2070,6 +2085,25 @@ async def rate_limit_middleware(request: web.Request, handler):
             max_requests = LABELER_RATE_LIMIT_MAX_REQUESTS
         if LABELER_RATE_LIMIT_SPLIT:
             client_id = f"{client_id}:{bucket_suffix}"
+    elif request.method == "OPTIONS":
+        client_id = f"preflight:{client_id}"
+        max_requests = PREFLIGHT_RATE_LIMIT_MAX_REQUESTS
+    elif not request.path.startswith("/api/") and request.method in {"GET", "HEAD"}:
+        client_id = f"static:{client_id}"
+        max_requests = STATIC_RATE_LIMIT_MAX_REQUESTS
+    elif request.path.startswith("/api/"):
+        signed = _get_session_from_request(request)
+        request["tc_verified_session"] = signed
+        signed_id = str((signed or {}).get("user_id") or "").strip()
+        if signed_id:
+            client_id = f"api:user:{signed_id}"
+            max_requests = API_AUTH_RATE_LIMIT_MAX_REQUESTS
+        else:
+            client_id = f"api:unauth:{client_id}"
+            max_requests = RATE_LIMIT_MAX_REQUESTS
+    else:
+        client_id = f"api:unauth:{client_id}"
+        max_requests = RATE_LIMIT_MAX_REQUESTS
     now = time.time()
     bucket = _rate_limit_counters.setdefault(client_id, deque())
     while bucket and now - bucket[0] > RATE_LIMIT_WINDOW_SECONDS:
@@ -2346,7 +2380,9 @@ def _build_web_app(bot) -> web.Application:
         q_from = request.query.get("from")
         q_to = request.query.get("to")
         payload = _feed.get_feeding_snapshot(q_from, q_to)
-        return _with_cors(web.json_response(payload), request)
+        resp = web.json_response(payload)
+        resp.headers["Cache-Control"] = "no-store, no-cache, must-revalidate"
+        return _with_cors(resp, request)
 
     async def save_feeding_checklist(request):
         """Officer-only: replace station fed/unfed state for a date."""
@@ -2363,7 +2399,9 @@ def _build_web_app(bot) -> web.Application:
             status_clean = {_feed._canonical_station(k) or k: bool(v) for k, v in status_map.items()}
             await _feed.set_feeding_day_status(date_iso, status_clean)
             snap = _feed.get_feeding_snapshot(date_iso, date_iso)
-            return _with_cors(web.json_response(snap), request)
+            resp = web.json_response(snap)
+            resp.headers["Cache-Control"] = "no-store, no-cache, must-revalidate"
+            return _with_cors(resp, request)
         except ValueError:
             return _with_cors(web.Response(status=400, text="Invalid date format"), request)
         except Exception as e:

@@ -15,7 +15,8 @@ import random
 import re
 from pathlib import Path
 from dataclasses import dataclass, field
-from typing import Dict, Iterator, List, Tuple, Optional, Any, Callable, TYPE_CHECKING
+from types import MappingProxyType
+from typing import Dict, Iterator, List, Mapping, Sequence, Tuple, Optional, Any, Callable, TYPE_CHECKING
 
 import numpy as np
 from PIL import Image, ImageDraw, ImageFont, ImageOps
@@ -106,6 +107,45 @@ _LABELER_SAM_MAX_EDGE_SHIFT_RATIO = min(
     ),
 )
 
+@dataclass(frozen=True)
+class _GallerySnapshot:
+    """Immutable view of the five coupled gallery structures."""
+    emb: Optional[np.ndarray] = None
+    names: Tuple[str, ...] = ()
+    paths: Tuple[str, ...] = ()
+    records: Tuple[dict[str, Any], ...] = ()
+    cat_indices: Mapping[str, np.ndarray] = field(default_factory=lambda: MappingProxyType({}))
+    # References to the synchronized legacy module globals published with this
+    # snapshot so lock-free readers can detect direct test monkeypatches.
+    _legacy_emb: Optional[np.ndarray] = field(default=None, repr=False, compare=False)
+    _legacy_names: Optional[List[str]] = field(default=None, repr=False, compare=False)
+    _legacy_paths: Optional[List[str]] = field(default=None, repr=False, compare=False)
+    _legacy_records: Optional[List[dict[str, Any]]] = field(default=None, repr=False, compare=False)
+    _legacy_cat_indices: Optional[dict[str, np.ndarray]] = field(default=None, repr=False, compare=False)
+
+
+def _make_gallery_snapshot(
+    *,
+    emb: Optional[np.ndarray],
+    names: List[str],
+    paths: List[str],
+    records: List[dict[str, Any]],
+    cat_indices: dict[str, np.ndarray],
+) -> _GallerySnapshot:
+    return _GallerySnapshot(
+        emb=emb,
+        names=tuple(names),
+        paths=tuple(paths),
+        records=tuple(records),
+        cat_indices=MappingProxyType(cat_indices),
+        _legacy_emb=emb,
+        _legacy_names=names,
+        _legacy_paths=paths,
+        _legacy_records=records,
+        _legacy_cat_indices=cat_indices,
+    )
+
+
 #---------- Internal State ----------
 _yolo: Optional[Any] = None
 _yolo_lock = threading.Lock()
@@ -114,12 +154,21 @@ _sam_lock = threading.Lock()
 _sam_failed: bool = False
 _clf: Optional[Any] = None  #a torch.nn.Module, once the local encoder loads
 _clf_lock = threading.Lock()
+_gallery_lock = threading.Lock()
+_gallery_publish_gen: int = 0
 #numpy, not torch: see "Gallery arithmetic" below.
 _gallery_emb: Optional[np.ndarray] = None
 _gallery_names: List[str] = []
 _gallery_paths: List[str] = []
 _gallery_records: List[dict[str, Any]] = []
 _gallery_cat_indices: dict[str, np.ndarray] = {}
+_gallery_snapshot: _GallerySnapshot = _make_gallery_snapshot(
+    emb=_gallery_emb,
+    names=_gallery_names,
+    paths=_gallery_paths,
+    records=_gallery_records,
+    cat_indices=_gallery_cat_indices,
+)
 _gallery_root_hints: Optional[List[Path]] = None
 _device: Optional[Any] = None  #a torch.device, set only by local model paths
 _half: bool = False
@@ -271,12 +320,77 @@ def _cached_profile_cat_names() -> List[str]:
         return []
 
 
+def _publish_gallery_snapshot(snapshot: _GallerySnapshot) -> None:
+    """Atomically publish a complete gallery snapshot and sync legacy globals.
+
+    Must be called while holding `_gallery_lock`.
+    """
+    global _gallery_snapshot, _gallery_publish_gen
+    global _gallery_emb, _gallery_names, _gallery_paths, _gallery_records, _gallery_cat_indices
+    _gallery_publish_gen += 1
+    try:
+        _gallery_emb = snapshot._legacy_emb
+        _gallery_names = snapshot._legacy_names if snapshot._legacy_names is not None else list(snapshot.names)
+        _gallery_paths = snapshot._legacy_paths if snapshot._legacy_paths is not None else list(snapshot.paths)
+        _gallery_records = snapshot._legacy_records if snapshot._legacy_records is not None else list(snapshot.records)
+        _gallery_cat_indices = (
+            snapshot._legacy_cat_indices
+            if snapshot._legacy_cat_indices is not None
+            else dict(snapshot.cat_indices)
+        )
+        _gallery_snapshot = snapshot
+    finally:
+        _gallery_publish_gen += 1
+
+
+def _snapshot_from_legacy_globals() -> _GallerySnapshot:
+    names = list(_gallery_names) if _gallery_names else []
+    paths = list(_gallery_paths) if _gallery_paths else []
+    records = list(_gallery_records) if _gallery_records else []
+    cat_indices = dict(_gallery_cat_indices) if isinstance(_gallery_cat_indices, dict) else {}
+    return _GallerySnapshot(
+        emb=_gallery_emb,
+        names=tuple(names),
+        paths=tuple(paths),
+        records=tuple(records),
+        cat_indices=MappingProxyType(cat_indices),
+    )
+
+
+def _current_gallery_snapshot() -> _GallerySnapshot:
+    """Return the active immutable gallery snapshot without acquiring locks.
+
+    Honors direct monkeypatches to legacy module globals in tests while never
+    exposing torn state during a concurrent `_publish_gallery_snapshot`.
+    """
+    gen1 = _gallery_publish_gen
+    snap = _gallery_snapshot
+    if (gen1 & 1) != 0:
+        return _gallery_snapshot
+    if (
+        _gallery_emb is snap._legacy_emb
+        and _gallery_names is snap._legacy_names
+        and _gallery_paths is snap._legacy_paths
+        and _gallery_records is snap._legacy_records
+        and _gallery_cat_indices is snap._legacy_cat_indices
+        and len(_gallery_names) == len(snap.names)
+        and len(_gallery_paths) == len(snap.paths)
+        and len(_gallery_records) == len(snap.records)
+        and len(_gallery_cat_indices) == len(snap.cat_indices)
+    ):
+        return snap
+    if _gallery_publish_gen != gen1 or _gallery_snapshot is not snap:
+        return _gallery_snapshot
+    return _snapshot_from_legacy_globals()
+
+
 def get_all_known_cats() -> List[str]:
     """Return union of CatDatabase names and gallery names."""
+    gallery = _current_gallery_snapshot()
     names: set[str] = set()
     names.update(_profile_cat_names())
-    if _gallery_names:
-        names.update(_gallery_names)
+    if gallery.names:
+        names.update(gallery.names)
     return sorted(names)
 
 
@@ -346,20 +460,27 @@ def _topk_desc(values: np.ndarray, k: int) -> Tuple[np.ndarray, np.ndarray]:
     return values[order], order.astype(np.int64, copy=False)
 
 
-def _rebuild_gallery_cat_indices() -> None:
-    """Build name -> embedding-index lookup for fast per-cat rerank scoring."""
-    global _gallery_cat_indices
-    if _gallery_emb is None or not _gallery_names:
-        _gallery_cat_indices = {}
-        return
+def _build_gallery_cat_indices(
+    emb: Optional[np.ndarray],
+    names: Sequence[str],
+) -> dict[str, np.ndarray]:
+    """Build name -> embedding-index lookup without mutating module globals."""
+    if emb is None or not names:
+        return {}
     by_cat: dict[str, List[int]] = {}
-    for idx, name in enumerate(_gallery_names):
+    for idx, name in enumerate(names):
         by_cat.setdefault(str(name), []).append(int(idx))
-    _gallery_cat_indices = {
+    return {
         name: np.asarray(idxs, dtype=np.int64)
         for name, idxs in by_cat.items()
         if idxs
     }
+
+
+def _rebuild_gallery_cat_indices() -> None:
+    """Build name -> embedding-index lookup for fast per-cat rerank scoring."""
+    global _gallery_cat_indices
+    _gallery_cat_indices = _build_gallery_cat_indices(_gallery_emb, _gallery_names)
 
 
 def _sort_candidate_rows(rows: List[Tuple[str, float, float]]) -> List[Tuple[str, float, float]]:
@@ -383,14 +504,16 @@ def _rank_unique_candidates_for_similarity(
     *,
     crop: Optional[Image.Image] = None,
     rerank: bool = True,
+    gallery: Optional[_GallerySnapshot] = None,
 ) -> List[Tuple[str, float, float]]:
     """Return one scored row per cat, optionally reranked, sorted best-first."""
-    if not _gallery_names:
+    snap = gallery if gallery is not None else _current_gallery_snapshot()
+    if not snap.names:
         return []
     rows: List[Tuple[str, float, float]] = []
     sims = np.asarray(sims).reshape(-1)
-    if _gallery_cat_indices:
-        for cat_name, idxs in _gallery_cat_indices.items():
+    if snap.cat_indices:
+        for cat_name, idxs in snap.cat_indices.items():
             label = str(cat_name or "").strip()
             if not label:
                 continue
@@ -414,9 +537,9 @@ def _rank_unique_candidates_for_similarity(
         seen: set[str] = set()
         for j in range(int(idxs.size)):
             cat_idx = int(idxs[j])
-            if cat_idx < 0 or cat_idx >= len(_gallery_names):
+            if cat_idx < 0 or cat_idx >= len(snap.names):
                 continue
-            cat_name = str(_gallery_names[cat_idx] or "").strip()
+            cat_name = str(snap.names[cat_idx] or "").strip()
             if not cat_name or cat_name in seen:
                 continue
             base_conf = float(vals[j])
@@ -427,7 +550,7 @@ def _rank_unique_candidates_for_similarity(
 
     if bool(rerank) and bool(_RERANK_ENABLED) and crop is not None and rows:
         rerank_pool = [name for name, _, _ in rows[: min(len(rows), int(_RERANK_TOP_N))]]
-        reranked = _rerank_scores_for_crop(crop, rerank_pool)
+        reranked = _rerank_scores_for_crop(crop, rerank_pool, gallery=snap)
         if reranked:
             updated: List[Tuple[str, float, float]] = []
             for name, _, base_conf in rows:
@@ -813,47 +936,55 @@ def _ensure_encoder() -> None:
             _clf = None
 
 
+def _load_gallery_snapshot(path: Optional[str] = None) -> Tuple[_GallerySnapshot, str]:
+    """Read and build a complete immutable gallery snapshot without acquiring locks."""
+    target = str(path if path else (settings.cv_gallery_path or "")).strip()
+    target_path = Path(target)
+    if target and (not target_path.exists() or target_path.stat().st_size == 0):
+        fallback = _find_latest_local_gallery()
+        if fallback and str(fallback) != target:
+            target = str(fallback)
+            target_path = Path(target)
+    if not target_path.exists() or target_path.stat().st_size == 0:
+        raise RuntimeError(f"Gallery file is missing or empty: {target}. Please run a gallery retrain.")
+    from . import gallery_file
+
+    gal_data = gallery_file.read_gallery(target)
+    emb = _l2_normalize(gal_data["emb"])
+    idx_to_class = gal_data.get("idx_to_class") or {v: k for k, v in gal_data["class_to_idx"].items()}
+    names = [idx_to_class[int(i)] for i in gal_data["label"]]
+    raw_paths = gal_data.get("path") or []
+    raw_records = gal_data.get("records") or []
+    records, paths = _build_gallery_runtime_metadata(names, raw_paths, raw_records)
+    cat_indices = _build_gallery_cat_indices(emb, names)
+    snapshot = _make_gallery_snapshot(
+        emb=emb,
+        names=names,
+        paths=paths,
+        records=records,
+        cat_indices=cat_indices,
+    )
+    return snapshot, str(target)
+
+
 def _ensure_gallery() -> None:
     """Load the DINOv3 gallery (.pt) into the host process.
 
     Always local regardless of CV backend. The matmul against this gallery is
     cheap CPU work and the data is what gets re-published by gallery retrain.
     """
-    global _gallery_emb, _gallery_names, _gallery_paths, _gallery_records
     #No device needed: the gallery and its scoring are numpy. Local
     #model paths set the device themselves, in _ensure_encoder.
-    if _gallery_emb is not None:
+    if _current_gallery_snapshot().emb is not None:
         return
-    with _clf_lock:
-        if _gallery_emb is not None:
+    with _gallery_lock:
+        if _current_gallery_snapshot().emb is not None:
             return
         try:
-            gallery_target = str(settings.cv_gallery_path or "").strip()
-            gallery_path = Path(gallery_target)
-            if gallery_target and (not gallery_path.exists() or gallery_path.stat().st_size == 0):
-                fallback = _find_latest_local_gallery()
-                if fallback and str(fallback) != gallery_target:
-                    gallery_target = fallback
-                    settings.cv_gallery_path = str(fallback)
-                    gallery_path = Path(gallery_target)
-            if not gallery_path.exists() or gallery_path.stat().st_size == 0:
-                raise RuntimeError(f"Gallery file is missing or empty: {gallery_target}. Please run a gallery retrain.")
-            from . import gallery_file
-
-            gal_data = gallery_file.read_gallery(gallery_target)
-            _gallery_emb = _l2_normalize(gal_data["emb"])
-
-            idx_to_class = gal_data.get('idx_to_class') or {v: k for k, v in gal_data['class_to_idx'].items()}
-            _gallery_names = [idx_to_class[int(i)] for i in gal_data["label"]]
-            raw_paths = gal_data.get("path") or []
-            raw_records = gal_data.get("records") or []
-            _gallery_records, _gallery_paths = _build_gallery_runtime_metadata(
-                _gallery_names,
-                raw_paths,
-                raw_records,
-            )
-            _rebuild_gallery_cat_indices()
-            log_action("viz_gallery_load_info", "gallery_ready", f"cats={len(set(_gallery_names))}; gallery={gallery_target}")
+            snapshot, gallery_target = _load_gallery_snapshot()
+            settings.cv_gallery_path = str(gallery_target)
+            _publish_gallery_snapshot(snapshot)
+            log_action("viz_gallery_load_info", "gallery_ready", f"cats={len(set(snapshot.names))}; gallery={gallery_target}")
         except Exception as e:
             log_action("viz_gallery_load_error", f"type={type(e).__name__}", str(e))
 
@@ -938,11 +1069,17 @@ def _rerank_variant_crops(crop: Image.Image) -> List[Image.Image]:
     return variants
 
 
-def _rerank_scores_for_crop(crop: Image.Image, candidate_names: List[str]) -> dict[str, float]:
+def _rerank_scores_for_crop(
+    crop: Image.Image,
+    candidate_names: List[str],
+    *,
+    gallery: Optional[_GallerySnapshot] = None,
+) -> dict[str, float]:
     """Return max similarity per candidate cat across rotation variants."""
     if not candidate_names:
         return {}
-    if _gallery_emb is None:
+    snap = gallery if gallery is not None else _current_gallery_snapshot()
+    if snap.emb is None:
         return {}
 
     variants = _rerank_variant_crops(crop)
@@ -954,10 +1091,10 @@ def _rerank_scores_for_crop(crop: Image.Image, candidate_names: List[str]) -> di
 
     out: dict[str, float] = {}
     for name in candidate_names:
-        idxs = _gallery_cat_indices.get(name)
+        idxs = snap.cat_indices.get(name)
         if idxs is None or idxs.size == 0:
             continue
-        sim = q @ _gallery_emb[idxs].T
+        sim = q @ snap.emb[idxs].T
         out[name] = float(sim.max())
     return out
 
@@ -1110,13 +1247,18 @@ def _build_gallery_runtime_metadata(
     return records, paths
 
 
-def _gallery_record_for_index(abs_idx: int) -> dict[str, Any]:
-    if 0 <= int(abs_idx) < len(_gallery_records):
-        rec = _gallery_records[int(abs_idx)]
+def _gallery_record_for_index(
+    abs_idx: int,
+    *,
+    gallery: Optional[_GallerySnapshot] = None,
+) -> dict[str, Any]:
+    snap = gallery if gallery is not None else _current_gallery_snapshot()
+    if 0 <= int(abs_idx) < len(snap.records):
+        rec = snap.records[int(abs_idx)]
         if isinstance(rec, dict):
             return rec
-    fallback_path = _gallery_paths[int(abs_idx)] if 0 <= int(abs_idx) < len(_gallery_paths) else ""
-    fallback_name = _gallery_names[int(abs_idx)] if 0 <= int(abs_idx) < len(_gallery_names) else ""
+    fallback_path = snap.paths[int(abs_idx)] if 0 <= int(abs_idx) < len(snap.paths) else ""
+    fallback_name = snap.names[int(abs_idx)] if 0 <= int(abs_idx) < len(snap.names) else ""
     return _normalize_gallery_record(None, fallback_name=fallback_name, fallback_path=fallback_path)
 
 def _get_gallery_crop_roots() -> List[Path]:
@@ -1481,6 +1623,7 @@ def identify(image_bytes: bytes) -> IdentifyResult:
 
     # Gallery always stays local; encoder loads in LocalBackend.detect_and_embed.
     _ensure_gallery()
+    gallery = _current_gallery_snapshot()
 
     # Re-encode the (possibly resized) image so the backend boundary is bytes,
     # not a PIL handle. JPEG quality 92 keeps detection/embedding fidelity high.
@@ -1501,7 +1644,7 @@ def identify(image_bytes: bytes) -> IdentifyResult:
     annotated = _draw_boxes(img.copy(), dets)
     results = []
 
-    if _gallery_emb is not None and detections:
+    if gallery.emb is not None and detections:
         tile_crops: List[Image.Image] = []
         boxes: List[Tuple[int, int, int, int]] = []
         emb_list: List[List[float]] = []
@@ -1512,7 +1655,7 @@ def identify(image_bytes: bytes) -> IdentifyResult:
             emb_list.append(d["embedding"])
 
         query_embs = _as_embeddings(emb_list)
-        similarities = query_embs @ _gallery_emb.T
+        similarities = query_embs @ gallery.emb.T
 
         # Rerank now goes through backend.embed_crops which works on both
         # LocalBackend and ModalBackend (Phase 3a). On Modal it costs one
@@ -1522,6 +1665,7 @@ def identify(image_bytes: bytes) -> IdentifyResult:
                 similarities[i],
                 crop=tile_crops[i] if i < len(tile_crops) else None,
                 rerank=True,
+                gallery=gallery,
             )
             for i in range(len(detections))
         ]
@@ -1567,9 +1711,11 @@ def _gallery_refs_for_candidate(
     thumb_size: int,
     include_thumb: bool = True,
     search_pool: Optional[int] = None,
+    gallery: Optional[_GallerySnapshot] = None,
 ) -> List[dict]:
     """Return top-k gallery refs (serial/crop metadata, optionally with thumbs)."""
-    idxs = _gallery_cat_indices.get(cat_name)
+    snap = gallery if gallery is not None else _current_gallery_snapshot()
+    idxs = snap.cat_indices.get(cat_name)
     if idxs is None or idxs.size == 0:
         return []
     k_target = max(0, int(refs_per or 0))
@@ -1599,7 +1745,7 @@ def _gallery_refs_for_candidate(
             continue
         if abs_idx < 0:
             continue
-        rec = _gallery_record_for_index(abs_idx)
+        rec = _gallery_record_for_index(abs_idx, gallery=snap)
         gpath = str(rec.get("path") or "")
         serial = _coerce_gallery_int(rec.get("serial"))
         crop_num = _coerce_gallery_int(rec.get("crop"))
@@ -1716,7 +1862,8 @@ def identify_boxes(
 
     t0_total = time.perf_counter()
     _ensure_gallery()
-    if _gallery_emb is None or not boxes:
+    gallery = _current_gallery_snapshot()
+    if gallery.emb is None or not boxes:
         return IdentifyResult(boxed_jpeg=b"", results=[])
 
     tile_crops: List[Image.Image] = []
@@ -1758,7 +1905,7 @@ def identify_boxes(
         #The scoring is numpy on the CPU, so there is no device to come back from.
         #This used to matmul on the GPU and then copy the result down, because each
         #.item() in the ranking loop below blocked on pending GPU work.
-        similarities_cpu = query_embs @ _gallery_emb.T
+        similarities_cpu = query_embs @ gallery.emb.T
         embed_ms = (time.perf_counter() - embed_t0) * 1000.0
 
         rank_t0 = time.perf_counter()
@@ -1767,6 +1914,7 @@ def identify_boxes(
                 similarities_cpu[i],
                 crop=tile_crops[i] if i < len(tile_crops) else None,
                 rerank=bool(rerank),
+                gallery=gallery,
             )
             for i in range(similarities_cpu.shape[0])
         ]
@@ -1833,6 +1981,7 @@ def identify_boxes(
                     thumb_size=thumb_size,
                     include_thumb=bool(include_ref_thumbs),
                     search_pool=_LABELER_REF_SEARCH_POOL,
+                    gallery=gallery,
                 )
                 ref_gallery_ms += (time.perf_counter() - t_gallery_refs) * 1000.0
                 if _labeler_ref_ready:
@@ -2194,9 +2343,10 @@ async def warm_labeler_refs(force: bool = False) -> dict:
             needs_upgrade = True
         if not needs_upgrade:
             if _labeler_ref_progress_total <= 0:
+                snap_names = _current_gallery_snapshot().names
                 _labeler_ref_progress_total = max(
                     len(_labeler_ref_cache),
-                    len(set(_gallery_names)) if _gallery_names else 0,
+                    len(set(snap_names)) if snap_names else 0,
                 )
             _labeler_ref_progress_built = max(
                 int(_labeler_ref_progress_built or 0),
@@ -2233,9 +2383,10 @@ async def warm_labeler_refs(force: bool = False) -> dict:
                 progress_hook=_on_progress,
             )
             if _labeler_ref_progress_total <= 0:
+                snap_names = _current_gallery_snapshot().names
                 _labeler_ref_progress_total = max(
                     len(_labeler_ref_cache),
-                    len(set(_gallery_names)) if _gallery_names else 0,
+                    len(set(snap_names)) if snap_names else 0,
                 )
             _labeler_ref_progress_built = int(_labeler_ref_progress_total)
             _labeler_ref_ready = True
@@ -2252,9 +2403,10 @@ async def warm_labeler_refs(force: bool = False) -> dict:
 def labeler_ref_status() -> dict:
     total = int(_labeler_ref_progress_total or 0)
     if total <= 0:
+        snap_names = _current_gallery_snapshot().names
         total = max(
             len(_labeler_ref_cache),
-            len(set(_gallery_names)) if _gallery_names else 0,
+            len(set(snap_names)) if snap_names else 0,
         )
     built = int(_labeler_ref_progress_built or 0)
     if _labeler_ref_ready and built < total:
@@ -2416,21 +2568,23 @@ def manual_review_candidates(
 ) -> List[dict]:
     """Return one ranked candidate row per gallery cat for manual review."""
     _ensure_gallery()
-    if _gallery_emb is None:
+    gallery = _current_gallery_snapshot()
+    if gallery.emb is None:
         return []
     query = _embed_query_from_box(image_bytes, box)
     if query is None:
         return []
-    if not _gallery_names:
+    if not gallery.names:
         return []
     q = _as_embeddings(query).reshape(-1)
-    sims = _gallery_emb @ q
+    sims = gallery.emb @ q
     refs_per_i = max(0, int(refs_per or 0))
     query_ref_limit = max(0, int(query_ref_cat_limit or 0))
     rows = _rank_unique_candidates_for_similarity(
         sims,
         crop=None,
         rerank=bool(rerank),
+        gallery=gallery,
     )
     out: List[dict] = []
     for rank, (cat_name, score, _base_score) in enumerate(rows):
@@ -2444,6 +2598,7 @@ def manual_review_candidates(
                     thumb_size=max(48, int(thumb_size or 96)),
                     include_thumb=False,
                     search_pool=gallery_ref_search_pool,
+                    gallery=gallery,
                 )
             except Exception:
                 refs = []
@@ -2882,6 +3037,8 @@ def _mask_to_abs_polygon(
     *,
     offset_x: float = 0.0,
     offset_y: float = 0.0,
+    scale_x: float = 1.0,
+    scale_y: float = 1.0,
     max_points: int = 96,
 ) -> List[Tuple[float, float]]:
     import numpy as np
@@ -2929,7 +3086,10 @@ def _mask_to_abs_polygon(
         step = max(1, int(math.ceil(len(points_raw) / float(max_points))))
         points_raw = points_raw[::step]
     return [
-        (float(offset_x) + float(x), float(offset_y) + float(y))
+        (
+            float(offset_x) + float(x) * float(scale_x),
+            float(offset_y) + float(y) * float(scale_y),
+        )
         for x, y in points_raw
     ]
 
@@ -2940,6 +3100,8 @@ def _mask_crop_to_overlay_tile(
     local_box: Tuple[float, float, float, float],
     offset_x: float = 0.0,
     offset_y: float = 0.0,
+    scale_x: float = 1.0,
+    scale_y: float = 1.0,
 ) -> Dict[str, Any]:
     import numpy as np
 
@@ -2967,10 +3129,10 @@ def _mask_crop_to_overlay_tile(
         buf = io.BytesIO()
         img.save(buf, format="PNG", optimize=True)
         return {
-            "x1": float(offset_x) + float(x1),
-            "y1": float(offset_y) + float(y1),
-            "x2": float(offset_x) + float(x2),
-            "y2": float(offset_y) + float(y2),
+            "x1": float(offset_x) + float(x1) * float(scale_x),
+            "y1": float(offset_y) + float(y1) * float(scale_y),
+            "x2": float(offset_x) + float(x2) * float(scale_x),
+            "y2": float(offset_y) + float(y2) * float(scale_y),
             "png_b64": base64.b64encode(buf.getvalue()).decode("ascii"),
         }
     except Exception:
@@ -3004,14 +3166,22 @@ def _select_sam_box_from_masks(
     crop_h: int,
     img_w: int,
     img_h: int,
+    scaled_w: Optional[int] = None,
+    scaled_h: Optional[int] = None,
+    rel_detector_scaled: Optional[Tuple[float, float, float, float]] = None,
 ) -> Tuple[Tuple[float, float, float, float], Dict[str, Any]]:
     import numpy as np
 
     if getattr(masks_data, "size", 0) == 0:
         return detector_box, _sam_box_fallback_diag("no_masks")
 
-    dx1, dy1, dx2, dy2 = _int_box_bounds(rel_detector, crop_w, crop_h)
-    detector_area = max(1.0, _box_area(rel_detector))
+    eff_w = int(scaled_w) if scaled_w is not None else int(crop_w)
+    eff_h = int(scaled_h) if scaled_h is not None else int(crop_h)
+    eff_rel_detector = rel_detector_scaled if rel_detector_scaled is not None else rel_detector
+    dx1, dy1, dx2, dy2 = _int_box_bounds(eff_rel_detector, eff_w, eff_h)
+    detector_area = max(1.0, _box_area(eff_rel_detector))
+    scale_x = (float(crop_w) / float(eff_w)) if eff_w > 0 else 1.0
+    scale_y = (float(crop_h) / float(eff_h)) if eff_h > 0 else 1.0
     candidates: List[Dict[str, Any]] = []
     for mask_idx in range(int(masks_data.shape[0])):
         mask = masks_data[mask_idx].astype(bool)
@@ -3034,22 +3204,30 @@ def _select_sam_box_from_masks(
             float(rmax + 1),
         )
         abs_box = (
-            float(gx1) + local_box[0],
-            float(gy1) + local_box[1],
-            float(gx1) + local_box[2],
-            float(gy1) + local_box[3],
+            float(gx1) + local_box[0] * scale_x,
+            float(gy1) + local_box[1] * scale_y,
+            float(gx1) + local_box[2] * scale_x,
+            float(gy1) + local_box[3] * scale_y,
         )
         area_ratio = _box_area(local_box) / detector_area if detector_area > 0 else 0.0
         detector_mask_ratio = float(detector_pixels) / float(mask_area)
         detector_coverage = float(detector_pixels) / float(detector_area)
         candidates.append({
             "box": abs_box,
-            "polygon": _mask_to_abs_polygon(mask, offset_x=float(gx1), offset_y=float(gy1)),
+            "polygon": _mask_to_abs_polygon(
+                mask,
+                offset_x=float(gx1),
+                offset_y=float(gy1),
+                scale_x=scale_x,
+                scale_y=scale_y,
+            ),
             "mask_tile": _mask_crop_to_overlay_tile(
                 mask,
                 local_box=local_box,
                 offset_x=float(gx1),
                 offset_y=float(gy1),
+                scale_x=scale_x,
+                scale_y=scale_y,
             ),
             "outside_guard_ratio": 0.0,
             "detector_mask_ratio": detector_mask_ratio,
@@ -3103,15 +3281,61 @@ def _sam_refine_one_box(
     rel_prompt = _clip_box_xyxy(rel_prompt, crop_w, crop_h)
     rel_detector = _clip_box_xyxy(rel_detector, crop_w, crop_h)
 
+    scaled_w, scaled_h = crop_w, crop_h
+    rel_prompt_scaled = rel_prompt
+    rel_detector_scaled = rel_detector
     try:
-        from .backend import get_backend
+        from .backend import LocalBackend, get_backend
         # Encode the numpy crop as JPEG bytes for the backend boundary. SAM is
         # robust to JPEG q=92; bandwidth savings vs PNG matter on ModalBackend.
         from PIL import Image as _PILImage
+        backend = get_backend()
+        sam_max_dim = int(getattr(settings, "cv_sam_max_dim", 1024) or 0)
+        if (
+            not isinstance(backend, LocalBackend)
+            and sam_max_dim > 0
+            and max(crop_w, crop_h) > sam_max_dim
+        ):
+            down_scale = float(sam_max_dim) / float(max(crop_w, crop_h))
+            scaled_w = max(1, min(sam_max_dim, int(round(crop_w * down_scale))))
+            scaled_h = max(1, min(sam_max_dim, int(round(crop_h * down_scale))))
+            down_x = float(scaled_w) / float(crop_w)
+            down_y = float(scaled_h) / float(crop_h)
+            rel_prompt_scaled = _clip_box_xyxy(
+                (
+                    rel_prompt[0] * down_x,
+                    rel_prompt[1] * down_y,
+                    rel_prompt[2] * down_x,
+                    rel_prompt[3] * down_y,
+                ),
+                scaled_w,
+                scaled_h,
+            )
+            rel_detector_scaled = _clip_box_xyxy(
+                (
+                    rel_detector[0] * down_x,
+                    rel_detector[1] * down_y,
+                    rel_detector[2] * down_x,
+                    rel_detector[3] * down_y,
+                ),
+                scaled_w,
+                scaled_h,
+            )
         crop_pil = _PILImage.fromarray(crop)
-        _buf = io.BytesIO()
-        crop_pil.save(_buf, format="JPEG", quality=92)
-        masks_data = get_backend().sam_refine_crop(_buf.getvalue(), list(rel_prompt))
+        resized_pil = None
+        try:
+            out_pil = crop_pil
+            if (scaled_w, scaled_h) != (crop_w, crop_h):
+                resized_pil = crop_pil.resize((scaled_w, scaled_h), _PILImage.Resampling.BILINEAR)
+                out_pil = resized_pil
+            _buf = io.BytesIO()
+            out_pil.save(_buf, format="JPEG", quality=92)
+            crop_bytes = _buf.getvalue()
+        finally:
+            if resized_pil is not None:
+                resized_pil.close()
+            crop_pil.close()
+        masks_data = backend.sam_refine_crop(crop_bytes, list(rel_prompt_scaled))
     except TimeoutError:
         raise
     except Exception as e:
@@ -3129,6 +3353,9 @@ def _sam_refine_one_box(
         crop_h=crop_h,
         img_w=img_w,
         img_h=img_h,
+        scaled_w=scaled_w,
+        scaled_h=scaled_h,
+        rel_detector_scaled=rel_detector_scaled,
     )
 
 
@@ -3593,67 +3820,46 @@ def warm_labeler_detector() -> dict:
 def get_all_cats() -> List[str]:
     """Return sorted list of all unique cat names from the gallery."""
     _ensure_gallery()
-    if not _gallery_names:
+    gallery = _current_gallery_snapshot()
+    if not gallery.names:
         return []
-    return sorted(set(_gallery_names))
+    return sorted(set(gallery.names))
 
 
 def refresh_gallery(path: Optional[str] = None) -> dict:
     """Reload gallery tensors from disk without waiting for process restart."""
-    global _gallery_emb, _gallery_names, _gallery_paths, _gallery_records, _labeler_ref_cache, _labeler_ref_ready, _labeler_ref_task
+    global _labeler_ref_cache, _labeler_ref_ready, _labeler_ref_task
     global _labeler_ref_progress_total, _labeler_ref_progress_built
     global _manual_ref_cache, _manual_ref_ready, _manual_ref_task, _manual_ref_progress_total, _manual_ref_progress_built, _manual_ref_per_cat
     global _thumb_cache, _resolved_gallery_path_cache, _gallery_crop_roots
     try:
-        if path:
-            settings.cv_gallery_path = str(path)
-        target = str(settings.cv_gallery_path or "").strip()
-        target_path = Path(target)
-        if target and (not target_path.exists() or target_path.stat().st_size == 0):
-            fallback = _find_latest_local_gallery()
-            if fallback and str(fallback) != target:
-                target = fallback
-                settings.cv_gallery_path = str(fallback)
-                target_path = Path(target)
-        if not target_path.exists() or target_path.stat().st_size == 0:
-            raise RuntimeError(f"Gallery file is missing or empty: {target}. Please run a gallery retrain.")
-        from . import gallery_file
+        snapshot, target = _load_gallery_snapshot(path)
 
-        gal_data = gallery_file.read_gallery(target)
-        emb = _l2_normalize(gal_data["emb"])
-        idx_to_class = gal_data.get("idx_to_class") or {v: k for k, v in gal_data["class_to_idx"].items()}
-        names = [idx_to_class[int(i)] for i in gal_data["label"]]
-        raw_paths = gal_data.get("path") or []
-        raw_records = gal_data.get("records") or []
-        records, paths = _build_gallery_runtime_metadata(names, raw_paths, raw_records)
-
-        _gallery_emb = emb
-        _gallery_names = names
-        _gallery_paths = paths
-        _gallery_records = records
-        _rebuild_gallery_cat_indices()
-        # Force ref cache rebuild against newest gallery.
-        _labeler_ref_cache = {}
-        _labeler_ref_ready = False
-        _labeler_ref_task = None
-        _labeler_ref_progress_total = 0
-        _labeler_ref_progress_built = 0
-        _manual_ref_cache = {}
-        _manual_ref_ready = False
-        _manual_ref_task = None
-        _manual_ref_progress_total = 0
-        _manual_ref_progress_built = 0
-        _manual_ref_per_cat = 0
-        _thumb_cache = {}
-        _resolved_gallery_path_cache = {}
-        _gallery_crop_roots = None
+        with _gallery_lock:
+            settings.cv_gallery_path = str(target)
+            _publish_gallery_snapshot(snapshot)
+            # Force ref cache rebuild against newest gallery.
+            _labeler_ref_cache = {}
+            _labeler_ref_ready = False
+            _labeler_ref_task = None
+            _labeler_ref_progress_total = 0
+            _labeler_ref_progress_built = 0
+            _manual_ref_cache = {}
+            _manual_ref_ready = False
+            _manual_ref_task = None
+            _manual_ref_progress_total = 0
+            _manual_ref_progress_built = 0
+            _manual_ref_per_cat = 0
+            _thumb_cache = {}
+            _resolved_gallery_path_cache = {}
+            _gallery_crop_roots = None
 
         return {
             "ok": True,
             "path": str(target),
-            "embeddings": int(emb.shape[0]),
-            "cats": int(len(set(names))),
-            "records": int(len(records)),
+            "embeddings": int(snapshot.emb.shape[0]) if snapshot.emb is not None else 0,
+            "cats": int(len(set(snapshot.names))),
+            "records": int(len(snapshot.records)),
         }
     except Exception as e:
         log_action("viz_gallery_refresh_error", "error", str(e))

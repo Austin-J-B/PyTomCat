@@ -39,8 +39,20 @@ function extractFunction(name) {
     const marker = '    function ' + name + '(';
     const start = SRC.indexOf(marker);
     if (start < 0) throw new Error('function not found in labeler.js: ' + name);
+    let parenDepth = 0;
+    let bodySearchStart = start;
+    for (let i = start + marker.length - 1; i < SRC.length; i++) {
+        if (SRC[i] === '(') parenDepth++;
+        else if (SRC[i] === ')') {
+            parenDepth--;
+            if (parenDepth === 0) {
+                bodySearchStart = i + 1;
+                break;
+            }
+        }
+    }
     let depth = 0;
-    for (let j = SRC.indexOf('{', start); j < SRC.length; j++) {
+    for (let j = SRC.indexOf('{', bodySearchStart); j < SRC.length; j++) {
         if (SRC[j] === '{') depth++;
         else if (SRC[j] === '}') {
             depth--;
@@ -342,6 +354,8 @@ function testLoaderCeilings() {
         String(num('ITEM_CONTEXT_ATTEMPTED_MAX')));
     check('in-flight ref loads have a timeout', num('REF_IMAGE_LOAD_TIMEOUT_MS') > 0,
         String(num('REF_IMAGE_LOAD_TIMEOUT_MS')));
+    check('in-flight full-photo prefetches have a timeout', num('IMAGE_PREFETCH_LOAD_TIMEOUT_MS') > 0,
+        String(num('IMAGE_PREFETCH_LOAD_TIMEOUT_MS')));
 
     // A dead ref must stop retrying; every retry schedules a sidebar refresh.
     const retry = extractFunction('_scheduleRefImageRetry');
@@ -649,8 +663,9 @@ function testTeardownAndResetCleanup() {
     const api = new Function(
         'history', 'samMaskImageCache', 'itemContextCache', 'itemContextInFlight',
         'itemContextFetchAttempted', 'detectPrefetch', 'predCache',
-        'let labelerActive = true; let labelerRequestController = { abort() {} };'
+        'let boxEditRevision = 0; let loadPredictionsQueued = false; let labelerActive = true; let labelerRequestController = { abort() {} };'
         + 'let loadCurrentItemModeToken = 0; let imageLoadToken = 0; let activeImageLoadToken = 0;'
+        + 'let imageElement = null; let activeDisplayImage = null;'
         + 'let isPanning = false; let panMoved = false; let suppressClick = false;'
         + 'let manualSearchDebounceTimer = null; let classifierWarmDisplayPct = 0;'
         + 'let classifierWarmItemKey = ""; let classifierWarmStartedAt = 0;'
@@ -667,7 +682,8 @@ function testTeardownAndResetCleanup() {
         + 'let initialDetectWarmDone = true; let initialClassifyWarmDone = true;'
         + 'let predCacheEpoch = 0; let prefetchInFlight = new Set(); let prefetchRunning = false;'
         + 'let prefetchRequested = false; let imagePrefetch = new Map(); let imagePrefetchState = new Map();'
-        + 'let imagePrefetchQueue = []; let imagePrefetchQueued = new Set(); let imagePrefetchWorkerRunning = false;'
+        + 'let imagePrefetchQueue = []; let imagePrefetchQueued = new Set(); let imagePrefetchInFlight = new Set();'
+        + 'let imagePrefetchWatchdogs = new Map(); let imagePrefetchWorkerRunning = false;'
         + 'let cachedImagePathByIntent = new Map(); let cachedImagePathLatest = new Map();'
         + 'let cachedImagePathProbeInFlight = new Set(); let cachedImagePathProbeTs = new Map();'
         + 'let imagePrefetchRetryTimers = new Map(); let refImagePrefetch = new Map();'
@@ -685,6 +701,7 @@ function testTeardownAndResetCleanup() {
         + 'let manualPrefetchRequested = false; let pendingUndoRestore = null;'
         + 'let prefetchedClaims = new Map(); let currentSamMaskTiles = [{ png_b64: "abc" }];'
         + 'function _maybeReportRenderPerf() {} function releaseCurrentClaim() {} function stopMovementLoop() {}'
+        + 'function cancelScheduledCanvasDraw() {}'
         + 'function stopRetrainStatusPoll() {} function stopWarmLoop() {} function togglePrefetchTimer() {}'
         + 'function resetAutoSkipStreak() {} function updateFlagButtonState() {} function setWarmOverlay() {}'
         + 'function _refQueueReset() {} function _cancelClassifyItemLoadOverlayWait() {}\n'
@@ -692,7 +709,7 @@ function testTeardownAndResetCleanup() {
         + extractFunction('_clearSamMaskImageCache') + '\n'
         + extractFunction('resetPredCache') + '\n'
         + extractFunction('teardownLabeler') + '\n'
-        + 'return { resetPredCache, teardownLabeler };'
+        + 'return { resetPredCache, teardownLabeler, imagePrefetchInFlight, imagePrefetchWatchdogs };'
     )(history, samMaskImageCache, itemContextCache, itemContextInFlight, itemContextFetchAttempted, detectPrefetch, predCache);
 
     api.teardownLabeler();
@@ -704,12 +721,211 @@ function testTeardownAndResetCleanup() {
     check('teardownLabeler clears detectPrefetch and predCache',
         detectPrefetch.size === 0 && predCache.size === 0);
 
-    // Also verify resetPredCache clears samMaskImageCache directly.
+    // Also verify resetPredCache clears samMaskImageCache, imagePrefetchInFlight, and imagePrefetchWatchdogs directly.
     const samImg2 = { onload: () => {}, onerror: () => {}, src: 'data:image/png;base64,xyz' };
     samMaskImageCache.set('k2', samImg2);
+    let staleWatchdogFired = false;
+    api.imagePrefetchInFlight.add('101');
+    api.imagePrefetchWatchdogs.set('101', setTimeout(() => { staleWatchdogFired = true; }, 60000));
     api.resetPredCache();
     check('resetPredCache clears samMaskImageCache and releases Image handles',
         samMaskImageCache.size === 0 && samImg2.onload === null && samImg2.onerror === null && samImg2.src === '');
+    check('resetPredCache clears imagePrefetchInFlight and imagePrefetchWatchdogs',
+        api.imagePrefetchInFlight.size === 0 && api.imagePrefetchWatchdogs.size === 0 && !staleWatchdogFired);
+}
+
+function testImagePrefetchSlidingSlotsAndTimeout() {
+    console.log('image prefetch sliding slots and load timeout');
+    const PARALLEL = readConst('IMAGE_PREFETCH_PARALLEL');
+    const LOAD_TIMEOUT_MS = readConst('IMAGE_PREFETCH_LOAD_TIMEOUT_MS');
+    const RETRY_BASE_MS = readConst('IMAGE_PREFETCH_RETRY_BASE_MS');
+    const RETRY_MAX_MS = readConst('IMAGE_PREFETCH_RETRY_MAX_MS');
+    const RETRY_MAX_ATTEMPTS = readConst('IMAGE_PREFETCH_RETRY_MAX_ATTEMPTS');
+    const PREFETCH_MAX = readConst('IMAGE_PREFETCH_MAX');
+
+    let nowMs = 100000;
+    let nextTimerId = 1;
+    const timers = new Map();
+    const fakeSetTimeout = (fn, delay) => {
+        const id = nextTimerId++;
+        timers.set(id, { fn, runAt: nowMs + Math.max(0, Number(delay || 0)) });
+        return id;
+    };
+    const fakeClearTimeout = (id) => {
+        timers.delete(id);
+    };
+    const advanceTime = (ms) => {
+        const target = nowMs + ms;
+        while (true) {
+            let earliestId = null;
+            let earliest = null;
+            for (const [id, entry] of timers.entries()) {
+                if (entry.runAt <= target && (!earliest || entry.runAt < earliest.runAt)) {
+                    earliest = entry;
+                    earliestId = id;
+                }
+            }
+            if (!earliest) break;
+            timers.delete(earliestId);
+            nowMs = earliest.runAt;
+            earliest.fn();
+        }
+        nowMs = target;
+    };
+
+    const createdImages = [];
+    class FakeImage {
+        constructor() {
+            this.onload = null;
+            this.onerror = null;
+            this.decoding = '';
+            this.loading = '';
+            this.naturalWidth = 0;
+            this.naturalHeight = 0;
+            this.complete = false;
+            this._src = '';
+            createdImages.push(this);
+        }
+        get src() { return this._src; }
+        set src(v) { this._src = String(v || ''); }
+    }
+
+    const fakeDate = { now: () => nowMs };
+    const env = new Function(
+        'Image', 'setTimeout', 'clearTimeout', 'Date',
+        'IMAGE_PREFETCH_PARALLEL', 'IMAGE_PREFETCH_LOAD_TIMEOUT_MS',
+        'IMAGE_PREFETCH_RETRY_BASE_MS', 'IMAGE_PREFETCH_RETRY_MAX_MS',
+        'IMAGE_PREFETCH_RETRY_MAX_ATTEMPTS', 'IMAGE_PREFETCH_MAX',
+        'let boxEditRevision = 0; let loadPredictionsQueued = false; let labelerActive = true; let currentItem = null; const FLAG_PREFETCH_RETRY_FIX = true;'
+        + 'let imagePrefetch = new Map(); let imagePrefetchState = new Map();'
+        + 'let imagePrefetchRetryTimers = new Map(); let imagePrefetchQueue = [];'
+        + 'let imagePrefetchQueued = new Set(); let imagePrefetchInFlight = new Set();'
+        + 'let imagePrefetchWatchdogs = new Map(); let imagePrefetchWorkerRunning = false;'
+        + 'const started = [];'
+        + 'function buildCachedImageUrl(serial, opts) { started.push(Number(serial)); return "/img/" + serial + (opts && opts.cacheBust ? "?cb=" + opts.cacheBust : ""); }\n'
+        + extractFunction('_imagePrefetchKey') + '\n'
+        + extractFunction('_clearImagePrefetchRetryTimer') + '\n'
+        + extractFunction('_clearImagePrefetchWatchdog') + '\n'
+        + extractFunction('_scheduleImagePrefetchRetry') + '\n'
+        + extractFunction('queueImagePrefetchSerial') + '\n'
+        + extractFunction('processImagePrefetchQueue') + '\n'
+        + extractFunction('_applyImageCrossOrigin') + '\n'
+        + extractFunction('prefetchImageSerial') + '\n'
+        + extractFunction('_evictImagePrefetchOverflow') + '\n'
+        + 'return { queueImagePrefetchSerial, processImagePrefetchQueue, prefetchImageSerial,'
+        + '  imagePrefetch, imagePrefetchState, imagePrefetchRetryTimers, imagePrefetchQueue,'
+        + '  imagePrefetchQueued, imagePrefetchInFlight, imagePrefetchWatchdogs, started,'
+        + '  setActive: (v) => { labelerActive = !!v; } };'
+    )(
+        FakeImage, fakeSetTimeout, fakeClearTimeout, fakeDate,
+        PARALLEL, LOAD_TIMEOUT_MS, RETRY_BASE_MS, RETRY_MAX_MS, RETRY_MAX_ATTEMPTS, PREFETCH_MAX
+    );
+
+    // 1. Fill all parallel slots: 101 (will stall), 102, 103, plus 104 queued behind them.
+    env.queueImagePrefetchSerial(101);
+    env.queueImagePrefetchSerial(102);
+    env.queueImagePrefetchSerial(103);
+    env.queueImagePrefetchSerial(104);
+
+    check('launches up to IMAGE_PREFETCH_PARALLEL loads immediately',
+        env.started.join(',') === '101,102,103' && env.imagePrefetchInFlight.size === PARALLEL,
+        'started=' + env.started.join(',') + ' inFlight=' + env.imagePrefetchInFlight.size);
+
+    // 2. Enqueue high-priority serial 999 while 101 is stalled; settle 102 immediately.
+    env.queueImagePrefetchSerial(999, { priority: 'high' });
+    const img102 = env.imagePrefetch.get('102').img;
+    img102.naturalWidth = 800;
+    img102.naturalHeight = 600;
+    img102.complete = true;
+    img102.onload();
+
+    check('stalled photo does not block high-priority serial when another slot settles',
+        env.started.join(',') === '101,102,103,999'
+        && env.imagePrefetchState.get('102').state === 'ready'
+        && env.imagePrefetchState.get('999').state === 'loading'
+        && env.imagePrefetchInFlight.size === PARALLEL,
+        'started=' + env.started.join(','));
+
+    // 3. Early-returning serials (already ready 102, already loading 103, backed-off 105) do not consume slots.
+    env.imagePrefetchState.set('105', { state: 'error', attempts: 1, nextRetryTs: nowMs + 60000, error: 'load_error', updatedAt: nowMs });
+    env.imagePrefetchQueue.unshift({ serial: 105, force: false, cacheBust: null });
+    env.imagePrefetchQueue.unshift({ serial: 103, force: false, cacheBust: null });
+    env.imagePrefetchQueue.unshift({ serial: 102, force: false, cacheBust: null });
+    const img999 = env.imagePrefetch.get('999').img;
+    img999.naturalWidth = 800;
+    img999.naturalHeight = 600;
+    img999.complete = true;
+    img999.onload();
+
+    check('early-returning serials are skipped without consuming a concurrency slot',
+        env.started.join(',') === '101,102,103,999,104'
+        && env.imagePrefetchInFlight.has('104')
+        && !env.imagePrefetchInFlight.has('105'),
+        'started=' + env.started.join(','));
+
+    // Settle 103 and 104 so only stalled 101 remains in flight; queue 106 behind it.
+    for (const k of ['103', '104']) {
+        const im = env.imagePrefetch.get(k).img;
+        im.naturalWidth = 640;
+        im.naturalHeight = 480;
+        im.complete = true;
+        im.onload();
+    }
+    check('only stalled serial remains in flight with active watchdog',
+        env.imagePrefetchInFlight.size === 1
+        && env.imagePrefetchInFlight.has('101')
+        && env.imagePrefetchWatchdogs.has('101'),
+        'inFlight=' + env.imagePrefetchInFlight.size);
+
+    // 4. Advance clock to IMAGE_PREFETCH_LOAD_TIMEOUT_MS so stalled 101 times out.
+    const img101 = env.imagePrefetch.get('101').img;
+    advanceTime(LOAD_TIMEOUT_MS);
+    const st101 = env.imagePrefetchState.get('101');
+    check('stalled photo transitions to error with load_timeout after timeout',
+        st101 && st101.state === 'error' && st101.error === 'load_timeout'
+        && st101.attempts === 1 && st101.nextRetryTs > nowMs,
+        JSON.stringify(st101));
+    check('timed-out image detaches handlers, clears src, frees slot, and schedules retry',
+        img101.onload === null && img101.onerror === null && img101.src === ''
+        && !env.imagePrefetchInFlight.has('101')
+        && !env.imagePrefetchWatchdogs.has('101')
+        && env.imagePrefetchRetryTimers.has('101'));
+
+    // Clear scheduled retry timer for 101 before testing forced reload superseding an in-flight load.
+    for (const id of env.imagePrefetchRetryTimers.values()) fakeClearTimeout(id);
+    env.imagePrefetchRetryTimers.clear();
+
+    // 5. Forced reload supersedes in-flight load: prior watchdog is cleared and stale callback is ignored.
+    env.prefetchImageSerial(201);
+    const firstImg201 = env.imagePrefetch.get('201').img;
+    const firstWatchdog201 = env.imagePrefetchWatchdogs.get('201');
+    const savedOnload = firstImg201.onload;
+
+    env.prefetchImageSerial(201, { force: true, cacheBust: 12345 });
+    const secondImg201 = env.imagePrefetch.get('201').img;
+    const secondWatchdog201 = env.imagePrefetchWatchdogs.get('201');
+
+    // Simulate a late callback from the superseded image.
+    firstImg201.naturalWidth = 100;
+    firstImg201.naturalHeight = 100;
+    if (savedOnload) savedOnload();
+
+    check('forced reload clears prior watchdog and ignores stale callback',
+        firstWatchdog201 !== secondWatchdog201
+        && !timers.has(firstWatchdog201)
+        && timers.has(secondWatchdog201)
+        && firstImg201.onload === null && firstImg201.src === ''
+        && env.imagePrefetchInFlight.has('201')
+        && env.imagePrefetchState.get('201').state === 'loading');
+
+    // Now finish the superseding image cleanly.
+    secondImg201.naturalWidth = 1024;
+    secondImg201.naturalHeight = 768;
+    secondImg201.onload();
+    check('superseding forced reload completes cleanly and releases slot',
+        env.imagePrefetchState.get('201').state === 'ready'
+        && !env.imagePrefetchInFlight.has('201')
+        && !env.imagePrefetchWatchdogs.has('201'));
 }
 
 console.log('labeler render/loader regression tests\n');
@@ -724,6 +940,7 @@ testItemContextCacheBounds();
 testSamMaskImageCacheAndRefEviction();
 testUndoHistoryBounds();
 testTeardownAndResetCleanup();
+testImagePrefetchSlidingSlotsAndTimeout();
 
 if (FAILURES.length) {
     console.log('\n%d FAILED: %s', FAILURES.length, FAILURES.join(', '));

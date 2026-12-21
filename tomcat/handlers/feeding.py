@@ -6,6 +6,7 @@ from __future__ import annotations
 import asyncio
 import json
 import os
+import time
 from dataclasses import dataclass
 from datetime import datetime, timedelta, date
 from pathlib import Path
@@ -612,6 +613,23 @@ def _canonical_station(station: Optional[str]) -> Optional[str]:
 
 #------------- Local feeding checklist store -------------
 #Checklist state is persisted locally in NDJSON for fast reads and updates.
+#Parsed checklist data is cached by (st_mtime, st_size) with a short monotonic
+#stat interval so GET, POST, and Discord inquiry paths avoid repeated full-file
+#synchronous disk reads on the event loop.
+_CHECKLIST_CACHE: Optional[dict] = None
+_CHECKLIST_CACHE_STAMP: Optional[Tuple[float, int]] = None
+_CHECKLIST_CACHE_CHECKED_MONO: float = float("-inf")
+_CHECKLIST_STAT_INTERVAL_SEC: float = 2.0
+
+
+def _checklist_file_stamp(path: Path) -> Optional[Tuple[float, int]]:
+    try:
+        stat = path.stat()
+    except OSError:
+        return None
+    return (stat.st_mtime, stat.st_size)
+
+
 def _read_checklist_ndjson(path: Path) -> dict:
     stations: list[str] = []
     days: Dict[str, Dict[str, bool]] = {}
@@ -648,31 +666,73 @@ def _read_checklist_ndjson(path: Path) -> dict:
 
 
 def _save_checklist_ndjson(stations: list[str], days: Dict[str, Dict[str, bool]], meta: Dict[str, Any]) -> None:
+    global _CHECKLIST_CACHE, _CHECKLIST_CACHE_STAMP, _CHECKLIST_CACHE_CHECKED_MONO
     FEEDING_CHECKLIST_PATH.parent.mkdir(parents=True, exist_ok=True)
     tmp = FEEDING_CHECKLIST_PATH.with_name(FEEDING_CHECKLIST_PATH.name + ".tmp")
-    with open(tmp, "w", encoding="utf-8") as f:
-        if stations:
-            f.write(json.dumps({"stations": stations}, separators=(",", ":")) + "\n")
-        for iso in sorted(days.keys()):
-            f.write(json.dumps({"date": iso, "status": days[iso]}, separators=(",", ":")) + "\n")
-        f.write(json.dumps({"meta": meta or {}}, separators=(",", ":")) + "\n")
-    tmp.replace(FEEDING_CHECKLIST_PATH)
+    try:
+        with open(tmp, "w", encoding="utf-8") as f:
+            if stations:
+                f.write(json.dumps({"stations": stations}, separators=(",", ":")) + "\n")
+            for iso in sorted(days.keys()):
+                f.write(json.dumps({"date": iso, "status": days[iso]}, separators=(",", ":")) + "\n")
+            f.write(json.dumps({"meta": meta or {}}, separators=(",", ":")) + "\n")
+        tmp.replace(FEEDING_CHECKLIST_PATH)
+    except Exception:
+        try:
+            tmp.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
+    _CHECKLIST_CACHE = {
+        "stations": list(stations),
+        "days": {iso: dict(day) for iso, day in days.items()},
+        "meta": dict(meta or {}),
+    }
+    _CHECKLIST_CACHE_STAMP = _checklist_file_stamp(FEEDING_CHECKLIST_PATH)
+    _CHECKLIST_CACHE_CHECKED_MONO = time.monotonic()
 
 
 def _load_feeding_checklist_data() -> dict:
-    data = _read_checklist_ndjson(FEEDING_CHECKLIST_PATH)
+    """Return cached parsed checklist data, reloading only when the file changes.
+
+    Callers must not mutate the returned structures in place.
+    """
+    global _CHECKLIST_CACHE, _CHECKLIST_CACHE_STAMP, _CHECKLIST_CACHE_CHECKED_MONO
+    now = time.monotonic()
+    if _CHECKLIST_CACHE is not None and (now - _CHECKLIST_CACHE_CHECKED_MONO) < _CHECKLIST_STAT_INTERVAL_SEC:
+        return _CHECKLIST_CACHE
+
+    stamp = _checklist_file_stamp(FEEDING_CHECKLIST_PATH)
+    _CHECKLIST_CACHE_CHECKED_MONO = now
+    if _CHECKLIST_CACHE is not None and _CHECKLIST_CACHE_STAMP == stamp:
+        return _CHECKLIST_CACHE
+
+    data = _read_checklist_ndjson(FEEDING_CHECKLIST_PATH) if stamp is not None else {
+        "stations": [],
+        "days": {},
+        "meta": {},
+    }
     if not data.get("stations") and not data.get("days") and FEEDING_CHECKLIST_PATH_LEGACY.exists():
         legacy = _load_json(str(FEEDING_CHECKLIST_PATH_LEGACY), {"stations": [], "days": {}, "meta": {}})
-        legacy["stations"] = legacy.get("stations") or []
-        legacy["days"] = legacy.get("days") or {}
-        legacy["meta"] = legacy.get("meta") or {}
-        #migrate forward
-        _save_checklist_ndjson(legacy["stations"], legacy["days"], legacy["meta"])
-        return legacy
-    data["stations"] = data.get("stations") or []
-    data["days"] = data.get("days") or {}
-    data["meta"] = data.get("meta") or {}
-    return data
+        stations = list(legacy.get("stations") or [])
+        raw_days = legacy.get("days") or {}
+        days: Dict[str, Dict[str, bool]] = {
+            str(iso): {k: bool(v) for k, v in status.items()}
+            for iso, status in raw_days.items()
+            if isinstance(status, dict)
+        }
+        meta = dict(legacy.get("meta") or {})
+        #migrate forward (_save_checklist_ndjson refreshes the cache and stamp)
+        _save_checklist_ndjson(stations, days, meta)
+        return _CHECKLIST_CACHE  # type: ignore[return-value]
+    normalized = {
+        "stations": data.get("stations") or [],
+        "days": data.get("days") or {},
+        "meta": data.get("meta") or {},
+    }
+    _CHECKLIST_CACHE = normalized
+    _CHECKLIST_CACHE_STAMP = stamp
+    return normalized
 
 
 def _station_universe(existing: Optional[dict] = None) -> List[str]:
@@ -704,18 +764,25 @@ def get_feeding_snapshot(date_from: Optional[str] = None, date_to: Optional[str]
 
     data = _load_feeding_checklist_data()
     stations = _station_universe(data)
+    all_days = data.get("days", {})
     days: Dict[str, Dict[str, bool]] = {}
-    for iso, day in data.get("days", {}).items():
-        try:
-            d = datetime.fromisoformat(iso).date()
-        except Exception:
-            continue
-        if d_from and d < d_from:
-            continue
-        if d_to and d > d_to:
-            continue
-        #Normalize day map to known stations
-        days[iso] = {st: bool(day.get(st, False)) for st in stations}
+    if d_from is not None and d_to is not None and d_from == d_to:
+        target_iso = d_from.isoformat()
+        day = all_days.get(target_iso)
+        if day is not None:
+            days[target_iso] = {st: bool(day.get(st, False)) for st in stations}
+    else:
+        for iso, day in all_days.items():
+            try:
+                d = datetime.fromisoformat(iso).date()
+            except Exception:
+                continue
+            if d_from and d < d_from:
+                continue
+            if d_to and d > d_to:
+                continue
+            #Normalize day map to known stations
+            days[iso] = {st: bool(day.get(st, False)) for st in stations}
 
     return {
         "stations": stations,
@@ -734,20 +801,21 @@ async def set_feeding_day_status(date_iso: str, status: Dict[str, Any]) -> dict:
     async with _FEEDING_CHECKLIST_LOCK:
         data = _load_feeding_checklist_data()
         stations = set(_station_universe(data))
-        day: Dict[str, bool] = data.get("days", {}).get(clean_date, {})
+        existing_days = data.get("days", {})
+        days: Dict[str, Dict[str, bool]] = dict(existing_days)
+        day: Dict[str, bool] = dict(existing_days.get(clean_date, {}))
         for st, val in status.items():
             canon = _canonical_station(st) or st
             if not canon:
                 continue
             stations.add(canon)
             day[canon] = bool(val)
-        data["stations"] = sorted(stations)
-        data["days"][clean_date] = day
-        meta = data.get("meta", {}) or {}
+        next_stations = sorted(stations)
+        days[clean_date] = day
+        meta = dict(data.get("meta", {}) or {})
         meta["updated_at"] = _now_iso()
-        data["meta"] = meta
-        _save_checklist_ndjson(data["stations"], data["days"], meta)
-        return {clean_date: {st: bool(day.get(st, False)) for st in data["stations"]}}
+        _save_checklist_ndjson(next_stations, days, meta)
+        return {clean_date: {st: bool(day.get(st, False)) for st in next_stations}}
 
 def _parse_date_str(s: str) -> Optional[str]:
     """Parse common date formats to ISO YYYY-MM-DD."""

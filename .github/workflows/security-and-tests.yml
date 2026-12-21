@@ -45,6 +45,7 @@ jobs:
           python scripts/test_blocking_check.py
           python scripts/test_web_security.py
           python scripts/test_static_assets.py
+          python scripts/test_labeler_media_caching.py
           python scripts/test_authorized_json.py
           python scripts/test_rate_limit_and_auth.py
           python scripts/test_subrequest_parsing.py
@@ -80,6 +81,7 @@ jobs:
           python scripts/test_intent_router.py
           python scripts/test_logger.py
           python scripts/test_schedule_store.py
+          python scripts/test_feeding_checklist.py
           python scripts/test_vision_handlers.py
           python scripts/test_profile_cache.py
           python scripts/test_image_budget.py
@@ -87,6 +89,8 @@ jobs:
           python scripts/test_no_torch_import.py
           python scripts/test_tomcatgpt.py
           python scripts/test_embed_backend_boundary.py
+          python scripts/test_vision_concurrency.py
+          python scripts/test_modal_rpc_downscale.py
           python scripts/test_image_decode.py
           python scripts/test_log_isolation.py
 
@@ -94,6 +98,14 @@ jobs:
         run: |
           node scripts/test_labeler_api.js
           node scripts/test_labeler_save_queue.js
+          node scripts/test_labeler_manual_prefetch.js
           node scripts/test_ui_security.js
           node scripts/test_discord_sdk_lazy_load.js
           node scripts/test_lazy_bootstrap.js
+          node scripts/test_labeler_canvas_perf.js
+          node scripts/test_schedule_keydown.js
+          node scripts/test_labeler_lifecycle.js
+          node scripts/test_labeler_prediction_queue.js
+          node scripts/test_labeler_prefetch.js
+          node scripts/test_labeler_readiness.js
+          node scripts/test_labeler_render.js

@@ -45,7 +45,8 @@
     const IMAGE_PREFETCH_PARALLEL = 3;
     const IMAGE_PREFETCH_RESTART_MS = 60000;
     const IMAGE_PREFETCH_AHEAD_DETECT = 4;
-    const DETECT_PREFETCH_CONCURRENCY = 1;
+    const DETECT_PREFETCH_AHEAD = 6;
+    const DETECT_PREFETCH_CONCURRENCY = 2;
     const DETECT_PREFETCH_COOLDOWN_MS = 1000;
     const DETECT_REFINE_PREFETCH_AHEAD = 0;
     const DETECT_REFINE_COOLDOWN_MS = 12000;
@@ -146,6 +147,7 @@
     const IMAGE_PREFETCH_RETRY_MAX_MS = 20000;
     const IMAGE_PREFETCH_RETRY_MAX_ATTEMPTS = 5;
     const IMAGE_PREFETCH_STALL_BYPASS_MS = 2800;
+    const IMAGE_PREFETCH_LOAD_TIMEOUT_MS = 18000;
     const CACHED_IMAGE_PATH_PROBE_COOLDOWN_MS = 8000;
 
     function _flagEnabled(flagName, defaultOn = true) {
@@ -447,6 +449,7 @@
     const pendingUpdates = new PendingUpdateQueue({ maxStoredChars: 524288 });
     let saveInFlight = false;
     let imageElement = null;
+    let activeDisplayImage = null;
     let canvasEl = null;
     let ctxCanvas = null;
     let canvasAreaEl = null;
@@ -472,6 +475,7 @@
     let classifierWarmItemKey = '';
     let classifierWarmStartedAt = 0;
     let loadPredictionsBusy = false;
+    let loadPredictionsQueued = false;
     let loadPredictionsQueuedForce = false;
     let predCache = new Map();
     let prefetchInFlight = new Set();
@@ -485,6 +489,8 @@
     let imagePrefetchRetryTimers = new Map();
     let imagePrefetchQueue = [];
     let imagePrefetchQueued = new Set();
+    let imagePrefetchInFlight = new Set();
+    let imagePrefetchWatchdogs = new Map();
     let imagePrefetchWorkerRunning = false;
     let cachedImagePathByIntent = new Map();
     let cachedImagePathLatest = new Map();
@@ -517,9 +523,12 @@
     let detectPrimeInFlight = new Set();
     let detectExtraRefinedSerials = new Set();
     let boxesTouched = false;
+    let boxEditRevision = 0;
+    let detectorRequestToken = 0;
     let pressedKeys = new Set();
     let movementHoldStartByKey = new Map();
     let movementFrameId = null;
+    let canvasDrawFrameId = null;
     let lastMovementFrameTs = 0;
     let movementRemainderPx = {
         tlx: 0,
@@ -568,7 +577,7 @@
     let manualSearchDebounceTimer = null;
     let manualCandidateCache = new Map();
     let manualCandidatesKey = '';
-    let manualPrefetchInFlight = new Set();
+    let manualPrefetchInFlight = new Map();
     let manualPrefetchRunning = false;
     let manualPrefetchRequested = false;
     let incorrectFlagMode = false;
@@ -585,6 +594,7 @@
     let warmSubEl = null;
     let classifyItemLoadOverlayToken = 0;
     let classifyItemLoadOverlayActive = false;
+    let classifyItemLoadOverlayRelaxStartedAt = 0;
     let pendingUndoRestore = null;
     let lastClaimErrorKind = '';
     let lastClaimErrorMessage = '';
@@ -606,6 +616,16 @@
     let manualSidebarRestoreScrollTop = null;
     let flagBtnEl = null;
     let flagModeHintEl = null;
+    let infoSerialEl = null;
+    let infoQueueEl = null;
+    let infoDatetimeEl = null;
+    let infoAuthorEl = null;
+    let infoChannelEl = null;
+    let infoBoxesEl = null;
+    let infoCropEl = null;
+    let infoZoomEl = null;
+    let pendingCountEl = null;
+    let saveAllBtnEl = null;
 
     //---------- Initialization ----------
 
@@ -759,8 +779,19 @@
         canvasEl = document.getElementById('labeler-canvas');
         ctxCanvas = canvasEl.getContext('2d');
         imageElement = document.getElementById('labeler-image');
+        activeDisplayImage = imageElement;
         statusEl = document.getElementById('labeler-status');
         infoEl = document.getElementById('labeler-info');
+        infoSerialEl = document.getElementById('info-serial');
+        infoQueueEl = document.getElementById('info-queue');
+        infoDatetimeEl = document.getElementById('info-datetime');
+        infoAuthorEl = document.getElementById('info-author');
+        infoChannelEl = document.getElementById('info-channel');
+        infoBoxesEl = document.getElementById('info-boxes');
+        infoCropEl = document.getElementById('info-crop');
+        infoZoomEl = document.getElementById('info-zoom');
+        pendingCountEl = document.getElementById('pending-count');
+        saveAllBtnEl = document.getElementById('btn-save-all');
         predictionsEl = document.getElementById('labeler-predictions');
         predictionsTitleEl = document.getElementById('predictions-title');
         cropDisplayEl = document.getElementById('labeler-crop-display');
@@ -856,8 +887,8 @@
 
         //Canvas click to select box
         canvasEl.addEventListener('click', onCanvasClick);
-        canvasEl.addEventListener('wheel', onCanvasWheel, { passive: false });
-        canvasAreaEl?.addEventListener('wheel', onCanvasWheel, { passive: false });
+        const wheelTargetEl = canvasAreaEl || canvasEl;
+        wheelTargetEl?.addEventListener('wheel', onCanvasWheel, { passive: false });
         canvasEl.addEventListener('mousedown', onCanvasMouseDown);
         window.addEventListener('mousemove', onCanvasMouseMove);
         window.addEventListener('mouseup', onCanvasMouseUp);
@@ -880,13 +911,13 @@
             if (typeof ResizeObserver !== 'undefined') {
                 const observer = new ResizeObserver(() => {
                     resizeCanvasToContainer();
-                    drawCanvas();
+                    scheduleCanvasDraw();
                 });
                 observer.observe(canvasAreaEl);
             } else {
                 window.addEventListener('resize', () => {
                     resizeCanvasToContainer();
-                    drawCanvas();
+                    scheduleCanvasDraw();
                 });
             }
         }
@@ -912,6 +943,7 @@
         imageLoadToken += 1;
         activeImageLoadToken = imageLoadToken;
         imageReadyForCurrentItem = false;
+        activeDisplayImage = imageElement;
         labelerMode = mode;
         _cancelClassifyItemLoadOverlayWait();
         setWarmOverlay(false);
@@ -922,6 +954,7 @@
         currentImageUrl = null;
         currentItem = null;
         currentBoxes = [];
+        boxEditRevision += 1;
         currentSamMaskTiles = [];
         currentLabels = [];
         currentCropIdx = 0;
@@ -1175,13 +1208,10 @@
         return channelId || '-';
     }
 
-    function formatTimestampCentral(rawTs) {
-        const text = String(rawTs || '').trim();
-        if (!text) return '-';
-        const dt = new Date(text);
-        if (Number.isNaN(dt.getTime())) return '-';
-        try {
-            const parts = new Intl.DateTimeFormat('en-US', {
+    let centralTimestampFormatter = null;
+    function getCentralTimestampFormatter() {
+        if (!centralTimestampFormatter) {
+            centralTimestampFormatter = new Intl.DateTimeFormat('en-US', {
                 timeZone: 'America/Chicago',
                 month: 'numeric',
                 day: 'numeric',
@@ -1189,7 +1219,18 @@
                 hour: 'numeric',
                 minute: '2-digit',
                 hour12: true,
-            }).formatToParts(dt);
+            });
+        }
+        return centralTimestampFormatter;
+    }
+
+    function formatTimestampCentral(rawTs) {
+        const text = String(rawTs || '').trim();
+        if (!text) return '-';
+        const dt = new Date(text);
+        if (Number.isNaN(dt.getTime())) return '-';
+        try {
+            const parts = getCentralTimestampFormatter().formatToParts(dt);
             const partMap = {};
             parts.forEach((part) => {
                 if (part && part.type && !(part.type in partMap)) {
@@ -1816,7 +1857,13 @@
                         }
                     }
                 } else if (labelerMode === 'detect') {
-                    prefetchDetection();
+                    try {
+                        prefetchDetection();
+                    } catch (e) {
+                        if (typeof console !== 'undefined' && console.warn) {
+                            console.warn('[Labeler] Detect prefetch error:', e);
+                        }
+                    }
                     prefetchDetectionRefine();
                     primeHotNextDetectItem();
                 } else if (labelerMode === 'manual') {
@@ -1946,6 +1993,7 @@
 
     function _cancelClassifyItemLoadOverlayWait() {
         classifyItemLoadOverlayActive = false;
+        classifyItemLoadOverlayRelaxStartedAt = 0;
         classifyItemLoadOverlayToken += 1;
     }
 
@@ -1964,22 +2012,50 @@
         return depth.candidatesAtDepth >= depth.targetCount;
     }
 
-    function _isCurrentClassifyItemDisplayReady() {
-        if (labelerMode !== 'classify') return false;
-        if (!currentItem || !currentBoxes.length) return false;
-        if (!imageReadyForCurrentItem || !imageElement || !imageElement.complete) return false;
-        if (!_predictionHasOptionsForCrop(currentPredictions, currentCropIdx)) return false;
-        return _predictionLoadedRefsAtTargetForCrop(currentPredictions, currentCropIdx);
+    function _shouldRelaxClassifyRefWait(hasPreds, imageReady, elapsedMs) {
+        return !!(
+            FLAG_CLASSIFY_READY_RELAX
+            && hasPreds
+            && imageReady
+            && Number(elapsedMs) >= CLASSIFY_REF_DISPLAY_WAIT_MS
+        );
     }
 
-    function startCurrentClassifyItemLoadOverlayWait() {
+    function _isCurrentClassifyItemDisplayReady(elapsedMs) {
+        if (labelerMode !== 'classify') return false;
+        if (!currentItem || !currentBoxes.length) return false;
+        const displayImg = _getActiveDisplayImage();
+        const hasImage = !!(imageReadyForCurrentItem && displayImg && displayImg.complete);
+        if (!hasImage) return false;
+        const hasPreds = _predictionHasOptionsForCrop(currentPredictions, currentCropIdx);
+        if (!hasPreds) return false;
+        if (_predictionLoadedRefsAtTargetForCrop(currentPredictions, currentCropIdx)) return true;
+        const effectiveElapsed = Number.isFinite(Number(elapsedMs))
+            ? Math.max(0, Number(elapsedMs))
+            : (classifyItemLoadOverlayRelaxStartedAt > 0
+                ? Math.max(0, Date.now() - classifyItemLoadOverlayRelaxStartedAt)
+                : 0);
+        return _shouldRelaxClassifyRefWait(hasPreds, hasImage, effectiveElapsed);
+    }
+
+    function startCurrentClassifyItemLoadOverlayWait(waitStartedAt = 0) {
         if (labelerMode !== 'classify' || !currentItem || !currentBoxes.length) return;
         const token = ++classifyItemLoadOverlayToken;
         classifyItemLoadOverlayActive = true;
         const requestSerial = currentSerial;
         const requestKey = getPredCacheKey(currentItem);
         const startedAt = Date.now();
+        const relaxStartedAt = Number.isFinite(Number(waitStartedAt)) && Number(waitStartedAt) > 0
+            ? Number(waitStartedAt)
+            : startedAt;
+        classifyItemLoadOverlayRelaxStartedAt = relaxStartedAt;
         const expire = startedAt + CLASSIFY_ITEM_DISPLAY_READY_TIMEOUT_MS;
+
+        if (_isCurrentClassifyItemDisplayReady(Math.max(0, startedAt - relaxStartedAt))) {
+            classifyItemLoadOverlayActive = false;
+            setWarmOverlay(false);
+            return;
+        }
 
         const id = setInterval(() => {
             if (token !== classifyItemLoadOverlayToken) {
@@ -1990,7 +2066,8 @@
                 clearInterval(id);
                 return;
             }
-            if (_isCurrentClassifyItemDisplayReady()) {
+            const relaxElapsed = Math.max(0, Date.now() - relaxStartedAt);
+            if (_isCurrentClassifyItemDisplayReady(relaxElapsed)) {
                 if (token === classifyItemLoadOverlayToken) {
                     classifyItemLoadOverlayActive = false;
                     setWarmOverlay(false);
@@ -1999,12 +2076,16 @@
                 return;
             }
             if (Date.now() > expire) {
+                if (token === classifyItemLoadOverlayToken) {
+                    classifyItemLoadOverlayActive = false;
+                }
                 clearInterval(id);
                 setWarmOverlay(false);
                 return;
             }
             const elapsed = Math.max(0, Date.now() - startedAt);
-            const hasImage = isClassifyImageReady(currentItem);
+            const displayImg = _getActiveDisplayImage();
+        const hasImage = !!(imageReadyForCurrentItem && displayImg && displayImg.complete);
             const hasPreds = _predictionHasOptionsForCrop(currentPredictions, currentCropIdx);
             const cov = _predictionLoadedRefCoverageForCrop(currentPredictions, currentCropIdx);
 
@@ -2817,7 +2898,7 @@
                     readyReason = 'preds_cached+prefetch_stalled';
                 } else if (refsSufficient && imageReady && predsCached && elapsed >= Math.min(500, Math.floor(waitBudgetMs * 0.04))) {
                     readyReason = 'refs_sufficient+image_ready';
-                } else if (FLAG_CLASSIFY_READY_RELAX && hasPreds && imageReady && elapsed >= CLASSIFY_REF_DISPLAY_WAIT_MS) {
+                } else if (_shouldRelaxClassifyRefWait(hasPreds, imageReady, elapsed)) {
                     // Reference photos enrich the sidebar; they must not block
                     // a loaded crop and its predictions indefinitely.
                     readyReason = 'preds_ready+image_ready+refs_loading';
@@ -3264,6 +3345,7 @@
                 manualReviewIndices = [];
                 manualReviewCursor = 0;
                 boxesTouched = false;
+                boxEditRevision += 1;
                 const listEl = document.getElementById('predictions-list');
                 if (listEl) listEl.innerHTML = '';
 
@@ -3292,6 +3374,7 @@
                             currentSamMaskTiles = currentSamMaskTiles.concat(new Array(currentBoxes.length - currentSamMaskTiles.length).fill(null));
                         }
                         selectedBoxIdx = 0;
+                        boxEditRevision += 1;
                     }
                     if (Array.isArray(pendingUndoRestore.labels) && (labelerMode === 'classify' || labelerMode === 'manual')) {
                         currentLabels = pendingUndoRestore.labels.slice(0, currentBoxes.length);
@@ -3307,7 +3390,7 @@
                 }
 
                 if (labelerMode === 'classify' && currentBoxes.length) {
-                    startCurrentClassifyItemLoadOverlayWait();
+                    startCurrentClassifyItemLoadOverlayWait(readyWaitStartedAt);
                 } else {
                     _cancelClassifyItemLoadOverlayWait();
                 }
@@ -3315,12 +3398,21 @@
                 if (labelerMode === 'classify' && currentBoxes.length) {
                     // Start classifier request immediately; do not wait for image paint.
                     void loadPredictions();
+                } else if (labelerMode === 'manual' && currentBoxes.length && manualReviewIndices.length) {
+                    // Start manual candidates request immediately; do not wait for image paint.
+                    void loadManualCandidates();
                 }
-                loadImage(currentImageUrl);
+                loadImage(currentImageUrl, { prefetchedImg: imageLoadChoice.img || null });
                 prefetchPredictions();
                 prefetchImages();
                 if (labelerMode === 'detect') {
-                    prefetchDetection();
+                    try {
+                        prefetchDetection();
+                    } catch (e) {
+                        if (typeof console !== 'undefined' && console.warn) {
+                            console.warn('[Labeler] Detect prefetch error:', e);
+                        }
+                    }
                     prefetchDetectionRefine();
                     primeHotNextDetectItem();
                 }
@@ -3358,7 +3450,13 @@
                 prefetchPredictions();
                 prefetchImages();
                 if (labelerMode === 'detect') {
-                    prefetchDetection();
+                    try {
+                        prefetchDetection();
+                    } catch (e) {
+                        if (typeof console !== 'undefined' && console.warn) {
+                            console.warn('[Labeler] Detect prefetch error:', e);
+                        }
+                    }
                     prefetchDetectionRefine();
                     primeHotNextDetectItem();
                 }
@@ -3455,17 +3553,27 @@
         prefetchInFlight.clear();
         prefetchRunning = false;
         prefetchRequested = false;
-        for (const img of imagePrefetch.values()) {
+        for (const entry of imagePrefetch.values()) {
+            const img = entry && entry.img ? entry.img : entry;
             if (!img) continue;
             img.onload = null;
             img.onerror = null;
-            try { img.src = ''; } catch (e) { /* best effort */ }
+            if (img !== activeDisplayImage) {
+                try { img.src = ''; } catch (e) { /* best effort */ }
+            }
         }
         imagePrefetch.clear();
         imagePrefetchState.clear();
         imagePrefetchQueue = [];
         imagePrefetchQueued.clear();
+        imagePrefetchInFlight.clear();
         imagePrefetchWorkerRunning = false;
+        if (imagePrefetchWatchdogs.size) {
+            for (const timer of imagePrefetchWatchdogs.values()) {
+                clearTimeout(timer);
+            }
+            imagePrefetchWatchdogs.clear();
+        }
         cachedImagePathByIntent.clear();
         cachedImagePathLatest.clear();
         cachedImagePathProbeInFlight.clear();
@@ -3669,21 +3777,35 @@
         return out;
     }
 
-    function _manualRequestForItem(item) {
-        if (!item || !item.boxes) return null;
+    function _manualRequestsForItem(item, opts = {}) {
+        if (!item || !item.boxes) return [];
         const boxes = parseYoloBoxes(item.boxes || '');
-        if (!boxes.length) return null;
-        const reviewIdx = _manualReviewIndicesForItem(item, boxes)[0];
-        if (!Number.isInteger(reviewIdx) || reviewIdx < 0 || reviewIdx >= boxes.length) return null;
-        const boxSig = _manualBoxSig(boxes[reviewIdx]);
-        const key = _manualCandidateKey(item.serial, item.url, boxSig);
-        if (!key) return null;
-        return {
-            key,
-            serial: item.serial,
-            url: item.url || null,
-            box: boxSig,
-        };
+        if (!boxes.length) return [];
+        const reviewIndices = Array.isArray(opts.reviewIndices)
+            ? opts.reviewIndices
+            : _manualReviewIndicesForItem(item, boxes);
+        const requests = [];
+        const seenKeys = new Set();
+        for (const rawIdx of reviewIndices) {
+            const reviewIdx = parseInt(rawIdx, 10);
+            if (!Number.isInteger(reviewIdx) || reviewIdx < 0 || reviewIdx >= boxes.length) continue;
+            const boxSig = _manualBoxSig(boxes[reviewIdx]);
+            const key = _manualCandidateKey(item.serial, item.url, boxSig);
+            if (!key || seenKeys.has(key)) continue;
+            seenKeys.add(key);
+            requests.push({
+                key,
+                serial: item.serial,
+                url: item.url || null,
+                box: boxSig,
+                cropIdx: reviewIdx,
+            });
+        }
+        return requests;
+    }
+
+    function _manualRequestForItem(item) {
+        return _manualRequestsForItem(item)[0] || null;
     }
 
     function _setManualCandidateCache(key, payload) {
@@ -3697,10 +3819,11 @@
         }
     }
 
-    function prefetchDisplayManualRefs(candidates, priority = 'high') {
+    function prefetchDisplayManualRefs(candidates, priority = 'high', opts = {}) {
         const rows = Array.isArray(candidates) ? candidates : [];
         if (!rows.length) return;
-        const visible = _visibleManualCandidatesForCrop(rows, currentCropIdx);
+        const filterAssigned = opts?.filterAssigned !== false;
+        const visible = filterAssigned ? _visibleManualCandidatesForCrop(rows, currentCropIdx) : rows;
         visible.slice(0, MANUAL_DISPLAY_PREFETCH_MAX_CANDIDATES).forEach((cand) => {
             const refs = Array.isArray(cand?.refs) ? cand.refs : [];
             refs.slice(0, MANUAL_DISPLAY_PREFETCH_MAX_REFS).forEach((ref) => {
@@ -3722,64 +3845,137 @@
         });
     }
 
+    function _startManualCandidateRequest(req, opts = {}) {
+        const key = String(req?.key || '');
+        if (!key) return Promise.resolve(null);
+        const force = !!opts?.force;
+        if (!force && manualPrefetchInFlight.has(key)) {
+            return manualPrefetchInFlight.get(key);
+        }
+        const maxAttempts = Number.isFinite(Number(opts?.maxAttempts)) ? Number(opts.maxAttempts) : 2;
+        const timeoutMs = Number.isFinite(Number(opts?.timeoutMs)) ? Number(opts.timeoutMs) : 60000;
+        let settled = false;
+        let promise;
+        promise = (async () => {
+            try {
+                const payload = await apiPost('/api/labeler/manual/candidates', {
+                    serial: req.serial,
+                    url: req.url || null,
+                    box: req.box,
+                }, { maxAttempts, timeoutMs });
+                if (payload && payload.ready !== false) {
+                    const candidates = Array.isArray(payload.candidates) ? payload.candidates : [];
+                    _setManualCandidateCache(key, { candidates });
+                }
+                return payload;
+            } finally {
+                settled = true;
+                if (manualPrefetchInFlight.get(key) === promise) {
+                    manualPrefetchInFlight.delete(key);
+                }
+            }
+        })();
+        if (!settled) {
+            manualPrefetchInFlight.set(key, promise);
+        }
+        return promise;
+    }
+
+    function _collectManualPrefetchTargets() {
+        const targets = [];
+        const seenKeys = new Set();
+        const maxTargets = Math.max(1, Number(MANUAL_PREFETCH_AHEAD) || 6);
+        const pushTarget = (req) => {
+            if (!req || !req.key) return false;
+            if (targets.length >= maxTargets) return false;
+            if (seenKeys.has(req.key)) return false;
+            if (manualCandidateCache.has(req.key)) return false;
+            if (manualPrefetchInFlight.has(req.key)) return false;
+            seenKeys.add(req.key);
+            targets.push(req);
+            return true;
+        };
+
+        // Prioritize remaining NeedsReview crops on the current photo ahead of upcoming queued photos.
+        if (currentItem && Array.isArray(currentBoxes) && currentBoxes.length && Array.isArray(manualReviewIndices)) {
+            const startCursor = Math.max(0, Number(manualReviewCursor || 0)) + 1;
+            for (let c = startCursor; c < manualReviewIndices.length && targets.length < maxTargets; c++) {
+                const idx = manualReviewIndices[c];
+                if (!Number.isInteger(idx) || idx < 0 || idx >= currentBoxes.length) continue;
+                if (idx === currentCropIdx) continue;
+                if (!_isNeedsReview(currentLabels[idx])) continue;
+                const boxSig = _manualBoxSig(currentBoxes[idx]);
+                const key = _manualCandidateKey(currentSerial, currentItem?.url || '', boxSig);
+                if (!key) continue;
+                pushTarget({
+                    key,
+                    serial: currentSerial,
+                    url: currentItem?.url || null,
+                    box: boxSig,
+                    cropIdx: idx,
+                });
+            }
+        }
+
+        const start = Math.max(0, queueIndex + 1);
+        const end = Math.min(queue.length, start + MANUAL_PREFETCH_AHEAD);
+        for (let i = start; i < end && targets.length < maxTargets; i++) {
+            const reqs = _manualRequestsForItem(queue[i]);
+            for (const req of reqs) {
+                if (targets.length >= maxTargets) break;
+                pushTarget(req);
+            }
+        }
+        return targets;
+    }
+
     function prefetchManualCandidates() {
         if (labelerMode !== 'manual') return;
         if (manualPrefetchRunning) {
             manualPrefetchRequested = true;
             return;
         }
-        const start = Math.max(0, queueIndex + 1);
-        const end = Math.min(queue.length, start + MANUAL_PREFETCH_AHEAD);
-        const targets = [];
-        for (let i = start; i < end; i++) {
-            const req = _manualRequestForItem(queue[i]);
-            if (!req) continue;
-            if (manualCandidateCache.has(req.key)) continue;
-            if (manualPrefetchInFlight.has(req.key)) continue;
-            targets.push(req);
-        }
+        const targets = _collectManualPrefetchTargets();
         if (!targets.length) return;
 
         manualPrefetchRunning = true;
         let idx = 0;
         let active = 0;
 
+        const finishIfIdle = () => {
+            if (active !== 0) return;
+            manualPrefetchRunning = false;
+            if (labelerMode !== 'manual') {
+                manualPrefetchRequested = false;
+                return;
+            }
+            if (manualPrefetchRequested) {
+                manualPrefetchRequested = false;
+                prefetchManualCandidates();
+            }
+        };
+
         const runNext = async () => {
-            if (idx >= targets.length) {
-                if (active === 0) {
-                    manualPrefetchRunning = false;
-                    if (manualPrefetchRequested) {
-                        manualPrefetchRequested = false;
-                        prefetchManualCandidates();
-                    }
-                }
+            if (labelerMode !== 'manual' || idx >= targets.length) {
+                finishIfIdle();
                 return;
             }
             const target = targets[idx++];
             active += 1;
-            manualPrefetchInFlight.add(target.key);
             try {
-                const payload = await apiPost('/api/labeler/manual/candidates', {
-                    serial: target.serial,
-                    url: target.url,
-                    box: target.box,
-                }, { maxAttempts: 2, timeoutMs: 60000 });
-                if (payload && payload.ready !== false) {
+                const payload = await _startManualCandidateRequest(target, { maxAttempts: 2, timeoutMs: 60000 });
+                if (labelerMode === 'manual' && payload && payload.ready !== false) {
                     const candidates = Array.isArray(payload.candidates) ? payload.candidates : [];
-                    _setManualCandidateCache(target.key, { candidates });
+                    prefetchDisplayManualRefs(candidates, 'low', { filterAssigned: false });
                 }
             } catch (e) {
                 //Manual prefetch is opportunistic.
             } finally {
-                manualPrefetchInFlight.delete(target.key);
                 active -= 1;
-                runNext();
-                if (idx >= targets.length && active === 0) {
-                    manualPrefetchRunning = false;
-                    if (manualPrefetchRequested) {
-                        manualPrefetchRequested = false;
-                        prefetchManualCandidates();
-                    }
+                if (labelerMode === 'manual' && idx < targets.length) {
+                    runNext();
+                } else {
+                    finishIfIdle();
                 }
             }
         };
@@ -3950,6 +4146,14 @@
         }
     }
 
+    function _clearImagePrefetchWatchdog(key) {
+        const timer = imagePrefetchWatchdogs.get(key);
+        if (timer) {
+            clearTimeout(timer);
+            imagePrefetchWatchdogs.delete(key);
+        }
+    }
+
     function _scheduleImagePrefetchRetry(serial, key, attempts) {
         if (!FLAG_PREFETCH_RETRY_FIX) return;
         if (!key || imagePrefetchRetryTimers.has(key)) return;
@@ -3994,64 +4198,87 @@
     }
 
     function processImagePrefetchQueue() {
+        if (!labelerActive) return;
         if (imagePrefetchWorkerRunning) return;
         if (!imagePrefetchQueue.length) return;
         imagePrefetchWorkerRunning = true;
-        void (async () => {
-            try {
-                while (labelerActive && imagePrefetchQueue.length > 0) {
-                    //Launch up to IMAGE_PREFETCH_PARALLEL loads concurrently
-                    const batch = [];
-                    while (batch.length < IMAGE_PREFETCH_PARALLEL && imagePrefetchQueue.length > 0) {
-                        const work = imagePrefetchQueue.shift();
-                        if (!work || !work.serial) continue;
-                        const key = _imagePrefetchKey(work.serial);
-                        if (!key) continue;
-                        imagePrefetchQueued.delete(key);
-                        prefetchImageSerial(work.serial, {
-                            force: !!work.force,
-                            cacheBust: work.cacheBust || null,
-                        });
-                        batch.push(key);
-                    }
-                    if (!batch.length) continue;
-                    await _waitFor(() => {
-                        return batch.every(k => {
-                            const st = imagePrefetchState.get(k);
-                            const state = String(st?.state || 'idle');
-                            return state !== 'loading';
-                        });
-                    }, API_PREFETCH_TIMEOUT_MS + 3000, 70);
-                }
-            } finally {
-                imagePrefetchWorkerRunning = false;
-                if (labelerActive && imagePrefetchQueue.length > 0) {
-                    processImagePrefetchQueue();
+        try {
+            while (
+                labelerActive
+                && imagePrefetchInFlight.size < IMAGE_PREFETCH_PARALLEL
+                && imagePrefetchQueue.length > 0
+            ) {
+                const work = imagePrefetchQueue.shift();
+                if (!work || !work.serial) continue;
+                const key = _imagePrefetchKey(work.serial);
+                if (!key) continue;
+                imagePrefetchQueued.delete(key);
+                prefetchImageSerial(work.serial, {
+                    force: !!work.force,
+                    cacheBust: work.cacheBust || null,
+                });
+            }
+        } finally {
+            imagePrefetchWorkerRunning = false;
+        }
+    }
+
+    function _applyImageCrossOrigin(img, url, noCrossOrigin = false) {
+        if (!img) return;
+        const clearCrossOrigin = () => {
+            if (typeof img.removeAttribute === 'function') {
+                img.removeAttribute('crossorigin');
+            } else {
+                img.crossOrigin = null;
+            }
+        };
+        try {
+            if (noCrossOrigin) {
+                clearCrossOrigin();
+            } else {
+                const targetOrigin = new URL(url, window.location.href).origin;
+                if (targetOrigin === window.location.origin) {
+                    clearCrossOrigin();
+                } else {
+                    img.crossOrigin = 'anonymous';
                 }
             }
-        })();
+        } catch (e) {
+            clearCrossOrigin();
+        }
+    }
+
+    function _getActiveDisplayImage() {
+        return activeDisplayImage || imageElement;
     }
 
     function prefetchImageSerial(serial, opts = {}) {
         const key = _imagePrefetchKey(serial);
-        if (!key) return;
+        if (!key) return false;
         const force = !!opts.force;
         const existing = imagePrefetch.get(key);
         const rec = imagePrefetchState.get(key) || { state: 'idle', attempts: 0, nextRetryTs: 0 };
         const now = Date.now();
         if (!force) {
-            if (rec.state === 'loading' && existing && existing.img) return;
-            if (rec.state === 'ready' && existing && existing.img) return;
-            if (rec.state === 'error' && Number(rec.nextRetryTs || 0) > now) return;
+            if (rec.state === 'loading' && existing && existing.img) return false;
+            if (rec.state === 'ready' && existing && existing.img) return false;
+            if (rec.state === 'error' && Number(rec.nextRetryTs || 0) > now) return false;
         }
 
         const cacheBust = opts.cacheBust || (force ? Date.now() : null);
         const url = buildCachedImageUrl(serial, { intent: 'prefetch', cacheBust });
-        if (!url) return;
+        if (!url) return false;
         _clearImagePrefetchRetryTimer(key);
+        _clearImagePrefetchWatchdog(key);
+        if (existing && existing.img) {
+            existing.img.onload = null;
+            existing.img.onerror = null;
+            try { existing.img.src = ''; } catch (e) { /* ignore */ }
+        }
         const img = new Image();
         img.decoding = 'async';
         img.loading = 'eager';
+        _applyImageCrossOrigin(img, url, false);
         imagePrefetch.set(key, { img, url, startedAt: now });
         imagePrefetchState.set(key, {
             state: 'loading',
@@ -4060,22 +4287,28 @@
             error: '',
             updatedAt: now,
         });
+        imagePrefetchInFlight.add(key);
 
-        img.onload = () => {
-            const current = imagePrefetch.get(key);
-            if (!current || current.img !== img) return;
-            const naturalW = Number(img.naturalWidth || 0);
-            const naturalH = Number(img.naturalHeight || 0);
-            if (naturalW > 0 && naturalH > 0) {
-                imagePrefetchState.set(key, {
-                    state: 'ready',
-                    attempts: 0,
-                    nextRetryTs: 0,
-                    error: '',
-                    updatedAt: Date.now(),
-                });
-                return;
+        let finished = false;
+        let watchdog = null;
+        const _onFinish = () => {
+            if (finished) return;
+            finished = true;
+            if (watchdog) {
+                clearTimeout(watchdog);
+                if (imagePrefetchWatchdogs.get(key) === watchdog) {
+                    imagePrefetchWatchdogs.delete(key);
+                }
+                watchdog = null;
             }
+            const current = imagePrefetch.get(key);
+            if (!current || current.img === img) {
+                imagePrefetchInFlight.delete(key);
+            }
+            processImagePrefetchQueue();
+        };
+
+        const _recordError = (errorCode) => {
             const attempts = Number(rec.attempts || 0) + 1;
             const exp = Math.max(0, Math.min(8, attempts - 1));
             const delayMs = Math.min(
@@ -4086,33 +4319,100 @@
                 state: 'error',
                 attempts,
                 nextRetryTs: Date.now() + delayMs,
-                error: 'load_complete_zero_dimensions',
+                error: errorCode,
                 updatedAt: Date.now(),
             });
             _scheduleImagePrefetchRetry(serial, key, attempts);
         };
 
-        img.onerror = () => {
+        watchdog = setTimeout(() => {
+            if (finished) return;
             const current = imagePrefetch.get(key);
-            if (!current || current.img !== img) return;
-            const attempts = Number(rec.attempts || 0) + 1;
-            const exp = Math.max(0, Math.min(8, attempts - 1));
-            const delayMs = Math.min(
-                IMAGE_PREFETCH_RETRY_MAX_MS,
-                IMAGE_PREFETCH_RETRY_BASE_MS * Math.pow(2, exp),
-            );
+            if (!current || current.img !== img) {
+                finished = true;
+                if (watchdog) {
+                    clearTimeout(watchdog);
+                    if (imagePrefetchWatchdogs.get(key) === watchdog) {
+                        imagePrefetchWatchdogs.delete(key);
+                    }
+                    watchdog = null;
+                }
+                return;
+            }
+            img.onload = null;
+            img.onerror = null;
+            try { img.src = ''; } catch (e) { /* ignore */ }
+            _recordError('load_timeout');
+            _onFinish();
+        }, IMAGE_PREFETCH_LOAD_TIMEOUT_MS);
+        imagePrefetchWatchdogs.set(key, watchdog);
+
+        const markReady = () => {
+            const latest = imagePrefetch.get(key);
+            if (finished || !latest || latest.img !== img) return;
             imagePrefetchState.set(key, {
-                state: 'error',
-                attempts,
-                nextRetryTs: Date.now() + delayMs,
-                error: 'load_error',
+                state: 'ready',
+                attempts: 0,
+                nextRetryTs: 0,
+                error: '',
                 updatedAt: Date.now(),
             });
-            _scheduleImagePrefetchRetry(serial, key, attempts);
+            _onFinish();
+        };
+
+        const markError = (errorCode) => {
+            if (finished || imagePrefetch.get(key)?.img !== img) return;
+            _recordError(errorCode);
+            _onFinish();
+        };
+
+        img.onload = () => {
+            if (finished) return;
+            const current = imagePrefetch.get(key);
+            if (!current || current.img !== img) {
+                finished = true;
+                if (watchdog) {
+                    clearTimeout(watchdog);
+                    if (imagePrefetchWatchdogs.get(key) === watchdog) {
+                        imagePrefetchWatchdogs.delete(key);
+                    }
+                    watchdog = null;
+                }
+                return;
+            }
+            const naturalW = Number(img.naturalWidth || 0);
+            const naturalH = Number(img.naturalHeight || 0);
+            if (naturalW > 0 && naturalH > 0) {
+                if (typeof img.decode === 'function') {
+                    const handleDecodeReject = () => {
+                        const latest = imagePrefetch.get(key);
+                        if (!latest || latest.img !== img) return;
+                        if (img.complete && Number(img.naturalWidth || 0) > 0 && Number(img.naturalHeight || 0) > 0) {
+                            markReady();
+                            return;
+                        }
+                        markError('decode_error');
+                    };
+                    try {
+                        Promise.resolve(img.decode()).then(markReady, handleDecodeReject);
+                    } catch (e) {
+                        handleDecodeReject();
+                    }
+                    return;
+                }
+                markReady();
+                return;
+            }
+            markError('load_complete_zero_dimensions');
+        };
+
+        img.onerror = () => {
+            markError('load_error');
         };
 
         img.src = url;
         _evictImagePrefetchOverflow();
+        return true;
     }
 
     //Drop the oldest retained full-size photos once we are over budget. Only
@@ -4132,6 +4432,7 @@
             const state = String(imagePrefetchState.get(evictKey)?.state || '');
             if (state === 'loading') continue;
             const entry = imagePrefetch.get(evictKey);
+            if (entry && entry.img && entry.img === activeDisplayImage) continue;
             if (entry && entry.img) {
                 entry.img.onload = null;
                 entry.img.onerror = null;
@@ -4139,7 +4440,9 @@
             }
             imagePrefetch.delete(evictKey);
             imagePrefetchState.delete(evictKey);
+            imagePrefetchInFlight.delete(evictKey);
             _clearImagePrefetchRetryTimer(evictKey);
+            _clearImagePrefetchWatchdog(evictKey);
             overflow -= 1;
         }
     }
@@ -4147,6 +4450,8 @@
     function isPrefetchedImageReady(serial) {
         const key = _imagePrefetchKey(serial);
         if (!key) return false;
+        const st = imagePrefetchState.get(key);
+        if (st && String(st.state || '') !== 'ready') return false;
         const entry = imagePrefetch.get(key);
         const img = entry && entry.img ? entry.img : null;
         return !!(img && img.complete && img.naturalWidth > 0 && img.naturalHeight > 0);
@@ -4209,18 +4514,19 @@
     function resolveDisplayImageUrl(serial) {
         const sn = Number.parseInt(String(serial || ''), 10);
         if (!Number.isInteger(sn) || sn <= 0) {
-            return { url: '', source: 'none', intent: 'foreground', prefetch_ready: false };
+            return { url: '', source: 'none', intent: 'foreground', prefetch_ready: false, img: null };
         }
         const key = _imagePrefetchKey(sn);
         const entry = key ? imagePrefetch.get(key) : null;
         const prefetchReady = isPrefetchedImageReady(sn);
         const prefetchedUrl = String(entry?.img?.currentSrc || entry?.url || '').trim();
-        if (prefetchReady && prefetchedUrl) {
+        if (prefetchReady && prefetchedUrl && entry && entry.img) {
             return {
                 url: prefetchedUrl,
                 source: 'prefetch_ready_reuse',
                 intent: 'prefetch',
                 prefetch_ready: true,
+                img: entry.img,
             };
         }
         return {
@@ -4228,6 +4534,7 @@
             source: 'foreground_fetch',
             intent: 'foreground',
             prefetch_ready: !!prefetchReady,
+            img: null,
         };
     }
 
@@ -4918,14 +5225,11 @@
                     if (srcs.inlineSrc && srcs.inlineSrc !== srcs.baseSrc) {
                         prefetchRefImageSrc(srcs.inlineSrc, { priority });
                     }
-                    if (srcs.fastSrc) {
-                        prefetchRefImageSrc(srcs.fastSrc, { priority });
-                    } else if (srcs.baseSrc) {
-                        prefetchRefImageSrc(srcs.baseSrc, { priority });
-                    } else if (srcs.fallbackUrlSrc) {
-                        prefetchRefImageSrc(srcs.fallbackUrlSrc, { priority });
+                    const primarySrc = srcs.fastSrc || srcs.baseSrc || srcs.fallbackUrlSrc || srcs.hqSrc;
+                    if (primarySrc) {
+                        prefetchRefImageSrc(primarySrc, { priority });
                     }
-                    if (srcs.hqSrc && srcs.hqSrc !== (srcs.fastSrc || srcs.baseSrc || srcs.fallbackUrlSrc)) {
+                    if (srcs.hqSrc && srcs.hqSrc !== primarySrc) {
                         prefetchRefImageSrc(srcs.hqSrc, { priority: 'normal' });
                     }
                 }
@@ -5125,14 +5429,33 @@
         }
     }
 
+    function countActiveDetectInFlight() {
+        const active = new Set();
+        for (const key of detectWarmInFlight) active.add(key);
+        for (const key of detectPrefetchInFlight) active.add(key);
+        for (const key of detectPrimeInFlight) active.add(key);
+        return active.size;
+    }
+
+    function countActiveClassifyInFlight() {
+        const active = new Set();
+        for (const key of classifyWarmInFlight) active.add(key);
+        for (const key of classifyPrimeInFlight) active.add(key);
+        return active.size;
+    }
+
     function _primeDetectItemAtOffset(offset) {
-        if (labelerMode !== 'detect') return;
+        if (!labelerActive || labelerMode !== 'detect') return;
         const item = queue[queueIndex + offset];
         if (!item || !item.serial) return;
         const key = String(item.serial);
-        const cached = detectPrefetch.get(key);
         if (isDetectItemWarmReady(item)) return;
-        if (detectPrimeInFlight.has(key)) return;
+        if (
+            detectPrimeInFlight.has(key)
+            || detectWarmInFlight.has(key)
+            || detectPrefetchInFlight.has(key)
+        ) return;
+        if (countActiveDetectInFlight() >= (DETECT_PREFETCH_CONCURRENCY || 1)) return;
         detectPrimeInFlight.add(key);
         void (async () => {
             const t0 = Date.now();
@@ -5168,6 +5491,7 @@
             const _warmRefreshCooldownMs = 10000;
             if ((Date.now() - lastQueueRefreshTs) >= _warmRefreshCooldownMs) {
                 await refreshQueues(false);
+                if (!labelerActive) return;
             }
             const detectTargets = labelerMode === 'detect' ? warmWindowForMode('detect') : [];
             detectTargets.forEach((item, idx) => queueImagePrefetchSerial(item.serial, { priority: idx === 0 ? 'high' : 'normal' }));
@@ -5193,35 +5517,48 @@
             const manualTargets = labelerMode === 'manual' ? warmWindowForMode('manual') : [];
             manualTargets.forEach((item, idx) => queueImagePrefetchSerial(item.serial, { priority: idx === 0 ? 'high' : 'normal' }));
 
-            const detectTodo = detectTargets.filter((item) => {
-                const key = String(item.serial || '');
-                return (
-                    !!item.serial &&
-                    !isDetectItemWarmReady(item) &&
-                    !detectWarmInFlight.has(key) &&
-                    !isDetectWarmBlocked(key)
-                );
-            }).slice(0, DETECT_PREFETCH_CONCURRENCY);
-            const classifyTodo = classifyTargets.filter((item) => {
-                const key = getPredCacheKey(item);
-                return (
-                    !!key
-                    && !predCache.has(key)
-                    && !classifyWarmInFlight.has(key)
-                    && !classifyPrimeInFlight.has(key)
-                    && !isClassifyPrefetchBlocked(key)
-                );
-            }).slice(0, PREFETCH_CONCURRENCY);
+            const detectSlots = labelerMode === 'detect'
+                ? Math.max(0, (DETECT_PREFETCH_CONCURRENCY || 1) - countActiveDetectInFlight())
+                : 0;
+            const classifySlots = labelerMode === 'classify'
+                ? Math.max(0, (PREFETCH_CONCURRENCY || 1) - countActiveClassifyInFlight())
+                : 0;
 
-            const tasks = [];
+            const detectTodo = detectSlots > 0
+                ? detectTargets.filter((item) => {
+                    const key = String(item.serial || '');
+                    return (
+                        !!item.serial &&
+                        !isDetectItemWarmReady(item) &&
+                        !detectWarmInFlight.has(key) &&
+                        !detectPrefetchInFlight.has(key) &&
+                        !detectPrimeInFlight.has(key) &&
+                        !isDetectWarmBlocked(key)
+                    );
+                }).slice(0, detectSlots)
+                : [];
+            const classifyTodo = classifySlots > 0
+                ? classifyTargets.filter((item) => {
+                    const key = getPredCacheKey(item);
+                    return (
+                        !!key
+                        && !predCache.has(key)
+                        && !classifyWarmInFlight.has(key)
+                        && !classifyPrimeInFlight.has(key)
+                        && !isClassifyPrefetchBlocked(key)
+                    );
+                }).slice(0, classifySlots)
+                : [];
+
             //Skip detect inference during classify mode to free GPU for identify
             if (labelerMode !== 'classify') {
-                detectTodo.forEach((item) => tasks.push(ensureDetectItemReady(item, false)));
+                detectTodo.forEach((item) => {
+                    void Promise.resolve(ensureDetectItemReady(item, false)).catch(() => {});
+                });
             }
-            classifyTodo.forEach((item) => tasks.push(ensureClassifyItemReady(item, false, true)));
-            if (tasks.length) {
-                await Promise.all(tasks);
-            }
+            classifyTodo.forEach((item) => {
+                void Promise.resolve(ensureClassifyItemReady(item, false, true)).catch(() => {});
+            });
 
             // Keep background classify warm working on both predictions and ref images
             // so the next item is fully ready before reveal.
@@ -5252,9 +5589,12 @@
         void releaseCurrentClaim();
         labelerRequestController.abort();
         loadCurrentItemModeToken += 1;
+        boxEditRevision += 1;
         imageLoadToken += 1;
         activeImageLoadToken = imageLoadToken;
+        activeDisplayImage = imageElement;
         stopMovementLoop();
+        cancelScheduledCanvasDraw();
         isPanning = false;
         panMoved = false;
         suppressClick = false;
@@ -5272,6 +5612,7 @@
         queueAdvanceFromSerial = null;
         resetAutoSkipStreak();
         loadPredictionsBusy = false;
+        loadPredictionsQueued = false;
         loadPredictionsQueuedForce = false;
         resetPredCache();
         history.length = 0;
@@ -5312,40 +5653,46 @@
         if (queueAdvanceMeta && !queueAdvanceMeta.load_image_at) {
             queueAdvanceMeta.load_image_at = Date.now();
         }
-        if (imageElement) imageElement.dataset.loadToken = String(token);
         setStatus('Loading image...');
         if (!url) {
+            if (imageElement && imageElement.dataset) imageElement.dataset.loadToken = '0';
+            activeDisplayImage = imageElement;
             clearCanvas();
             return;
         }
         const noCrossOrigin = !!opts.noCrossOrigin;
-        try {
-            if (noCrossOrigin) {
-                imageElement.removeAttribute('crossorigin');
-            } else {
-                const targetOrigin = new URL(url, window.location.href).origin;
-                if (targetOrigin === window.location.origin) {
-                    imageElement.removeAttribute('crossorigin');
-                } else {
-                    imageElement.crossOrigin = 'anonymous';
-                }
-            }
-        } catch (e) {
-            imageElement.removeAttribute('crossorigin');
+        const prefetchedImg = opts.prefetchedImg || null;
+        if (
+            !noCrossOrigin
+            && prefetchedImg
+            && prefetchedImg.complete
+            && Number(prefetchedImg.naturalWidth || 0) > 0
+            && Number(prefetchedImg.naturalHeight || 0) > 0
+        ) {
+            if (imageElement && imageElement.dataset) imageElement.dataset.loadToken = '0';
+            activeDisplayImage = prefetchedImg;
+            onImageLoad(token);
+            return;
         }
+        activeDisplayImage = imageElement;
+        if (imageElement && imageElement.dataset) imageElement.dataset.loadToken = String(token);
+        _applyImageCrossOrigin(imageElement, url, noCrossOrigin);
         imageElement.src = url;
     }
 
-    function onImageLoad() {
-        const token = Number(imageElement?.dataset?.loadToken || 0);
+    function onImageLoad(loadTokenOverride) {
+        const token = (typeof loadTokenOverride === 'number' && Number.isFinite(loadTokenOverride))
+            ? loadTokenOverride
+            : Number(imageElement?.dataset?.loadToken || 0);
         if (!token || token !== activeImageLoadToken) {
             return;
         }
+        const displayImg = _getActiveDisplayImage();
         imageReadyForCurrentItem = true;
         resetAutoSkipStreak();
         //Resize canvas to match container
-        const imgW = imageElement.naturalWidth;
-        const imgH = imageElement.naturalHeight;
+        const imgW = Number(displayImg?.naturalWidth || 0);
+        const imgH = Number(displayImg?.naturalHeight || 0);
 
         if (!imgW || !imgH) {
             console.error('[Labeler] Image has no dimensions!');
@@ -5416,10 +5763,12 @@
                 setStatus(`Found ${currentBoxes.length} box(es)`);
                 updateInfo();
             } else {
+                updateInfo();
                 runDetection();
             }
         } else {
             drawCanvas();
+            updateInfo();
             setStatus(`Ready - sn${currentSerial}`);
             if (labelerMode === 'detect' && currentBoxes.length) {
                 const key = String(currentSerial || '');
@@ -5504,59 +5853,97 @@
         });
     }
 
+    function isAbortApiError(err) {
+        return Boolean(err && (err.code === 'aborted' || err.name === 'AbortError'));
+    }
+
+    function beginDetectorRequestContext() {
+        detectorRequestToken += 1;
+        return Object.freeze({
+            serial: currentSerial,
+            key: String(currentSerial || ''),
+            itemUrl: currentItem?.url || null,
+            modeToken: loadCurrentItemModeToken,
+            mode: labelerMode,
+            requestToken: detectorRequestToken,
+            boxEditRevision,
+        });
+    }
+
+    function isDetectorRequestStale(reqCtx) {
+        if (!reqCtx) return true;
+        if (!labelerActive) return true;
+        if (labelerMode !== 'detect' || labelerMode !== reqCtx.mode) return true;
+        if (loadCurrentItemModeToken !== reqCtx.modeToken) return true;
+        if (currentSerial !== reqCtx.serial) return true;
+        if (detectorRequestToken !== reqCtx.requestToken) return true;
+        if (boxEditRevision !== reqCtx.boxEditRevision) return true;
+        return false;
+    }
+
     async function runDetection() {
+        const reqCtx = beginDetectorRequestContext();
+        if (isDetectorRequestStale(reqCtx)) return;
         setStatus('Running detector...');
         try {
             //Send serial so backend reads from cache; no URL needed
             let data = null;
             try {
                 data = await apiPost('/api/labeler/detect', {
-                    serial: currentSerial,
-                    url: currentItem?.url || null,
+                    serial: reqCtx.serial,
+                    url: reqCtx.itemUrl,
                     // Full detector path: YOLO + SAM refine.
                     fast: false,
                 });
             } catch (e) {
+                if (isAbortApiError(e) || isDetectorRequestStale(reqCtx)) return;
                 if (!isNoImageApiError(e)) throw e;
                 let lastErr = e;
                 for (let retry = 1; retry <= 4; retry++) {
-                    await warmCachedImage(currentSerial);
+                    if (isDetectorRequestStale(reqCtx)) return;
+                    await warmCachedImage(reqCtx.serial);
+                    if (isDetectorRequestStale(reqCtx)) return;
                     await waitMs(180 * retry);
+                    if (isDetectorRequestStale(reqCtx)) return;
                     try {
                         data = await apiPost('/api/labeler/detect', {
-                            serial: currentSerial,
-                            url: currentItem?.url || null,
+                            serial: reqCtx.serial,
+                            url: reqCtx.itemUrl,
                             fast: false,
                         }, { maxAttempts: 2 });
+                        if (isDetectorRequestStale(reqCtx)) return;
                         lastErr = null;
                         break;
                     } catch (e2) {
+                        if (isAbortApiError(e2) || isDetectorRequestStale(reqCtx)) return;
                         lastErr = e2;
                         if (!isNoImageApiError(e2)) throw e2;
                     }
                 }
                 if (lastErr) throw lastErr;
             }
-            currentBoxes = parseYoloBoxes(data.boxes_yolo || '');
+            if (isDetectorRequestStale(reqCtx)) return;
+            const nextBoxes = parseYoloBoxes(data.boxes_yolo || '');
+            const raw = data.raw_boxes_yolo || data.boxes_yolo || '';
+            const refined = data.boxes_yolo || raw;
+            const samRefined = !!data?.sam_refined;
+            const ready = samRefined || nextBoxes.length === 0;
+            if (!ready) {
+                throw new Error('Detector completed without finalized SAM boxes');
+            }
+            currentBoxes = nextBoxes;
             currentSamMaskTiles = normalizeSamMaskTiles(data?.sam_mask_tiles || []);
             if (currentSamMaskTiles.length < currentBoxes.length) {
                 currentSamMaskTiles = currentSamMaskTiles.concat(new Array(currentBoxes.length - currentSamMaskTiles.length).fill(null));
             }
             selectedBoxIdx = 0;
-            const raw = data.raw_boxes_yolo || data.boxes_yolo || '';
-            const refined = data.boxes_yolo || raw;
-            const samRefined = !!data?.sam_refined;
-            const ready = samRefined || currentBoxes.length === 0;
-            if (!ready) {
-                throw new Error('Detector completed without finalized SAM boxes');
-            }
-            setDetectEntry(String(currentSerial), raw, refined, true, { detect: data.detect_diag || null }, data?.sam_polygons || [], data?.sam_mask_tiles || []);
-            const key = String(currentSerial || '');
-            detectExtraRefinedSerials.add(key);
+            setDetectEntry(String(reqCtx.serial), raw, refined, true, { detect: data.detect_diag || null }, data?.sam_polygons || [], data?.sam_mask_tiles || []);
+            if (reqCtx.key) detectExtraRefinedSerials.add(reqCtx.key);
             drawCanvas();
             setStatus(`Found ${currentBoxes.length} box(es)`);
             updateInfo();
         } catch (e) {
+            if (isAbortApiError(e) || isDetectorRequestStale(reqCtx)) return;
             if (isNoImageApiError(e)) {
                 setStatus('Detector image unavailable - skipping...');
                 autoSkipCurrentItem('detector_image_unavailable', {
@@ -5570,33 +5957,36 @@
     }
 
     async function runSamRefine() {
+        if (!labelerActive || labelerMode !== 'detect') return;
         if (!currentBoxes.length) {
-            runDetection();
-            return;
+            return runDetection();
         }
         const key = String(currentSerial || '');
         if (key && detectAutoRefineInFlight.has(key)) {
             setStatus('Refining boxes...');
             return;
         }
+        const reqCtx = beginDetectorRequestContext();
+        if (isDetectorRequestStale(reqCtx)) return;
         setStatus('Refining boxes...');
         try {
             const data = await apiPost('/api/labeler/refine', {
-                serial: currentSerial,
-                url: currentItem?.url || null,
+                serial: reqCtx.serial,
+                url: reqCtx.itemUrl,
                 boxes: currentBoxes.map(b => `${b.cx} ${b.cy} ${b.w} ${b.h}`),
                 passes: DETECTOR_MANUAL_REFINE_PASSES,
             });
+            if (isDetectorRequestStale(reqCtx)) return;
             currentBoxes = parseYoloBoxes(data.boxes_yolo || '');
             currentSamMaskTiles = normalizeSamMaskTiles(data?.sam_mask_tiles || []);
             if (currentSamMaskTiles.length < currentBoxes.length) {
                 currentSamMaskTiles = currentSamMaskTiles.concat(new Array(currentBoxes.length - currentSamMaskTiles.length).fill(null));
             }
             selectedBoxIdx = Math.min(selectedBoxIdx, Math.max(0, currentBoxes.length - 1));
-            const prevRaw = String(_getDetectEntry(String(currentSerial))?.raw || data.boxes_yolo || '');
+            const prevRaw = String(_getDetectEntry(String(reqCtx.serial))?.raw || data.boxes_yolo || '');
             const refineOk = detectRefineSucceeded(data?.refine_diag || null, currentBoxes.length);
             setDetectEntry(
-                String(currentSerial),
+                String(reqCtx.serial),
                 prevRaw,
                 data.boxes_yolo || prevRaw,
                 true,
@@ -5604,30 +5994,32 @@
                 data?.sam_polygons || [],
                 data?.sam_mask_tiles || [],
             );
-            if (key && refineOk) detectExtraRefinedSerials.add(key);
+            if (reqCtx.key && refineOk) detectExtraRefinedSerials.add(reqCtx.key);
             drawCanvas();
             setStatus(refineOk ? `Refined ${currentBoxes.length} box(es)` : 'SAM kept detector box');
             updateInfo();
         } catch (e) {
+            if (isAbortApiError(e) || isDetectorRequestStale(reqCtx)) return;
             setStatus(`Refine failed: ${e.message}`);
         }
     }
 
     async function autoRefineCurrent(runSecondPass = false) {
-        if (boxesTouched || labelerMode !== 'detect') return;
+        if (!labelerActive || boxesTouched || labelerMode !== 'detect') return;
         if (!currentBoxes.length) return;
-        const serial = currentSerial;
-        const key = String(serial || '');
+        const key = String(currentSerial || '');
         if (!key || detectAutoRefineInFlight.has(key)) return;
-        detectAutoRefineInFlight.add(key);
+        const reqCtx = beginDetectorRequestContext();
+        if (isDetectorRequestStale(reqCtx)) return;
+        detectAutoRefineInFlight.add(reqCtx.key);
         try {
             const data = await apiPost('/api/labeler/refine', {
-                serial,
-                url: currentItem?.url || null,
+                serial: reqCtx.serial,
+                url: reqCtx.itemUrl,
                 boxes: currentBoxes.map(b => `${b.cx} ${b.cy} ${b.w} ${b.h}`),
                 passes: runSecondPass ? 2 : 1,
             });
-            if (serial !== currentSerial || boxesTouched) return;
+            if (boxesTouched || isDetectorRequestStale(reqCtx)) return;
             const refined = data.boxes_yolo || '';
             if (refined) {
                 currentBoxes = parseYoloBoxes(refined);
@@ -5635,10 +6027,10 @@
                 if (currentSamMaskTiles.length < currentBoxes.length) {
                     currentSamMaskTiles = currentSamMaskTiles.concat(new Array(currentBoxes.length - currentSamMaskTiles.length).fill(null));
                 }
-                const prevRaw = String(_getDetectEntry(String(serial))?.raw || refined || '');
+                const prevRaw = String(_getDetectEntry(String(reqCtx.serial))?.raw || refined || '');
                 const refineOk = detectRefineSucceeded(data?.refine_diag || null, currentBoxes.length);
                 setDetectEntry(
-                    String(serial),
+                    String(reqCtx.serial),
                     prevRaw,
                     refined,
                     true,
@@ -5646,7 +6038,7 @@
                     data?.sam_polygons || [],
                     data?.sam_mask_tiles || [],
                 );
-                if (key && refineOk) detectExtraRefinedSerials.add(key);
+                if (reqCtx.key && refineOk) detectExtraRefinedSerials.add(reqCtx.key);
                 drawCanvas();
                 setStatus(`Found ${currentBoxes.length} box(es)`);
                 updateInfo();
@@ -5654,7 +6046,7 @@
         } catch (e) {
             //silent auto refine failure
         } finally {
-            detectAutoRefineInFlight.delete(key);
+            detectAutoRefineInFlight.delete(reqCtx.key);
         }
     }
 
@@ -5672,6 +6064,7 @@
         zoomLevel = 1.0;
         panX = 0;
         panY = 0;
+        updateZoomIndicator();
     }
 
     function clampPan(imgW, imgH, scale) {
@@ -5682,8 +6075,9 @@
     }
 
     function getDrawParams() {
-        const imgW = imageElement.naturalWidth || 1;
-        const imgH = imageElement.naturalHeight || 1;
+        const displayImg = _getActiveDisplayImage();
+        const imgW = displayImg?.naturalWidth || 1;
+        const imgH = displayImg?.naturalHeight || 1;
         baseScale = Math.min(canvasEl.width / imgW, canvasEl.height / imgH);
         const scale = baseScale * zoomLevel;
         clampPan(imgW, imgH, scale);
@@ -5698,8 +6092,32 @@
         ctxCanvas.fillRect(0, 0, canvasEl.width, canvasEl.height);
     }
 
+    function cancelScheduledCanvasDraw() {
+        if (canvasDrawFrameId !== null) {
+            if (typeof cancelAnimationFrame === 'function') {
+                cancelAnimationFrame(canvasDrawFrameId);
+            }
+            canvasDrawFrameId = null;
+        }
+    }
+
+    function scheduleCanvasDraw() {
+        if (canvasDrawFrameId !== null) return;
+        if (typeof requestAnimationFrame !== 'function') {
+            drawCanvas();
+            return;
+        }
+        canvasDrawFrameId = requestAnimationFrame(() => {
+            canvasDrawFrameId = null;
+            if (!labelerActive) return;
+            drawCanvas();
+        });
+    }
+
     function drawCanvas() {
-        if (!imageReadyForCurrentItem || !imageElement || !imageElement.complete) {
+        cancelScheduledCanvasDraw();
+        const displayImg = _getActiveDisplayImage();
+        if (!imageReadyForCurrentItem || !displayImg || !displayImg.complete) {
             clearCanvas();
             return;
         }
@@ -5708,14 +6126,15 @@
         } else {
             drawDetectorView();
         }
-        updateInfo();
     }
 
     function drawDetectorView() {
         clearCanvas();
+        const displayImg = _getActiveDisplayImage();
+        if (!displayImg) return;
         const { imgW, imgH, scale, left, top } = getDrawParams();
         ctxCanvas.drawImage(
-            imageElement,
+            displayImg,
             0, 0, imgW, imgH,
             left, top, imgW * scale, imgH * scale
         );
@@ -5755,8 +6174,10 @@
         if (!currentBoxes.length) return;
         const box = currentBoxes[currentCropIdx] || currentBoxes[0];
         if (!box) return;
-        const imgW = imageElement.naturalWidth || 1;
-        const imgH = imageElement.naturalHeight || 1;
+        const displayImg = _getActiveDisplayImage();
+        if (!displayImg) return;
+        const imgW = displayImg.naturalWidth || 1;
+        const imgH = displayImg.naturalHeight || 1;
         let x1 = (box.cx - box.w / 2) * imgW;
         let y1 = (box.cy - box.h / 2) * imgH;
         let x2 = (box.cx + box.w / 2) * imgW;
@@ -5775,7 +6196,7 @@
         const top = (canvasEl.height - cropH * scale) / 2;
 
         ctxCanvas.drawImage(
-            imageElement,
+            displayImg,
             x1, y1, cropW, cropH,
             left, top, cropW * scale, cropH * scale
         );
@@ -5802,29 +6223,39 @@
         if (!event.persisted) teardownLabeler();
     }
 
+    function updateZoomIndicator() {
+        const zoomEl = infoZoomEl || (typeof document !== 'undefined' ? document.getElementById('info-zoom') : null);
+        if (zoomEl) {
+            zoomEl.textContent = `${Math.round(zoomLevel * 100)}%`;
+        }
+    }
+
     function updateInfo() {
-        document.getElementById('info-serial').textContent = currentSerial || '-';
+        const serialEl = infoSerialEl || document.getElementById('info-serial');
+        if (serialEl) serialEl.textContent = currentSerial || '-';
         const total = queueTotal || queue.length;
-        document.getElementById('info-queue').textContent = total ? `${Math.min(queueIndex + 1, total)} / ${total}` : '-';
-        const datetimeEl = document.getElementById('info-datetime');
+        const queueEl = infoQueueEl || document.getElementById('info-queue');
+        if (queueEl) queueEl.textContent = total ? `${Math.min(queueIndex + 1, total)} / ${total}` : '-';
+        const datetimeEl = infoDatetimeEl || document.getElementById('info-datetime');
         if (datetimeEl) {
             datetimeEl.textContent = currentItem ? itemTimestampText(currentItem) : '-';
             datetimeEl.title = String(currentItem?.timestamp || '').trim()
                 ? `${String(currentItem.timestamp).trim()} (shown in Central time)`
                 : '';
         }
-        const authorEl = document.getElementById('info-author');
+        const authorEl = infoAuthorEl || document.getElementById('info-author');
         if (authorEl) {
             authorEl.textContent = currentItem ? itemAuthorText(currentItem) : '-';
             authorEl.title = String(currentItem?.author_id || '').trim() ? `User ID: ${String(currentItem.author_id).trim()}` : '';
         }
-        const channelEl = document.getElementById('info-channel');
+        const channelEl = infoChannelEl || document.getElementById('info-channel');
         if (channelEl) {
             channelEl.textContent = currentItem ? itemChannelText(currentItem) : '-';
             channelEl.title = String(currentItem?.channel_id || '').trim() ? `Channel ID: ${String(currentItem.channel_id).trim()}` : '';
         }
-        document.getElementById('info-boxes').textContent = currentBoxes.length;
-        const cropEl = document.getElementById('info-crop');
+        const boxesEl = infoBoxesEl || document.getElementById('info-boxes');
+        if (boxesEl) boxesEl.textContent = currentBoxes.length;
+        const cropEl = infoCropEl || document.getElementById('info-crop');
         if (cropEl) {
             if ((labelerMode === 'classify' || labelerMode === 'manual') && currentBoxes.length) {
                 const idx = Math.max(0, Math.min(Number(currentCropIdx || 0), currentBoxes.length - 1));
@@ -5833,19 +6264,18 @@
                 cropEl.textContent = '-';
             }
         }
-        const zoomEl = document.getElementById('info-zoom');
-        if (zoomEl) {
-            zoomEl.textContent = `${Math.round(zoomLevel * 100)}%`;
+        updateZoomIndicator();
+        const pendingEl = pendingCountEl || document.getElementById('pending-count');
+        if (pendingEl) {
+            pendingEl.textContent = `${pendingUpdates.length} pending`;
+            pendingEl.title = pendingUpdates.lastPersistenceError
+                ? 'Pending work is in memory, but browser session recovery is unavailable.'
+                : 'Unsaved annotations in this browser tab';
+            pendingEl.classList.toggle('has-pending', pendingUpdates.length > 0);
+            pendingEl.classList.toggle('storage-error', !!pendingUpdates.lastPersistenceError);
         }
-        const pendingCountEl = document.getElementById('pending-count');
-        pendingCountEl.textContent = `${pendingUpdates.length} pending`;
-        pendingCountEl.title = pendingUpdates.lastPersistenceError
-            ? 'Pending work is in memory, but browser session recovery is unavailable.'
-            : 'Unsaved annotations in this browser tab';
-        pendingCountEl.classList.toggle('has-pending', pendingUpdates.length > 0);
-        pendingCountEl.classList.toggle('storage-error', !!pendingUpdates.lastPersistenceError);
         syncPendingUnloadWarning();
-        const saveButton = document.getElementById('btn-save-all');
+        const saveButton = saveAllBtnEl || document.getElementById('btn-save-all');
         if (saveButton && !saveInFlight) {
             saveButton.disabled = pendingUpdates.length === 0;
         }
@@ -5977,6 +6407,7 @@
         //Convert px nudge to normalized coords
         const { imgW, imgH, scale } = getDrawParams();
         if (!imgW || !imgH || !scale) return;
+        boxEditRevision += 1;
         let ndx = dx / (imgW * scale);
         let ndy = dy / (imgH * scale);
         const minSize = 0.01;
@@ -6026,7 +6457,7 @@
         box.cx = Math.max(box.w / 2, Math.min(1 - box.w / 2, box.cx));
         box.cy = Math.max(box.h / 2, Math.min(1 - box.h / 2, box.cy));
 
-        drawCanvas();
+        scheduleCanvasDraw();
     }
 
     function addBox() {
@@ -6035,7 +6466,9 @@
         currentSamMaskTiles.push(null);
         selectedBoxIdx = currentBoxes.length - 1;
         boxesTouched = true;
+        boxEditRevision += 1;
         drawCanvas();
+        updateInfo();
         setStatus('Added new box');
     }
 
@@ -6047,7 +6480,9 @@
         selectedBoxIdx = Math.min(selectedBoxIdx, currentBoxes.length - 1);
         if (selectedBoxIdx < 0) selectedBoxIdx = 0;
         boxesTouched = true;
+        boxEditRevision += 1;
         drawCanvas();
+        updateInfo();
         setStatus('Deleted box');
     }
 
@@ -6780,6 +7215,7 @@
             clampPredictionCropIdx(currentPredictions);
         }
         if (loadPredictionsBusy) {
+            loadPredictionsQueued = true;
             loadPredictionsQueuedForce = loadPredictionsQueuedForce || !!force;
             return;
         }
@@ -6961,12 +7397,14 @@
             }
         } finally {
             loadPredictionsBusy = false;
-            if (labelerMode === 'classify' && loadPredictionsQueuedForce) {
+            if (labelerMode === 'classify' && loadPredictionsQueued) {
                 const queuedForce = loadPredictionsQueuedForce;
+                loadPredictionsQueued = false;
                 loadPredictionsQueuedForce = false;
                 rerunQueued = true;
                 void loadPredictions(queuedForce);
             } else {
+                loadPredictionsQueued = false;
                 loadPredictionsQueuedForce = false;
             }
             if (!rerunQueued) {
@@ -7026,14 +7464,13 @@
                     : (ref || {});
                 const srcs = _getRefDisplaySources(info);
                 const { baseSrc, inlineSrc, fastSrc, hqSrc, fallbackUrlSrc } = srcs;
+                const primarySrc = fastSrc || baseSrc || fallbackUrlSrc || hqSrc;
 
                 if (inlineSrc && inlineSrc !== baseSrc) {
                     prefetchRefImageSrc(inlineSrc, { priority: 'high' });
                 } else {
-                    if (fastSrc) prefetchRefImageSrc(fastSrc, { priority: 'high' });
-                    if (baseSrc) prefetchRefImageSrc(baseSrc, { priority: 'high' });
-                    if (hqSrc) prefetchRefImageSrc(hqSrc);
-                    if (fallbackUrlSrc) prefetchRefImageSrc(fallbackUrlSrc);
+                    if (primarySrc) prefetchRefImageSrc(primarySrc, { priority: 'high' });
+                    if (hqSrc && hqSrc !== primarySrc) prefetchRefImageSrc(hqSrc, { priority: 'normal' });
                 }
 
                 //A ref with no usable variant at all can never recover, so drop it.
@@ -7110,11 +7547,12 @@
         setWarmOverlay(true, 'Loading manual review options...', 'Comparing against all cats', 0.25);
 
         try {
-            const payload = await apiPost('/api/labeler/manual/candidates', {
+            const payload = await _startManualCandidateRequest({
+                key: requestKey,
                 serial: currentSerial,
                 url: currentItem?.url || null,
                 box: boxSig,
-            }, { maxAttempts: 4, timeoutMs: 60000 });
+            }, { force, maxAttempts: 4, timeoutMs: 60000 });
 
             if (labelerMode !== 'manual') return;
             const liveBox = currentBoxes[currentCropIdx];
@@ -7123,7 +7561,9 @@
 
             manualCandidates = Array.isArray(payload?.candidates) ? payload.candidates : [];
             manualCandidatesKey = requestKey;
-            _setManualCandidateCache(requestKey, { candidates: manualCandidates });
+            if (payload && payload.ready !== false) {
+                _setManualCandidateCache(requestKey, { candidates: manualCandidates });
+            }
             prefetchDisplayManualRefs(manualCandidates, 'high');
             renderManualCandidates();
             setStatus(`Ready - sn${currentSerial}`);
@@ -7405,30 +7845,18 @@
         const name = item.querySelector('.pred-name').textContent;
         pushCropLabelUndo(name);
         currentLabels[currentCropIdx] = name;
-        if (labelerMode === 'classify') {
-            currentPredictions = [];
-            renderPredictions();
-        }
         advanceCrop();
     }
 
     function markNeedsReview() {
         pushCropLabelUndo('NeedsReview');
         currentLabels[currentCropIdx] = 'NeedsReview';
-        if (labelerMode === 'classify') {
-            currentPredictions = [];
-            renderPredictions();
-        }
         advanceCrop();
     }
 
     function rejectCrop() {
         pushCropLabelUndo('Rejected');
         currentLabels[currentCropIdx] = 'Rejected';
-        if (labelerMode === 'classify') {
-            currentPredictions = [];
-            renderPredictions();
-        }
         advanceCrop();
     }
 
@@ -7483,6 +7911,7 @@
                 manualReviewCursor = nextCursor;
                 currentCropIdx = idx;
                 drawCanvas();
+                updateInfo();
                 loadManualCandidates();
                 return;
             }
@@ -7503,6 +7932,7 @@
         }
         loadPredictions();
         drawCanvas();
+        updateInfo();
     }
 
     function deferManualPhoto() {
@@ -7610,6 +8040,7 @@
     }
 
     function _primeClassifyItemAtOffset(offset) {
+        if (!labelerActive || labelerMode !== 'classify') return;
         const item = queue[queueIndex + offset];
         if (!item || !item.boxes) return;
         const key = getPredCacheKey(item);
@@ -7627,6 +8058,7 @@
             || classifyWarmInFlight.has(key)
             || classifyForegroundInFlight.has(key)
             || classifyPrimeInFlight.has(key)
+            || countActiveClassifyInFlight() >= (PREFETCH_CONCURRENCY || 1)
         ) return;
         classifyPrimeInFlight.add(key);
         void (async () => {
@@ -7668,19 +8100,17 @@
     }
 
     function prefetchDetection() {
-        if (labelerMode !== 'detect') return;
+        if (!labelerActive || labelerMode !== 'detect') return;
         const now = Date.now();
         if (now - lastDetectPrefetch < DETECT_PREFETCH_COOLDOWN_MS) return;
-        lastDetectPrefetch = now;
-        if (detectPrefetchRunning) {
-            detectPrefetchRequested = true;
-            return;
-        }
+        const availableSlots = Math.max(0, (DETECT_PREFETCH_CONCURRENCY || 1) - countActiveDetectInFlight());
+        if (availableSlots <= 0) return;
+
         const epoch = detectPrefetchEpoch;
         const start = queueIndex + 1;
         const end = Math.min(queue.length, start + DETECT_PREFETCH_AHEAD);
         const targets = [];
-        for (let i = start; i < end; i++) {
+        for (let i = start; i < end && targets.length < availableSlots; i++) {
             const item = queue[i];
             if (!item || !item.serial) continue;
             const key = String(item.serial);
@@ -7688,32 +8118,37 @@
                 isDetectItemWarmReady(item) ||
                 detectPrefetchInFlight.has(key) ||
                 detectWarmInFlight.has(key) ||
+                detectPrimeInFlight.has(key) ||
                 isDetectWarmBlocked(key)
             ) continue;
             targets.push({ item, key });
         }
         if (!targets.length) return;
 
+        lastDetectPrefetch = now;
         detectPrefetchRunning = true;
-        void (async () => {
-            try {
-                for (const target of targets.slice(0, DETECT_PREFETCH_CONCURRENCY || 1)) {
-                    if (epoch !== detectPrefetchEpoch) break;
-                    detectPrefetchInFlight.add(target.key);
-                    try {
-                        await ensureDetectItemReady(target.item, true, true);
-                    } finally {
+        for (const target of targets) {
+            if (epoch !== detectPrefetchEpoch || !labelerActive || labelerMode !== 'detect') break;
+            detectPrefetchInFlight.add(target.key);
+            void (async () => {
+                try {
+                    if (epoch !== detectPrefetchEpoch || !labelerActive || labelerMode !== 'detect') return;
+                    await ensureDetectItemReady(target.item, false, true);
+                } catch (e) {
+                    // Best-effort background detect prefetch.
+                } finally {
+                    if (epoch === detectPrefetchEpoch) {
                         detectPrefetchInFlight.delete(target.key);
+                        if (detectPrefetchInFlight.size === 0) {
+                            detectPrefetchRunning = false;
+                        }
                     }
                 }
-            } finally {
-                detectPrefetchRunning = false;
-                if (detectPrefetchRequested) {
-                    detectPrefetchRequested = false;
-                    prefetchDetection();
-                }
-            }
-        })();
+            })();
+        }
+        if (detectPrefetchInFlight.size === 0) {
+            detectPrefetchRunning = false;
+        }
     }
 
     function prefetchDetectionRefine() {
@@ -7758,11 +8193,12 @@
 
     function onCanvasWheel(e) {
         if (labelerMode !== 'detect') return;
-        if (!imageElement || !imageElement.complete) return;
+        const displayImg = _getActiveDisplayImage();
+        if (!displayImg || !displayImg.complete) return;
         e.preventDefault();
 
-        const imgW = imageElement.naturalWidth || 1;
-        const imgH = imageElement.naturalHeight || 1;
+        const imgW = displayImg.naturalWidth || 1;
+        const imgH = displayImg.naturalHeight || 1;
         baseScale = Math.min(canvasEl.width / imgW, canvasEl.height / imgH);
         const rect = canvasEl.getBoundingClientRect();
         const mouseX = e.clientX - rect.left;
@@ -7795,7 +8231,8 @@
         panX += desiredLeft - newLeft;
         panY += desiredTop - newTop;
         clampPan(imgW, imgH, newScale);
-        drawCanvas();
+        updateZoomIndicator();
+        scheduleCanvasDraw();
     }
 
     function onCanvasMouseDown(e) {
@@ -7816,12 +8253,13 @@
         }
         panX += dx;
         panY += dy;
-        const imgW = imageElement.naturalWidth || 1;
-        const imgH = imageElement.naturalHeight || 1;
+        const displayImg = _getActiveDisplayImage();
+        const imgW = displayImg?.naturalWidth || 1;
+        const imgH = displayImg?.naturalHeight || 1;
         baseScale = Math.min(canvasEl.width / imgW, canvasEl.height / imgH);
         const scale = baseScale * zoomLevel;
         clampPan(imgW, imgH, scale);
-        drawCanvas();
+        scheduleCanvasDraw();
     }
 
     function onCanvasMouseUp(e) {

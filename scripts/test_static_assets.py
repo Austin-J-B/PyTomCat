@@ -74,7 +74,37 @@ def main() -> int:
           resp.headers["Content-Type"])
     check("revalidates every time", "no-cache", resp.headers["Cache-Control"])
     check("carries an ETag", True, resp.headers["ETag"].startswith('"'))
+    check("omits Vary header", False, "Vary" in resp.headers)
+    check("omits Access-Control-Allow-Credentials", False, "Access-Control-Allow-Credentials" in resp.headers)
     etag = resp.headers["ETag"]
+    short_hash = etag.strip('"')[:12]
+
+    print("\n[1b] versioned ?v=<hash> is immutable and omits CORS/Vary headers")
+    resp_v = asyncio.run(
+        handler(request(f"/asset.js?v={short_hash}", Origin="https://ui.catsofuta.org"))
+    )
+    check("versioned status", 200, resp_v.status)
+    check("versioned immutable cache-control", "public, max-age=31536000, immutable", resp_v.headers["Cache-Control"])
+    check("versioned carries ETag", etag, resp_v.headers["ETag"])
+    check("versioned omits Vary", False, "Vary" in resp_v.headers)
+    check("versioned omits ACAO", False, "Access-Control-Allow-Origin" in resp_v.headers)
+    check("versioned omits ACAC", False, "Access-Control-Allow-Credentials" in resp_v.headers)
+    resp_v_304 = asyncio.run(
+        handler(request(f"/asset.js?v={short_hash}", **{"If-None-Match": etag}))
+    )
+    check("versioned 304 on matching ETag", 304, resp_v_304.status)
+    check("versioned 304 keeps immutable cache-control", "public, max-age=31536000, immutable", resp_v_304.headers["Cache-Control"])
+    check("versioned 304 omits Vary", False, "Vary" in resp_v_304.headers)
+
+    print("\n[1c] stale or empty ?v= falls back to no-cache with 304 support")
+    for stale_path in ("/asset.js?v=000000000000", "/asset.js?v="):
+        resp_stale = asyncio.run(handler(request(stale_path, Origin="https://ui.catsofuta.org")))
+        check(f"{stale_path} status", 200, resp_stale.status)
+        check(f"{stale_path} no-cache", "no-cache", resp_stale.headers["Cache-Control"])
+        check(f"{stale_path} omits Vary", False, "Vary" in resp_stale.headers)
+        resp_stale_304 = asyncio.run(handler(request(stale_path, **{"If-None-Match": etag})))
+        check(f"{stale_path} 304 on matching ETag", 304, resp_stale_304.status)
+        check(f"{stale_path} 304 no-cache", "no-cache", resp_stale_304.headers["Cache-Control"])
 
     print("\n[2] a client that already has it gets no body")
     resp = asyncio.run(handler(request(**{"If-None-Match": etag})))
@@ -291,13 +321,30 @@ def main() -> int:
     ]
     for filename, content_type, prefix in expected_assets:
         route = tomcat_main._static_asset_route(filename, content_type, prefix=prefix)
-        r200 = asyncio.run(route(request(f"/{filename}")))
+        r200 = asyncio.run(route(request(f"/{filename}", Origin="https://ui.catsofuta.org")))
         check(f"{filename} returns 200", 200, r200.status)
+        check(f"{filename} unversioned no-cache", "no-cache", r200.headers["Cache-Control"])
+        check(f"{filename} unversioned omits Vary", False, "Vary" in r200.headers)
         asset_etag = r200.headers["ETag"]
         r304 = asyncio.run(route(request(f"/{filename}", **{"If-None-Match": asset_etag})))
         check(f"{filename} returns 304", 304, r304.status)
         short_v = asset_etag.strip('"')[:12]
         check(f"index stamps {filename}", True, f"{filename}?v={short_v}" in served_html)
+        rv200 = asyncio.run(
+            route(request(f"/{filename}?v={short_v}", Origin="https://ui.catsofuta.org"))
+        )
+        check(f"{filename}?v= returns 200", 200, rv200.status)
+        check(
+            f"{filename}?v= immutable cache-control",
+            "public, max-age=31536000, immutable",
+            rv200.headers["Cache-Control"],
+        )
+        check(f"{filename}?v= omits Vary", False, "Vary" in rv200.headers)
+        check(
+            f"{filename}?v= omits ACAC",
+            False,
+            "Access-Control-Allow-Credentials" in rv200.headers,
+        )
 
     print("\n" + "=" * 70)
     if FAILURES:

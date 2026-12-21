@@ -665,6 +665,7 @@ function testTeardownAndResetCleanup() {
         'itemContextFetchAttempted', 'detectPrefetch', 'predCache',
         'let labelerActive = true; let labelerRequestController = { abort() {} };'
         + 'let loadCurrentItemModeToken = 0; let imageLoadToken = 0; let activeImageLoadToken = 0;'
+        + 'let imageElement = null; let activeDisplayImage = null;'
         + 'let isPanning = false; let panMoved = false; let suppressClick = false;'
         + 'let manualSearchDebounceTimer = null; let classifierWarmDisplayPct = 0;'
         + 'let classifierWarmItemKey = ""; let classifierWarmStartedAt = 0;'

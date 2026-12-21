@@ -449,6 +449,7 @@
     const pendingUpdates = new PendingUpdateQueue({ maxStoredChars: 524288 });
     let saveInFlight = false;
     let imageElement = null;
+    let activeDisplayImage = null;
     let canvasEl = null;
     let ctxCanvas = null;
     let canvasAreaEl = null;
@@ -778,6 +779,7 @@
         canvasEl = document.getElementById('labeler-canvas');
         ctxCanvas = canvasEl.getContext('2d');
         imageElement = document.getElementById('labeler-image');
+        activeDisplayImage = imageElement;
         statusEl = document.getElementById('labeler-status');
         infoEl = document.getElementById('labeler-info');
         infoSerialEl = document.getElementById('info-serial');
@@ -941,6 +943,7 @@
         imageLoadToken += 1;
         activeImageLoadToken = imageLoadToken;
         imageReadyForCurrentItem = false;
+        activeDisplayImage = imageElement;
         labelerMode = mode;
         _cancelClassifyItemLoadOverlayWait();
         setWarmOverlay(false);
@@ -2021,7 +2024,8 @@
     function _isCurrentClassifyItemDisplayReady(elapsedMs) {
         if (labelerMode !== 'classify') return false;
         if (!currentItem || !currentBoxes.length) return false;
-        const hasImage = !!(imageReadyForCurrentItem && imageElement && imageElement.complete);
+        const displayImg = _getActiveDisplayImage();
+        const hasImage = !!(imageReadyForCurrentItem && displayImg && displayImg.complete);
         if (!hasImage) return false;
         const hasPreds = _predictionHasOptionsForCrop(currentPredictions, currentCropIdx);
         if (!hasPreds) return false;
@@ -2080,7 +2084,8 @@
                 return;
             }
             const elapsed = Math.max(0, Date.now() - startedAt);
-            const hasImage = !!(imageReadyForCurrentItem && imageElement && imageElement.complete);
+            const displayImg = _getActiveDisplayImage();
+        const hasImage = !!(imageReadyForCurrentItem && displayImg && displayImg.complete);
             const hasPreds = _predictionHasOptionsForCrop(currentPredictions, currentCropIdx);
             const cov = _predictionLoadedRefCoverageForCrop(currentPredictions, currentCropIdx);
 
@@ -3394,7 +3399,7 @@
                     // Start classifier request immediately; do not wait for image paint.
                     void loadPredictions();
                 }
-                loadImage(currentImageUrl);
+                loadImage(currentImageUrl, { prefetchedImg: imageLoadChoice.img || null });
                 prefetchPredictions();
                 prefetchImages();
                 if (labelerMode === 'detect') {
@@ -3550,7 +3555,9 @@
             if (!img) continue;
             img.onload = null;
             img.onerror = null;
-            try { img.src = ''; } catch (e) { /* best effort */ }
+            if (img !== activeDisplayImage) {
+                try { img.src = ''; } catch (e) { /* best effort */ }
+            }
         }
         imagePrefetch.clear();
         imagePrefetchState.clear();
@@ -4125,6 +4132,35 @@
         }
     }
 
+    function _applyImageCrossOrigin(img, url, noCrossOrigin = false) {
+        if (!img) return;
+        const clearCrossOrigin = () => {
+            if (typeof img.removeAttribute === 'function') {
+                img.removeAttribute('crossorigin');
+            } else {
+                img.crossOrigin = null;
+            }
+        };
+        try {
+            if (noCrossOrigin) {
+                clearCrossOrigin();
+            } else {
+                const targetOrigin = new URL(url, window.location.href).origin;
+                if (targetOrigin === window.location.origin) {
+                    clearCrossOrigin();
+                } else {
+                    img.crossOrigin = 'anonymous';
+                }
+            }
+        } catch (e) {
+            clearCrossOrigin();
+        }
+    }
+
+    function _getActiveDisplayImage() {
+        return activeDisplayImage || imageElement;
+    }
+
     function prefetchImageSerial(serial, opts = {}) {
         const key = _imagePrefetchKey(serial);
         if (!key) return false;
@@ -4151,6 +4187,7 @@
         const img = new Image();
         img.decoding = 'async';
         img.loading = 'eager';
+        _applyImageCrossOrigin(img, url, false);
         imagePrefetch.set(key, { img, url, startedAt: now });
         imagePrefetchState.set(key, {
             state: 'loading',
@@ -4219,6 +4256,25 @@
         }, IMAGE_PREFETCH_LOAD_TIMEOUT_MS);
         imagePrefetchWatchdogs.set(key, watchdog);
 
+        const markReady = () => {
+            const latest = imagePrefetch.get(key);
+            if (finished || !latest || latest.img !== img) return;
+            imagePrefetchState.set(key, {
+                state: 'ready',
+                attempts: 0,
+                nextRetryTs: 0,
+                error: '',
+                updatedAt: Date.now(),
+            });
+            _onFinish();
+        };
+
+        const markError = (errorCode) => {
+            if (finished || imagePrefetch.get(key)?.img !== img) return;
+            _recordError(errorCode);
+            _onFinish();
+        };
+
         img.onload = () => {
             if (finished) return;
             const current = imagePrefetch.get(key);
@@ -4236,36 +4292,31 @@
             const naturalW = Number(img.naturalWidth || 0);
             const naturalH = Number(img.naturalHeight || 0);
             if (naturalW > 0 && naturalH > 0) {
-                imagePrefetchState.set(key, {
-                    state: 'ready',
-                    attempts: 0,
-                    nextRetryTs: 0,
-                    error: '',
-                    updatedAt: Date.now(),
-                });
-                _onFinish();
+                if (typeof img.decode === 'function') {
+                    const handleDecodeReject = () => {
+                        const latest = imagePrefetch.get(key);
+                        if (!latest || latest.img !== img) return;
+                        if (img.complete && Number(img.naturalWidth || 0) > 0 && Number(img.naturalHeight || 0) > 0) {
+                            markReady();
+                            return;
+                        }
+                        markError('decode_error');
+                    };
+                    try {
+                        Promise.resolve(img.decode()).then(markReady, handleDecodeReject);
+                    } catch (e) {
+                        handleDecodeReject();
+                    }
+                    return;
+                }
+                markReady();
                 return;
             }
-            _recordError('load_complete_zero_dimensions');
-            _onFinish();
+            markError('load_complete_zero_dimensions');
         };
 
         img.onerror = () => {
-            if (finished) return;
-            const current = imagePrefetch.get(key);
-            if (!current || current.img !== img) {
-                finished = true;
-                if (watchdog) {
-                    clearTimeout(watchdog);
-                    if (imagePrefetchWatchdogs.get(key) === watchdog) {
-                        imagePrefetchWatchdogs.delete(key);
-                    }
-                    watchdog = null;
-                }
-                return;
-            }
-            _recordError('load_error');
-            _onFinish();
+            markError('load_error');
         };
 
         img.src = url;
@@ -4290,6 +4341,7 @@
             const state = String(imagePrefetchState.get(evictKey)?.state || '');
             if (state === 'loading') continue;
             const entry = imagePrefetch.get(evictKey);
+            if (entry && entry.img && entry.img === activeDisplayImage) continue;
             if (entry && entry.img) {
                 entry.img.onload = null;
                 entry.img.onerror = null;
@@ -4307,6 +4359,8 @@
     function isPrefetchedImageReady(serial) {
         const key = _imagePrefetchKey(serial);
         if (!key) return false;
+        const st = imagePrefetchState.get(key);
+        if (st && String(st.state || '') !== 'ready') return false;
         const entry = imagePrefetch.get(key);
         const img = entry && entry.img ? entry.img : null;
         return !!(img && img.complete && img.naturalWidth > 0 && img.naturalHeight > 0);
@@ -4369,18 +4423,19 @@
     function resolveDisplayImageUrl(serial) {
         const sn = Number.parseInt(String(serial || ''), 10);
         if (!Number.isInteger(sn) || sn <= 0) {
-            return { url: '', source: 'none', intent: 'foreground', prefetch_ready: false };
+            return { url: '', source: 'none', intent: 'foreground', prefetch_ready: false, img: null };
         }
         const key = _imagePrefetchKey(sn);
         const entry = key ? imagePrefetch.get(key) : null;
         const prefetchReady = isPrefetchedImageReady(sn);
         const prefetchedUrl = String(entry?.img?.currentSrc || entry?.url || '').trim();
-        if (prefetchReady && prefetchedUrl) {
+        if (prefetchReady && prefetchedUrl && entry && entry.img) {
             return {
                 url: prefetchedUrl,
                 source: 'prefetch_ready_reuse',
                 intent: 'prefetch',
                 prefetch_ready: true,
+                img: entry.img,
             };
         }
         return {
@@ -4388,6 +4443,7 @@
             source: 'foreground_fetch',
             intent: 'foreground',
             prefetch_ready: !!prefetchReady,
+            img: null,
         };
     }
 
@@ -5445,6 +5501,7 @@
         boxEditRevision += 1;
         imageLoadToken += 1;
         activeImageLoadToken = imageLoadToken;
+        activeDisplayImage = imageElement;
         stopMovementLoop();
         cancelScheduledCanvasDraw();
         isPanning = false;
@@ -5505,40 +5562,46 @@
         if (queueAdvanceMeta && !queueAdvanceMeta.load_image_at) {
             queueAdvanceMeta.load_image_at = Date.now();
         }
-        if (imageElement) imageElement.dataset.loadToken = String(token);
         setStatus('Loading image...');
         if (!url) {
+            if (imageElement && imageElement.dataset) imageElement.dataset.loadToken = '0';
+            activeDisplayImage = imageElement;
             clearCanvas();
             return;
         }
         const noCrossOrigin = !!opts.noCrossOrigin;
-        try {
-            if (noCrossOrigin) {
-                imageElement.removeAttribute('crossorigin');
-            } else {
-                const targetOrigin = new URL(url, window.location.href).origin;
-                if (targetOrigin === window.location.origin) {
-                    imageElement.removeAttribute('crossorigin');
-                } else {
-                    imageElement.crossOrigin = 'anonymous';
-                }
-            }
-        } catch (e) {
-            imageElement.removeAttribute('crossorigin');
+        const prefetchedImg = opts.prefetchedImg || null;
+        if (
+            !noCrossOrigin
+            && prefetchedImg
+            && prefetchedImg.complete
+            && Number(prefetchedImg.naturalWidth || 0) > 0
+            && Number(prefetchedImg.naturalHeight || 0) > 0
+        ) {
+            if (imageElement && imageElement.dataset) imageElement.dataset.loadToken = '0';
+            activeDisplayImage = prefetchedImg;
+            onImageLoad(token);
+            return;
         }
+        activeDisplayImage = imageElement;
+        if (imageElement && imageElement.dataset) imageElement.dataset.loadToken = String(token);
+        _applyImageCrossOrigin(imageElement, url, noCrossOrigin);
         imageElement.src = url;
     }
 
-    function onImageLoad() {
-        const token = Number(imageElement?.dataset?.loadToken || 0);
+    function onImageLoad(loadTokenOverride) {
+        const token = (typeof loadTokenOverride === 'number' && Number.isFinite(loadTokenOverride))
+            ? loadTokenOverride
+            : Number(imageElement?.dataset?.loadToken || 0);
         if (!token || token !== activeImageLoadToken) {
             return;
         }
+        const displayImg = _getActiveDisplayImage();
         imageReadyForCurrentItem = true;
         resetAutoSkipStreak();
         //Resize canvas to match container
-        const imgW = imageElement.naturalWidth;
-        const imgH = imageElement.naturalHeight;
+        const imgW = Number(displayImg?.naturalWidth || 0);
+        const imgH = Number(displayImg?.naturalHeight || 0);
 
         if (!imgW || !imgH) {
             console.error('[Labeler] Image has no dimensions!');
@@ -5921,8 +5984,9 @@
     }
 
     function getDrawParams() {
-        const imgW = imageElement.naturalWidth || 1;
-        const imgH = imageElement.naturalHeight || 1;
+        const displayImg = _getActiveDisplayImage();
+        const imgW = displayImg?.naturalWidth || 1;
+        const imgH = displayImg?.naturalHeight || 1;
         baseScale = Math.min(canvasEl.width / imgW, canvasEl.height / imgH);
         const scale = baseScale * zoomLevel;
         clampPan(imgW, imgH, scale);
@@ -5961,7 +6025,8 @@
 
     function drawCanvas() {
         cancelScheduledCanvasDraw();
-        if (!imageReadyForCurrentItem || !imageElement || !imageElement.complete) {
+        const displayImg = _getActiveDisplayImage();
+        if (!imageReadyForCurrentItem || !displayImg || !displayImg.complete) {
             clearCanvas();
             return;
         }
@@ -5974,9 +6039,11 @@
 
     function drawDetectorView() {
         clearCanvas();
+        const displayImg = _getActiveDisplayImage();
+        if (!displayImg) return;
         const { imgW, imgH, scale, left, top } = getDrawParams();
         ctxCanvas.drawImage(
-            imageElement,
+            displayImg,
             0, 0, imgW, imgH,
             left, top, imgW * scale, imgH * scale
         );
@@ -6016,8 +6083,10 @@
         if (!currentBoxes.length) return;
         const box = currentBoxes[currentCropIdx] || currentBoxes[0];
         if (!box) return;
-        const imgW = imageElement.naturalWidth || 1;
-        const imgH = imageElement.naturalHeight || 1;
+        const displayImg = _getActiveDisplayImage();
+        if (!displayImg) return;
+        const imgW = displayImg.naturalWidth || 1;
+        const imgH = displayImg.naturalHeight || 1;
         let x1 = (box.cx - box.w / 2) * imgW;
         let y1 = (box.cy - box.h / 2) * imgH;
         let x2 = (box.cx + box.w / 2) * imgW;
@@ -6036,7 +6105,7 @@
         const top = (canvasEl.height - cropH * scale) / 2;
 
         ctxCanvas.drawImage(
-            imageElement,
+            displayImg,
             x1, y1, cropW, cropH,
             left, top, cropW * scale, cropH * scale
         );
@@ -8030,11 +8099,12 @@
 
     function onCanvasWheel(e) {
         if (labelerMode !== 'detect') return;
-        if (!imageElement || !imageElement.complete) return;
+        const displayImg = _getActiveDisplayImage();
+        if (!displayImg || !displayImg.complete) return;
         e.preventDefault();
 
-        const imgW = imageElement.naturalWidth || 1;
-        const imgH = imageElement.naturalHeight || 1;
+        const imgW = displayImg.naturalWidth || 1;
+        const imgH = displayImg.naturalHeight || 1;
         baseScale = Math.min(canvasEl.width / imgW, canvasEl.height / imgH);
         const rect = canvasEl.getBoundingClientRect();
         const mouseX = e.clientX - rect.left;
@@ -8089,8 +8159,9 @@
         }
         panX += dx;
         panY += dy;
-        const imgW = imageElement.naturalWidth || 1;
-        const imgH = imageElement.naturalHeight || 1;
+        const displayImg = _getActiveDisplayImage();
+        const imgW = displayImg?.naturalWidth || 1;
+        const imgH = displayImg?.naturalHeight || 1;
         baseScale = Math.min(canvasEl.width / imgW, canvasEl.height / imgH);
         const scale = baseScale * zoomLevel;
         clampPan(imgW, imgH, scale);

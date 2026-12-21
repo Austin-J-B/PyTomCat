@@ -1,7 +1,7 @@
-﻿"""Background refresh + access layer for cat profile cache files."""
+"""Background refresh + access layer for cat profile cache files."""
 
 from __future__ import annotations
-import os, re, json, asyncio, time, csv
+import os, re, json, asyncio, time, csv, tempfile, threading
 from typing import Optional, Dict, Any, List
 
 from ..config import settings
@@ -15,6 +15,10 @@ _COUNT: int = 0
 #Bumped on every swap of _CACHE. Callers that derive something from the whole
 #cache key off this so they rebuild once per change instead of once per request.
 _GENERATION: int = 0
+_REFRESH_LOCK = threading.Lock()
+_REFRESH_IN_FLIGHT: Optional[tuple[threading.Event, list[int]]] = None
+_LAST_REFRESH_ERROR_MONO: float = 0.0
+_REFRESH_FAILURE_COOLDOWN_SEC: float = 30.0
 
 
 def generation() -> int:
@@ -23,9 +27,10 @@ def generation() -> int:
 
 
 def _set_cache(profiles: Dict[str, Dict[str, Any]], ts: float) -> None:
-    global _CACHE, _TS, _GENERATION
+    global _CACHE, _TS, _COUNT, _GENERATION
     _CACHE = profiles
     _TS = ts
+    _COUNT = len(profiles)
     _GENERATION += 1
 _CAT_ID_RE = re.compile(r"^\s*(\d+)\s*[.)\-:]?\s*(.*?)\s*$")
 _CATABASE_CSV_PATH = os.path.join("cache", "catabase", "Catabase - CatDatabase.csv")
@@ -203,13 +208,65 @@ def _load_from_csv() -> None:
             return
 
 
-def _save_snapshot() -> None:
-    """Persist the current cache to disk for restarts."""
+def _save_snapshot(profiles: Optional[Dict[str, Dict[str, Any]]] = None) -> None:
+    """Atomically persist the current cache to disk for restarts."""
+    target = _snapshot_path()
+    parent = os.path.dirname(target) or "."
+    tmp_path: Optional[str] = None
     try:
-        with open(_snapshot_path(), 'w', encoding='utf-8') as f:
-            json.dump({"ts": time.time(), "profiles": _CACHE}, f)
+        os.makedirs(parent, exist_ok=True)
+        data = _CACHE if profiles is None else profiles
+        with tempfile.NamedTemporaryFile(
+            mode="w",
+            encoding="utf-8",
+            dir=parent,
+            prefix=f".{os.path.basename(target)}.",
+            suffix=".tmp",
+            delete=False,
+        ) as f:
+            tmp_path = f.name
+            json.dump({"ts": time.time(), "profiles": data}, f)
+        os.replace(tmp_path, target)
     except Exception:
-        pass
+        if tmp_path is not None:
+            try:
+                os.unlink(tmp_path)
+            except OSError:
+                pass
+
+
+def _save_csv_snapshot(rows: List[List[str]]) -> None:
+    """Atomically persist the raw CatDatabase CSV snapshot for offline use."""
+    target = _preferred_catabase_csv_path()
+    parent = os.path.dirname(target) or "."
+    tmp_path: Optional[str] = None
+    try:
+        os.makedirs(parent, exist_ok=True)
+        with tempfile.NamedTemporaryFile(
+            mode="w",
+            encoding="utf-8",
+            newline="",
+            dir=parent,
+            prefix=f".{os.path.basename(target)}.",
+            suffix=".tmp",
+            delete=False,
+        ) as f:
+            tmp_path = f.name
+            csv.writer(f).writerows(rows)
+        os.replace(tmp_path, target)
+    except Exception:
+        if tmp_path is not None:
+            try:
+                os.unlink(tmp_path)
+            except OSError:
+                pass
+
+
+def _in_failure_cooldown() -> bool:
+    """Return True briefly after a Sheets refresh error to avoid immediate retries."""
+    err_mono = float(_LAST_REFRESH_ERROR_MONO or 0.0)
+    return err_mono > 0.0 and (time.monotonic() - err_mono) < float(_REFRESH_FAILURE_COOLDOWN_SEC)
+
 
 def _ttl_sec() -> int:
     """Return how long the cache stays fresh before a refresh."""
@@ -229,17 +286,21 @@ def _cache_is_stale() -> bool:
         return (time.time() - ts) > ttl
     return (time.monotonic() - ts) > ttl
 
-def refresh_sync() -> int:
-    """Refresh the cache from the CatDatabase sheet. Returns the count, 0 on failure."""
-    global _COUNT
+
+def _refresh_sync_once() -> int:
+    """Execute one CatDatabase sheet fetch and update in-memory/disk caches."""
+    global _LAST_REFRESH_ERROR_MONO
     sid = getattr(settings, 'sheet_catabase_id', None)
     if not sid:
         return 0
     try:
         rows = sheets_client().open_by_key(sid).worksheet("CatDatabase").get_all_values()
     except Exception:
-        #Fall back to the snapshot and report that no fresh sheet read occurred.
-        _load_snapshot()
+        _LAST_REFRESH_ERROR_MONO = time.monotonic()
+        # Only fall back to disk when memory is empty so valid cached profiles
+        # and _GENERATION remain intact across transient Sheets errors.
+        if not _CACHE:
+            _load_snapshot()
         return 0
     if not rows:
         return 0
@@ -251,16 +312,43 @@ def refresh_sync() -> int:
     profiles = _profiles_from_rows(rows)
     if not profiles:
         return 0
+    _LAST_REFRESH_ERROR_MONO = 0.0
     _set_cache(profiles, time.monotonic())
-    _COUNT = len(_CACHE)
-    _save_snapshot()
+    _save_snapshot(profiles)
     #Also keep an all-columns CSV snapshot for offline use.
-    try:
-        with open(_preferred_catabase_csv_path(), 'w', encoding='utf-8', newline='') as f:
-            csv.writer(f).writerows(rows)
-    except Exception:
-        pass
+    _save_csv_snapshot(rows)
     return _COUNT
+
+
+def refresh_sync() -> int:
+    """Refresh the cache from the CatDatabase sheet. Returns the count, 0 on failure.
+
+    Coalesces concurrent callers so at most one Google Sheets RPC runs at a time.
+    """
+    global _REFRESH_IN_FLIGHT
+    with _REFRESH_LOCK:
+        in_flight = _REFRESH_IN_FLIGHT
+        if in_flight is None:
+            done_event = threading.Event()
+            result_box: list[int] = [0]
+            _REFRESH_IN_FLIGHT = (done_event, result_box)
+            is_leader = True
+        else:
+            done_event, result_box = in_flight
+            is_leader = False
+
+    if not is_leader:
+        done_event.wait()
+        return result_box[0]
+
+    try:
+        count = _refresh_sync_once()
+        result_box[0] = count
+        return count
+    finally:
+        with _REFRESH_LOCK:
+            _REFRESH_IN_FLIGHT = None
+        done_event.set()
 
 
 async def refresh_async() -> int:
@@ -288,10 +376,11 @@ def cached_actual_names() -> list[str]:
     on the event loop want this one -- the scheduler keeps the cache fresh.
     """
     _ensure_loaded()
-    if not _CACHE:
+    cache = _CACHE
+    if not cache:
         return []
     names: list[str] = []
-    for entry in _CACHE.values():
+    for entry in cache.values():
         full = entry.get("actual_name")
         if full:
             names.append(str(full))
@@ -304,7 +393,7 @@ def all_actual_names() -> list[str]:
     That pull is synchronous HTTP, so call this off the event loop.
     """
     _ensure_loaded()
-    if _cache_is_stale():
+    if _cache_is_stale() and not _in_failure_cooldown():
         try:
             refresh_sync()
         except Exception:
@@ -327,15 +416,17 @@ def get_profile_exact(name: str) -> Optional[Dict[str, Any]]:
     key = _norm(_display_from_full(name))
     if not key:
         return None
-    return _CACHE.get(key)
+    cache = _CACHE
+    return cache.get(key)
 
 def get_profile_local(name: str) -> Optional[Dict[str, Any]]:
     """Fetch a profile dict from local cache only (no sheet refresh)."""
     _ensure_loaded()
     key = _norm(name)
-    if key in _CACHE:
-        return _CACHE[key]
-    for k, v in _CACHE.items():
+    cache = _CACHE
+    if key in cache:
+        return cache[key]
+    for k, v in cache.items():
         if key and key in k:
             return v
     return None

@@ -128,7 +128,22 @@
                     reject(new Error(`Failed to load stylesheet: ${asset.href}`));
                 };
                 link.href = asset.href;
-                document.head.appendChild(link);
+                const assetIndex = LABELER_STYLESHEETS.findIndex((sheet) => sheet.id === asset.id);
+                let nextLink = null;
+                if (assetIndex >= 0) {
+                    for (let i = assetIndex + 1; i < LABELER_STYLESHEETS.length; i += 1) {
+                        const candidate = document.head.querySelector(`link[data-labeler-asset="${LABELER_STYLESHEETS[i].id}"]`);
+                        if (candidate) {
+                            nextLink = candidate;
+                            break;
+                        }
+                    }
+                }
+                if (nextLink) {
+                    document.head.insertBefore(link, nextLink);
+                } else {
+                    document.head.appendChild(link);
+                }
             });
         }
 
@@ -166,11 +181,13 @@
                 return labelerAssetsPromise;
             }
             labelerAssetsPromise = (async () => {
-                for (const sheet of LABELER_STYLESHEETS) {
-                    await loadLabelerStylesheet(sheet);
-                }
-                for (const script of LABELER_SCRIPTS) {
-                    await loadLabelerScript(script);
+                const results = await Promise.allSettled([
+                    ...LABELER_STYLESHEETS.map(loadLabelerStylesheet),
+                    ...LABELER_SCRIPTS.map(loadLabelerScript)
+                ]);
+                const firstFailure = results.find((result) => result.status === 'rejected');
+                if (firstFailure) {
+                    throw firstFailure.reason;
                 }
                 if (typeof window.initLabeler !== 'function') {
                     throw new Error('Image Labeler failed to initialize.');
@@ -1252,11 +1269,19 @@
 
         //--- KEYBOARD (Grid Actions) ---
         document.addEventListener('keydown', (e) => {
-            if (e.target.tagName === 'INPUT') {
+            if (activeView !== 'schedule') return;
+
+            const target = e.target;
+            if (target && target === searchInput) {
                 if (e.key === 'Escape') {
                     searchInput.blur();
                     resultsBox.style.display = 'none';
                 }
+                return;
+            }
+
+            const tagName = target && target.tagName ? String(target.tagName).toUpperCase() : '';
+            if (tagName === 'INPUT' || tagName === 'TEXTAREA' || tagName === 'SELECT' || Boolean(target && target.isContentEditable)) {
                 return;
             }
 
@@ -1273,7 +1298,9 @@
             } else if (e.key === 'Escape') {
                 selectedCells.clear();
                 updateVisualsOnly();
-            } else if (e.key.startsWith('Arrow')) {
+            } else if (typeof e.key === 'string' && e.key.startsWith('Arrow')) {
+                if (STATIONS.length === 0) return;
+
                 e.preventDefault();
                 if (!anchor) anchor = { r: 0, c: 0 };
 
@@ -1307,14 +1334,26 @@
         });
 
         function applyValue(val) {
+            if (activeView !== 'schedule') return;
             if (scheduleReadOnly) return;
             if (selectedCells.size === 0) return;
 
+            let changed = false;
             selectedCells.forEach(coord => {
                 const [r, c] = coord.split('|').map(Number);
-                scheduleData[STATIONS[r]][c] = val;
+                if (!Number.isInteger(r) || !Number.isInteger(c)) return;
+                if (r < 0 || r >= STATIONS.length) return;
+                const station = STATIONS[r];
+                const row = station !== undefined ? scheduleData[station] : null;
+                if (!Array.isArray(row) || c < 0 || c >= row.length) return;
+                if (row[c] !== val) {
+                    row[c] = val;
+                    changed = true;
+                }
             });
-            renderGrid();
+            if (changed) {
+                renderGrid();
+            }
         }
 
         async function saveSchedule() {

@@ -1782,13 +1782,13 @@ def _static_asset_route(
     prefix: bytes = b"",
     missing_text: Optional[str] = None,
 ):
-    """Build a revalidating handler that serves one repo-root file.
+    """Build a static asset handler that serves one repo-root file.
 
-    These were sent with no-store, so every page load re-downloaded all of them
-    -- ~540KB, of which labeler.js is 340KB, over whatever connection a
-    volunteer is on. "no-cache" keeps the same guarantee that matters, which is
-    that a browser never shows a stale labeler after a deploy: it still asks on
-    every load. It just gets a 304 and no body when the file has not changed.
+    When requested with a ``?v=`` query parameter matching the first 12
+    characters of the asset's ETag (as stamped into index.html), the response
+    is marked publicly cacheable and immutable so browsers and CDNs avoid
+    revalidation round trips. Unversioned or stale-version requests keep
+    ``Cache-Control: no-cache`` with ETag / 304 validation.
     """
     not_found = missing_text or f"{filename} not found"
 
@@ -1801,9 +1801,14 @@ def _static_asset_route(
             resp = web.Response(status=304)
         else:
             resp = web.Response(body=body, content_type=content_type, charset="utf-8")
+        asset_hash = etag.strip('"')[:12]
+        if request.query.get("v") == asset_hash:
+            cache_control = "public, max-age=31536000, immutable"
+        else:
+            cache_control = "no-cache"
         resp.headers["ETag"] = etag
-        resp.headers["Cache-Control"] = "no-cache"
-        return _with_cors(resp, request)
+        resp.headers["Cache-Control"] = cache_control
+        return resp
 
     handler.__name__ = "get_" + filename.replace("-", "_").replace(".", "_")
     return handler

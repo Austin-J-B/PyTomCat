@@ -471,6 +471,93 @@ def main() -> int:
             labeler._manual_metadata_ref_built_mono,
         ) = orig_labeler_state
 
+    print("\n[15] local_photos metadata CSV signature cache and write invalidation")
+    import csv as _csv
+
+    cache_dir = Path(tempfile.mkdtemp(prefix="photocsv_sigcache_"))
+    orig_meta_path_fn2 = local_photos.metadata_csv_path
+    orig_photo_root_fn = local_photos.photo_root
+    orig_csv_reader = _csv.reader
+    orig_refresh_consumers = local_photos._refresh_photo_metadata_consumers
+    try:
+        cached_csv = cache_dir / "metadata.csv"
+        cached_csv.write_text(
+            canonical + line("http://u/1", "2026-01-01T00:00:00Z", "1", "2", "3", "4", "sn1", "", "Miso", "aj", "first"),
+            encoding="utf-8",
+            newline="",
+        )
+        local_photos.metadata_csv_path = lambda: cached_csv
+        local_photos.photo_root = lambda: cache_dir
+        local_photos._refresh_photo_metadata_consumers = lambda: None
+        with local_photos._METADATA_FILE_LOCK:
+            local_photos._invalidate_metadata_cache_locked()
+
+        parses = {"n": 0}
+
+        def counting_reader(*args, **kwargs):
+            parses["n"] += 1
+            return orig_csv_reader(*args, **kwargs)
+
+        _csv.reader = counting_reader
+        rows1 = local_photos.read_metadata_rows()
+        rows2 = local_photos.read_metadata_rows()
+        table1 = local_photos.read_metadata_table()
+        check("unchanged CSV parses once across repeated rows/table reads", 1, parses["n"])
+        check("repeated reads return identical rows", rows1, rows2)
+        check("table agrees with cached rows", 2, len(table1))
+
+        # Mutating returned dicts/lists must not corrupt the in-memory cache.
+        rows1[0]["Comments"] = "mutated-in-place"
+        table1[1][0] = "mutated-table-cell"
+        rows3 = local_photos.read_metadata_rows()
+        check("cached rows are isolated from caller dict mutation", "first", rows3[0]["Comments"])
+        check("cached rows are isolated from caller table mutation", "http://u/1", rows3[0]["Discord URL"])
+        check("isolated reads still hit cache", 1, parses["n"])
+
+        # Append invalidates cache immediately.
+        local_photos._append_metadata_row(
+            cached_csv,
+            local_photos._build_metadata_row(
+                discord_url="http://u/2",
+                timestamp="2026-01-02T00:00:00Z",
+                author_id="1",
+                channel="2",
+                guild_id="3",
+                message_id="5",
+                serial_token="sn2",
+            ),
+        )
+        rows4 = local_photos.read_metadata_rows()
+        check("append invalidates cache and triggers one re-parse", 2, parses["n"])
+        check("append exposes new row", 2, len(rows4))
+        check("appended serial is present", "sn2", rows4[1]["Serial Number"])
+
+        # Same-length rewrite (rename_metadata_cat_labels -> _write_metadata_rows_locked)
+        # invalidates cache immediately even if mtime tick and byte size match.
+        rename_res = local_photos.rename_metadata_cat_labels({"Miso": "Twix"})
+        check("rename_metadata_cat_labels updated row", 1, rename_res["rows_changed"])
+        rows5 = local_photos.read_metadata_rows()
+        check("rewrite invalidates cache and returns renamed label", "Twix", rows5[0]["Box Cat IDs"])
+        parses_after_rename = parses["n"]
+        local_photos.read_metadata_rows()
+        check("subsequent read after rewrite hits cache", parses_after_rename, parses["n"])
+
+        # _rewrite_metadata_rows invalidates cache immediately.
+        def mutate_comment(row: dict) -> None:
+            row["Comments"] = "second"
+
+        local_photos._rewrite_metadata_rows(cached_csv, mutate_comment, target_serials={1})
+        rows6 = local_photos.read_metadata_rows()
+        check("_rewrite_metadata_rows invalidates cache", "second", rows6[0]["Comments"])
+    finally:
+        _csv.reader = orig_csv_reader
+        local_photos.metadata_csv_path = orig_meta_path_fn2
+        local_photos.photo_root = orig_photo_root_fn
+        local_photos._refresh_photo_metadata_consumers = orig_refresh_consumers
+        with local_photos._METADATA_FILE_LOCK:
+            local_photos._invalidate_metadata_cache_locked()
+        shutil.rmtree(cache_dir, ignore_errors=True)
+
     print("\n" + "=" * 70)
     if FAILURES:
         print(f"{len(FAILURES)} failure(s).")

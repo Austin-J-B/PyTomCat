@@ -49,6 +49,9 @@ _DHASH_ENTRIES: Dict[int, Set[int]] = {}
 _HASH_INDEX_BUILT_FOR_VERSION: int = -1
 _SERIAL_ALLOC_LOCK = threading.RLock()
 _NEXT_SERIAL: int | None = None
+_METADATA_CELLS_CACHE_SIG: Optional[Tuple[str, int, int]] = None
+_METADATA_CELLS_CACHE: Tuple[Tuple[str, ...], ...] = ()
+_METADATA_WRITE_GENERATION: int = 0
 _LAST_METADATA_SHEET_SYNC_SIG: tuple[int, int] | None = None
 _DEDUP_DHASH_MAX_DISTANCE = max(0, int(getattr(settings, "photo_dedupe_dhash_max_distance", 4) or 4))
 _DEDUP_ASPECT_RATIO_TOLERANCE = 0.02
@@ -143,9 +146,12 @@ def ensure_storage_ready() -> tuple[Path, Path]:
     metadata_path = metadata_csv_path()
     metadata_path.parent.mkdir(parents=True, exist_ok=True)
     if not metadata_path.exists() or metadata_path.stat().st_size == 0:
-        with metadata_path.open("w", newline="", encoding="utf-8") as handle:
-            writer = csv.DictWriter(handle, fieldnames=CSV_HEADERS)
-            writer.writeheader()
+        with _METADATA_FILE_LOCK:
+            if not metadata_path.exists() or metadata_path.stat().st_size == 0:
+                with metadata_path.open("w", newline="", encoding="utf-8") as handle:
+                    writer = csv.DictWriter(handle, fieldnames=CSV_HEADERS)
+                    writer.writeheader()
+                _invalidate_metadata_cache_locked()
     return root, metadata_path
 
 
@@ -189,6 +195,24 @@ def _root_signature(root: Path) -> Tuple[str, int, int]:
         return (_stable_path_key(root), int(st.st_mtime_ns), int(st.st_size))
     except Exception:
         return (str(root), 0, 0)
+
+
+def metadata_csv_signature(path: Optional[Path] = None) -> Optional[Tuple[str, int, int]]:
+    """Return (path_key, mtime_ns, size) for the metadata CSV, or None if unreadable."""
+    target = path if path is not None else metadata_csv_path()
+    try:
+        st = target.stat()
+        return (_stable_path_key(target), int(st.st_mtime_ns), int(st.st_size))
+    except Exception:
+        return None
+
+
+def _invalidate_metadata_cache_locked() -> None:
+    """Clear the cached metadata CSV cells while holding _METADATA_FILE_LOCK."""
+    global _METADATA_CELLS_CACHE_SIG, _METADATA_CELLS_CACHE, _METADATA_WRITE_GENERATION
+    _METADATA_CELLS_CACHE_SIG = None
+    _METADATA_CELLS_CACHE = ()
+    _METADATA_WRITE_GENERATION += 1
 
 
 def _scan_index(root: Path, exts: Tuple[str, ...]) -> tuple[Dict[int, Path], Set[int]]:
@@ -681,25 +705,31 @@ def _append_metadata_row_locked(path: Path, row: dict[str, str]) -> None:
         if needs_header:
             writer.writeheader()
         writer.writerow(row)
+    _invalidate_metadata_cache_locked()
 
 
-def _read_metadata_cells_locked(metadata_path: Path) -> list[list[str]]:
-    """Metadata cells in canonical header order, one list per data row.
+def _read_metadata_cells_cached_locked(metadata_path: Path) -> Tuple[Tuple[str, ...], ...]:
+    """Cached immutable metadata cells in canonical header order.
 
-    The caller must already hold _METADATA_FILE_LOCK. This is the one parse of
-    the metadata CSV; both public readers are built on it. It is a plain
-    csv.reader rather than a DictReader because the file runs to twelve
-    thousand rows and every consumer reads all of them -- the header row tells
-    us each column's position once instead of per row.
+    The caller must already hold _METADATA_FILE_LOCK. Returns cached rows when
+    the file's (path, mtime_ns, size) signature matches the last parse.
     """
+    global _METADATA_CELLS_CACHE_SIG, _METADATA_CELLS_CACHE
+    sig = metadata_csv_signature(metadata_path)
+    if sig is not None and sig == _METADATA_CELLS_CACHE_SIG:
+        return _METADATA_CELLS_CACHE
     width = len(CSV_HEADERS)
-    cells: list[list[str]] = []
+    cells: list[tuple[str, ...]] = []
     with metadata_path.open("r", newline="", encoding="utf-8-sig") as handle:
         reader = csv.reader(handle)
         try:
             header = next(reader)
         except StopIteration:
-            return cells
+            cached: Tuple[Tuple[str, ...], ...] = ()
+            if sig is not None:
+                _METADATA_CELLS_CACHE_SIG = sig
+                _METADATA_CELLS_CACHE = cached
+            return cached
         if header == CSV_HEADERS:
             for record in reader:
                 if not record:
@@ -707,21 +737,38 @@ def _read_metadata_cells_locked(metadata_path: Path) -> list[list[str]]:
                 count = len(record)
                 #Short rows pad, long ones lose the extra columns, as the
                 #DictReader this replaced did.
-                cells.append(record if count == width else (record + [""] * (width - count))[:width])
-            return cells
-        #A file written by an older version, or by hand: place each column by name.
-        columns = [header.index(name) if name in header else -1 for name in CSV_HEADERS]
-        for record in reader:
-            if not record:
-                continue
-            count = len(record)
-            cells.append([record[at] if 0 <= at < count else "" for at in columns])
-    return cells
+                normalized = record if count == width else (record + [""] * (width - count))[:width]
+                cells.append(tuple(normalized))
+        else:
+            #A file written by an older version, or by hand: place each column by name.
+            columns = [header.index(name) if name in header else -1 for name in CSV_HEADERS]
+            for record in reader:
+                if not record:
+                    continue
+                count = len(record)
+                cells.append(tuple(record[at] if 0 <= at < count else "" for at in columns))
+    cached = tuple(cells)
+    if sig is not None:
+        _METADATA_CELLS_CACHE_SIG = sig
+        _METADATA_CELLS_CACHE = cached
+    return cached
+
+
+def _read_metadata_cells_locked(metadata_path: Path) -> list[list[str]]:
+    """Metadata cells in canonical header order, one fresh list per data row.
+
+    The caller must already hold _METADATA_FILE_LOCK. This is the one parse of
+    the metadata CSV; both public readers are built on it. It is a plain
+    csv.reader rather than a DictReader because the file runs to twelve
+    thousand rows and every consumer reads all of them -- the header row tells
+    us each column's position once instead of per row.
+    """
+    return [list(record) for record in _read_metadata_cells_cached_locked(metadata_path)]
 
 
 def _read_metadata_rows_locked(metadata_path: Path) -> list[dict[str, str]]:
     """Read metadata rows while the caller already holds _METADATA_FILE_LOCK."""
-    return [dict(zip(CSV_HEADERS, record)) for record in _read_metadata_cells_locked(metadata_path)]
+    return [dict(zip(CSV_HEADERS, record)) for record in _read_metadata_cells_cached_locked(metadata_path)]
 
 
 def _build_metadata_row(
@@ -1628,6 +1675,7 @@ def _write_metadata_rows_locked(path: Path, rows: list[dict[str, str]]) -> None:
         for row in rows:
             writer.writerow({header: str((row or {}).get(header, "") or "") for header in CSV_HEADERS})
     tmp_path.replace(path)
+    _invalidate_metadata_cache_locked()
 
 
 def _merge_label_author(existing: str, actor: str) -> str:
@@ -1770,6 +1818,7 @@ def _rewrite_metadata_rows(
                         mutate_row(row)
                         writer.writerow([str(row.get(h, "") or "") for h in out_headers])
             tmp_path.replace(metadata_path)
+            _invalidate_metadata_cache_locked()
         except Exception:
             tmp_path.unlink(missing_ok=True)
             raise

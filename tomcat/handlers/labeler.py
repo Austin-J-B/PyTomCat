@@ -1250,6 +1250,8 @@ _QUEUE_LOCAL_FILTER_LOG_COOLDOWN_SEC = max(
 _queue_local_filter_next_log_mono: Dict[str, float] = {}
 _photo_item_context_cache: Dict[int, Dict[str, Any]] = {}
 _photo_item_context_cache_built_mono: float = 0.0
+_photo_item_context_cache_sig: Optional[Tuple[str, int, int]] = None
+_photo_item_context_cache_write_gen: int = -1
 _photo_item_context_cache_lock = asyncio.Lock()
 _discord_member_display_cache: Dict[Tuple[int, int], Tuple[float, str]] = {}
 _discord_user_display_cache: Dict[int, Tuple[float, str]] = {}
@@ -2009,19 +2011,28 @@ def _build_photo_item_context_cache_sync() -> Dict[int, Dict[str, Any]]:
     return out
 
 
+def _photo_item_context_csv_state_sync() -> Tuple[Optional[Tuple[str, int, int]], int]:
+    """Return the metadata CSV (path, mtime_ns, size) signature and local write generation."""
+    sig = local_photos.metadata_csv_signature()
+    write_gen = int(getattr(local_photos, "_METADATA_WRITE_GENERATION", 0) or 0)
+    return sig, write_gen
+
+
 async def _get_photo_item_context_cache_async(
     *,
     force: bool = False,
     serials: Optional[List[int]] = None,
 ) -> Dict[int, Dict[str, Any]]:
     global _photo_item_context_cache, _photo_item_context_cache_built_mono
+    global _photo_item_context_cache_sig, _photo_item_context_cache_write_gen
     now_mono = time.monotonic()
     clean_serials = [
         int(sn)
         for sn in list(serials or [])
         if isinstance(sn, int) and int(sn) > 0
     ]
-    needs_refresh = bool(force) or not _photo_item_context_cache
+    has_built = float(_photo_item_context_cache_built_mono or 0.0) > 0.0
+    needs_refresh = bool(force) or not has_built
     if not needs_refresh:
         age_sec = now_mono - float(_photo_item_context_cache_built_mono or 0.0)
         needs_refresh = age_sec >= float(_PHOTO_ITEM_CONTEXT_CACHE_TTL_SEC)
@@ -2031,16 +2042,36 @@ async def _get_photo_item_context_cache_async(
         return _photo_item_context_cache
     async with _photo_item_context_cache_lock:
         now_mono = time.monotonic()
-        needs_refresh = bool(force) or not _photo_item_context_cache
+        has_built = float(_photo_item_context_cache_built_mono or 0.0) > 0.0
+        needs_refresh = bool(force) or not has_built
         if not needs_refresh:
             age_sec = now_mono - float(_photo_item_context_cache_built_mono or 0.0)
             needs_refresh = age_sec >= float(_PHOTO_ITEM_CONTEXT_CACHE_TTL_SEC)
         if not needs_refresh and clean_serials:
             needs_refresh = any(int(sn) not in _photo_item_context_cache for sn in clean_serials)
         if needs_refresh:
+            current_sig, current_write_gen = await asyncio.to_thread(_photo_item_context_csv_state_sync)
+            if (
+                has_built
+                and current_sig is not None
+                and _photo_item_context_cache_sig is not None
+                and current_sig == _photo_item_context_cache_sig
+                and current_write_gen == _photo_item_context_cache_write_gen
+            ):
+                _photo_item_context_cache_built_mono = time.monotonic()
+                return _photo_item_context_cache
             _photo_item_context_cache = await asyncio.to_thread(_build_photo_item_context_cache_sync)
+            _photo_item_context_cache_sig = current_sig
+            _photo_item_context_cache_write_gen = current_write_gen
             _photo_item_context_cache_built_mono = time.monotonic()
     return _photo_item_context_cache
+
+
+async def _lookup_photo_url_for_serial_async(serial: int) -> str:
+    """Resolve a photo's Discord URL by serial in O(1) from the cached item context map."""
+    raw_context_cache = await _get_photo_item_context_cache_async(serials=[int(serial)])
+    entry = raw_context_cache.get(int(serial)) or {}
+    return str(entry.get("url") or "").strip()
 
 
 async def _ensure_labeler_bot_ready() -> Any:
@@ -2256,6 +2287,7 @@ async def _warm_item_context_cache_for_items(
     items: List[Dict[str, Any]],
     *,
     force_raw: bool = False,
+    raw_context_cache: Optional[Dict[int, Dict[str, Any]]] = None,
 ) -> None:
     serials: List[int] = []
     seen_serials: Set[int] = set()
@@ -2271,7 +2303,8 @@ async def _warm_item_context_cache_for_items(
     if not serials:
         return
 
-    raw_context_cache = await _get_photo_item_context_cache_async(force=force_raw, serials=serials)
+    if raw_context_cache is None:
+        raw_context_cache = await _get_photo_item_context_cache_async(force=force_raw, serials=serials)
     author_targets: List[Tuple[int, int]] = []
     channel_targets: List[int] = []
     seen_authors: Set[Tuple[int, int]] = set()
@@ -2354,9 +2387,9 @@ async def _get_resolved_item_context_payload(
     if allow_fetch:
         await _warm_item_context_cache_for_items(
             [{"serial": int(clean_serial)}],
-            force_raw=force_raw,
+            force_raw=False,
+            raw_context_cache=raw_context_cache,
         )
-        raw_context_cache = await _get_photo_item_context_cache_async(serials=[int(clean_serial)])
     return _build_item_context_payload_from_caches(
         int(clean_serial),
         raw_context_cache.get(int(clean_serial)),
@@ -3086,6 +3119,7 @@ def _fallback_refs_for_cat(
     include_uncropped: bool = True,
     prefer_cached: bool = False,
     prefer_serial: Optional[int] = None,
+    local_serials_snapshot: Optional[Set[int]] = None,
 ) -> List[Dict[str, Any]]:
     entries = list(_manual_metadata_ref_cache.get(str(cat_key or ""), []) or [])
     if entries:
@@ -3116,6 +3150,8 @@ def _fallback_refs_for_cat(
             sn = ent.get("serial")
             if sn is None:
                 return False
+            if local_serials_snapshot is not None:
+                return int(sn) in local_serials_snapshot
             return local_photos.has_local_photo(int(sn), force_refresh=False)
 
         for ent in cropped:
@@ -3201,6 +3237,7 @@ def _supplement_candidate_refs_with_fallback(
     ref_keep_limit: int,
     seen_sc: Set[Tuple[int, int]],
     prefer_serial: Optional[int] = None,
+    local_serials_snapshot: Optional[Set[int]] = None,
 ) -> Tuple[List[Dict[str, Any]], int]:
     out = list(selected_refs or [])
     target = max(1, int(ref_target or 1))
@@ -3218,6 +3255,7 @@ def _supplement_candidate_refs_with_fallback(
         include_uncropped=False,
         prefer_cached=True,
         prefer_serial=prefer_serial,
+        local_serials_snapshot=local_serials_snapshot,
     )
     added = 0
     for ref in fallback_refs:
@@ -5918,14 +5956,7 @@ async def post_detect(request: web.Request) -> web.Response:
 
         #If serial provided but not cached and no URL, look up URL by serial
         if serial_i is not None and not image_bytes and not url:
-            rows = await _get_photo_metadata_rows_async(ttl_sec=_queue_rows_ttl_sec())
-            for row in rows[1:]:
-                if len(row) <= COL_SERIAL:
-                    continue
-                row_sn = _parse_serial(row[COL_SERIAL] if len(row) > COL_SERIAL else "")
-                if row_sn == int(serial_i):
-                    url = row[COL_URL] if len(row) > COL_URL else ""
-                    break
+            url = await _lookup_photo_url_for_serial_async(int(serial_i))
 
         if not image_bytes:
             image_bytes = await _fetch_image_bytes_for_labeler(
@@ -6284,14 +6315,7 @@ async def post_refine(request: web.Request) -> web.Response:
             image_bytes = await labeler_cache.get_cached_image_async(int(serial_i))
 
         if serial_i is not None and not image_bytes and not url:
-            rows = await _get_photo_metadata_rows_async(ttl_sec=_queue_rows_ttl_sec())
-            for row in rows[1:]:
-                if len(row) <= COL_SERIAL:
-                    continue
-                row_sn = _parse_serial(row[COL_SERIAL] if len(row) > COL_SERIAL else "")
-                if row_sn == int(serial_i):
-                    url = row[COL_URL] if len(row) > COL_URL else ""
-                    break
+            url = await _lookup_photo_url_for_serial_async(int(serial_i))
 
         if not image_bytes:
             image_bytes = await _fetch_image_bytes_for_labeler(serial_i, url)
@@ -6382,7 +6406,7 @@ async def post_refine(request: web.Request) -> web.Response:
             if acquired:
                 _refine_sem.release()
 
-        iw, ih = _vision_working_image_size(image_bytes)
+        iw, ih = await asyncio.to_thread(_vision_working_image_size, image_bytes)
         yolo_boxes = []
         for (x1, y1, x2, y2) in refined:
             cx = (x1 + x2) / 2 / iw
@@ -6746,6 +6770,7 @@ async def post_identify(request: web.Request) -> web.Response:
                 t_metadata_refs = time.perf_counter()
                 await _ensure_photo_crop_index_cache(force=False)
                 manual_ref_cache_warmed_or_attempted = False
+                local_serials_snapshot = await _local_serials_async(force_refresh=False)
 
                 for crop in [row for row in result.results if isinstance(row, dict)]:
                     for cand in crop.get("candidates", []) or []:
@@ -6838,6 +6863,7 @@ async def post_identify(request: web.Request) -> web.Response:
                             ref_keep_limit=ref_keep_limit,
                             seen_sc=seen_sc,
                             prefer_serial=serial_i,
+                            local_serials_snapshot=local_serials_snapshot,
                         )
                         cand["refs"] = selected_refs
                         if cand["refs"]:

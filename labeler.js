@@ -586,6 +586,7 @@
     let warmSubEl = null;
     let classifyItemLoadOverlayToken = 0;
     let classifyItemLoadOverlayActive = false;
+    let classifyItemLoadOverlayRelaxStartedAt = 0;
     let pendingUndoRestore = null;
     let lastClaimErrorKind = '';
     let lastClaimErrorMessage = '';
@@ -1947,6 +1948,7 @@
 
     function _cancelClassifyItemLoadOverlayWait() {
         classifyItemLoadOverlayActive = false;
+        classifyItemLoadOverlayRelaxStartedAt = 0;
         classifyItemLoadOverlayToken += 1;
     }
 
@@ -1965,22 +1967,49 @@
         return depth.candidatesAtDepth >= depth.targetCount;
     }
 
-    function _isCurrentClassifyItemDisplayReady() {
-        if (labelerMode !== 'classify') return false;
-        if (!currentItem || !currentBoxes.length) return false;
-        if (!imageReadyForCurrentItem || !imageElement || !imageElement.complete) return false;
-        if (!_predictionHasOptionsForCrop(currentPredictions, currentCropIdx)) return false;
-        return _predictionLoadedRefsAtTargetForCrop(currentPredictions, currentCropIdx);
+    function _shouldRelaxClassifyRefWait(hasPreds, imageReady, elapsedMs) {
+        return !!(
+            FLAG_CLASSIFY_READY_RELAX
+            && hasPreds
+            && imageReady
+            && Number(elapsedMs) >= CLASSIFY_REF_DISPLAY_WAIT_MS
+        );
     }
 
-    function startCurrentClassifyItemLoadOverlayWait() {
+    function _isCurrentClassifyItemDisplayReady(elapsedMs) {
+        if (labelerMode !== 'classify') return false;
+        if (!currentItem || !currentBoxes.length) return false;
+        const hasImage = !!(imageReadyForCurrentItem && imageElement && imageElement.complete);
+        if (!hasImage) return false;
+        const hasPreds = _predictionHasOptionsForCrop(currentPredictions, currentCropIdx);
+        if (!hasPreds) return false;
+        if (_predictionLoadedRefsAtTargetForCrop(currentPredictions, currentCropIdx)) return true;
+        const effectiveElapsed = Number.isFinite(Number(elapsedMs))
+            ? Math.max(0, Number(elapsedMs))
+            : (classifyItemLoadOverlayRelaxStartedAt > 0
+                ? Math.max(0, Date.now() - classifyItemLoadOverlayRelaxStartedAt)
+                : 0);
+        return _shouldRelaxClassifyRefWait(hasPreds, hasImage, effectiveElapsed);
+    }
+
+    function startCurrentClassifyItemLoadOverlayWait(waitStartedAt = 0) {
         if (labelerMode !== 'classify' || !currentItem || !currentBoxes.length) return;
         const token = ++classifyItemLoadOverlayToken;
         classifyItemLoadOverlayActive = true;
         const requestSerial = currentSerial;
         const requestKey = getPredCacheKey(currentItem);
         const startedAt = Date.now();
+        const relaxStartedAt = Number.isFinite(Number(waitStartedAt)) && Number(waitStartedAt) > 0
+            ? Number(waitStartedAt)
+            : startedAt;
+        classifyItemLoadOverlayRelaxStartedAt = relaxStartedAt;
         const expire = startedAt + CLASSIFY_ITEM_DISPLAY_READY_TIMEOUT_MS;
+
+        if (_isCurrentClassifyItemDisplayReady(Math.max(0, startedAt - relaxStartedAt))) {
+            classifyItemLoadOverlayActive = false;
+            setWarmOverlay(false);
+            return;
+        }
 
         const id = setInterval(() => {
             if (token !== classifyItemLoadOverlayToken) {
@@ -1991,7 +2020,8 @@
                 clearInterval(id);
                 return;
             }
-            if (_isCurrentClassifyItemDisplayReady()) {
+            const relaxElapsed = Math.max(0, Date.now() - relaxStartedAt);
+            if (_isCurrentClassifyItemDisplayReady(relaxElapsed)) {
                 if (token === classifyItemLoadOverlayToken) {
                     classifyItemLoadOverlayActive = false;
                     setWarmOverlay(false);
@@ -2000,12 +2030,15 @@
                 return;
             }
             if (Date.now() > expire) {
+                if (token === classifyItemLoadOverlayToken) {
+                    classifyItemLoadOverlayActive = false;
+                }
                 clearInterval(id);
                 setWarmOverlay(false);
                 return;
             }
             const elapsed = Math.max(0, Date.now() - startedAt);
-            const hasImage = isClassifyImageReady(currentItem);
+            const hasImage = !!(imageReadyForCurrentItem && imageElement && imageElement.complete);
             const hasPreds = _predictionHasOptionsForCrop(currentPredictions, currentCropIdx);
             const cov = _predictionLoadedRefCoverageForCrop(currentPredictions, currentCropIdx);
 
@@ -2818,7 +2851,7 @@
                     readyReason = 'preds_cached+prefetch_stalled';
                 } else if (refsSufficient && imageReady && predsCached && elapsed >= Math.min(500, Math.floor(waitBudgetMs * 0.04))) {
                     readyReason = 'refs_sufficient+image_ready';
-                } else if (FLAG_CLASSIFY_READY_RELAX && hasPreds && imageReady && elapsed >= CLASSIFY_REF_DISPLAY_WAIT_MS) {
+                } else if (_shouldRelaxClassifyRefWait(hasPreds, imageReady, elapsed)) {
                     // Reference photos enrich the sidebar; they must not block
                     // a loaded crop and its predictions indefinitely.
                     readyReason = 'preds_ready+image_ready+refs_loading';
@@ -3308,7 +3341,7 @@
                 }
 
                 if (labelerMode === 'classify' && currentBoxes.length) {
-                    startCurrentClassifyItemLoadOverlayWait();
+                    startCurrentClassifyItemLoadOverlayWait(readyWaitStartedAt);
                 } else {
                     _cancelClassifyItemLoadOverlayWait();
                 }
@@ -4919,14 +4952,11 @@
                     if (srcs.inlineSrc && srcs.inlineSrc !== srcs.baseSrc) {
                         prefetchRefImageSrc(srcs.inlineSrc, { priority });
                     }
-                    if (srcs.fastSrc) {
-                        prefetchRefImageSrc(srcs.fastSrc, { priority });
-                    } else if (srcs.baseSrc) {
-                        prefetchRefImageSrc(srcs.baseSrc, { priority });
-                    } else if (srcs.fallbackUrlSrc) {
-                        prefetchRefImageSrc(srcs.fallbackUrlSrc, { priority });
+                    const primarySrc = srcs.fastSrc || srcs.baseSrc || srcs.fallbackUrlSrc || srcs.hqSrc;
+                    if (primarySrc) {
+                        prefetchRefImageSrc(primarySrc, { priority });
                     }
-                    if (srcs.hqSrc && srcs.hqSrc !== (srcs.fastSrc || srcs.baseSrc || srcs.fallbackUrlSrc)) {
+                    if (srcs.hqSrc && srcs.hqSrc !== primarySrc) {
                         prefetchRefImageSrc(srcs.hqSrc, { priority: 'normal' });
                     }
                 }
@@ -7031,14 +7061,13 @@
                     : (ref || {});
                 const srcs = _getRefDisplaySources(info);
                 const { baseSrc, inlineSrc, fastSrc, hqSrc, fallbackUrlSrc } = srcs;
+                const primarySrc = fastSrc || baseSrc || fallbackUrlSrc || hqSrc;
 
                 if (inlineSrc && inlineSrc !== baseSrc) {
                     prefetchRefImageSrc(inlineSrc, { priority: 'high' });
                 } else {
-                    if (fastSrc) prefetchRefImageSrc(fastSrc, { priority: 'high' });
-                    if (baseSrc) prefetchRefImageSrc(baseSrc, { priority: 'high' });
-                    if (hqSrc) prefetchRefImageSrc(hqSrc);
-                    if (fallbackUrlSrc) prefetchRefImageSrc(fallbackUrlSrc);
+                    if (primarySrc) prefetchRefImageSrc(primarySrc, { priority: 'high' });
+                    if (hqSrc && hqSrc !== primarySrc) prefetchRefImageSrc(hqSrc, { priority: 'normal' });
                 }
 
                 //A ref with no usable variant at all can never recover, so drop it.

@@ -1747,6 +1747,529 @@ def test_manual_candidates_singleflight() -> None:
     asyncio.run(run())
 
 
+def test_cv_scheduler_priority_and_parallelism() -> None:
+    """Foreground CV calls run in parallel across 2 workers and preempt queued background work."""
+    import io
+    from types import SimpleNamespace
+    from unittest.mock import patch
+    from PIL import Image
+    from tomcat.handlers import labeler
+
+    buf = io.BytesIO()
+    Image.new("RGB", (64, 64), color=(100, 120, 140)).save(buf, format="JPEG")
+    jpeg_bytes = buf.getvalue()
+
+    class FakeRequest:
+        def __init__(self, payload: dict):
+            self._payload = payload
+            self.headers: dict[str, str] = {}
+
+        async def json(self):
+            return dict(self._payload)
+
+    async def fake_cached_image(_serial: int):
+        return jpeg_bytes
+
+    async def run() -> None:
+        # 1. Two simultaneous foreground calls run in parallel across both CV workers.
+        both_started = threading.Event()
+        release_fg = threading.Event()
+        active_lock = threading.Lock()
+        active = {"cur": 0, "max": 0}
+
+        def parallel_fg_work(tag: str) -> str:
+            with active_lock:
+                active["cur"] += 1
+                active["max"] = max(active["max"], active["cur"])
+                if active["cur"] >= 2:
+                    both_started.set()
+            release_fg.wait(2.0)
+            with active_lock:
+                active["cur"] -= 1
+            return tag
+
+        t1 = asyncio.create_task(labeler._run_labeler_cv(parallel_fg_work, "fg1", priority="foreground"))
+        t2 = asyncio.create_task(labeler._run_labeler_cv(parallel_fg_work, "fg2", priority="foreground"))
+        deadline = time.monotonic() + 2.0
+        while not both_started.is_set() and time.monotonic() < deadline:
+            await asyncio.sleep(0.01)
+        snap_both = labeler._labeler_runtime_snapshot()["cv_scheduler"]
+        check("two foreground calls occupy both CV workers in parallel",
+              both_started.is_set() and active["max"] == 2 and snap_both["active_foreground"] == 2,
+              f"max={active['max']} snap={snap_both!r}")
+        release_fg.set()
+        r1, r2 = await asyncio.wait_for(asyncio.gather(t1, t2), timeout=2.0)
+        check("parallel foreground calls both complete", (r1, r2) == ("fg1", "fg2"))
+
+        # 2. Queued foreground waiter wakes before queued background waiter when a slot frees.
+        slot1_started = threading.Event()
+        slot2_started = threading.Event()
+        slot1_release = threading.Event()
+        slot2_release = threading.Event()
+        order: list[str] = []
+
+        def hold_slot(started_ev: threading.Event, release_ev: threading.Event, name: str) -> str:
+            started_ev.set()
+            release_ev.wait(2.0)
+            return name
+
+        def record_run(name: str) -> str:
+            order.append(name)
+            return name
+
+        h1 = asyncio.create_task(labeler._run_labeler_cv(hold_slot, slot1_started, slot1_release, "h1", priority="foreground"))
+        h2 = asyncio.create_task(labeler._run_labeler_cv(hold_slot, slot2_started, slot2_release, "h2", priority="foreground"))
+        deadline = time.monotonic() + 2.0
+        while (not slot1_started.is_set() or not slot2_started.is_set()) and time.monotonic() < deadline:
+            await asyncio.sleep(0.01)
+
+        # Queue background first, then foreground while both slots are full.
+        bg_waiter = asyncio.create_task(
+            labeler._run_labeler_cv(record_run, "bg_queued", priority="background", fast_reject=False)
+        )
+        await asyncio.sleep(0.02)
+        fg_waiter = asyncio.create_task(
+            labeler._run_labeler_cv(record_run, "fg_queued", priority="foreground")
+        )
+        await asyncio.sleep(0.02)
+        snap_queued = labeler._labeler_runtime_snapshot()["cv_scheduler"]
+        check("runtime snapshot reports queued foreground and background waiters",
+              snap_queued["queued_foreground"] == 1 and snap_queued["queued_background"] == 1,
+              f"snap={snap_queued!r}")
+
+        slot1_release.set()
+        await asyncio.wait_for(h1, timeout=2.0)
+        await asyncio.wait_for(fg_waiter, timeout=2.0)
+        check("queued foreground waiter runs ahead of earlier queued background waiter",
+              order == ["fg_queued"], f"order={order!r}")
+
+        slot2_release.set()
+        await asyncio.wait_for(h2, timeout=2.0)
+        await asyncio.wait_for(bg_waiter, timeout=2.0)
+        check("queued background waiter runs after foreground clears",
+              order == ["fg_queued", "bg_queued"], f"order={order!r}")
+
+        # 3. Startup detector warmup uses background tier so a foreground detect runs immediately.
+        warm_started = threading.Event()
+        warm_release = threading.Event()
+        orig_done = labeler._detector_warm_done
+        orig_task = labeler._detector_warm_task
+        labeler._detect_result_cache.clear()
+        try:
+            labeler._detector_warm_done = False
+            labeler._detector_warm_task = None
+
+            def fake_warm():
+                warm_started.set()
+                warm_release.wait(2.0)
+
+            def fake_fast_detect(_img_bytes, include_boxed_image=False):
+                return SimpleNamespace(
+                    boxed_jpeg=b"",
+                    image_size=(64, 64),
+                    results=[{"box": (8.0, 8.0, 48.0, 48.0), "conf": 0.95}],
+                )
+
+            with patch.object(labeler.V, "warm_labeler_detector", side_effect=fake_warm), \
+                    patch.object(labeler.V, "detect", side_effect=fake_fast_detect), \
+                    patch.object(labeler.labeler_cache, "get_cached_image_async", side_effect=fake_cached_image):
+                labeler._kick_detector_warm_task()
+                deadline = time.monotonic() + 2.0
+                while not warm_started.is_set() and time.monotonic() < deadline:
+                    await asyncio.sleep(0.01)
+                snap_warm = labeler._labeler_runtime_snapshot()["cv_scheduler"]
+                check("detector warmup occupies background tier",
+                      warm_started.is_set() and snap_warm["active_background"] == 1,
+                      f"snap={snap_warm!r}")
+
+                fg_resp = await asyncio.wait_for(
+                    labeler.post_detect(FakeRequest({"serial": 2101, "fast": True, "prefetch": False})),
+                    timeout=1.5,
+                )
+                check("foreground post_detect runs immediately while warmup holds background slot",
+                      fg_resp.status == 200, f"status={fg_resp.status}")
+
+                bg_resp = await asyncio.wait_for(
+                    labeler.post_detect(FakeRequest({"serial": 2102, "fast": True, "prefetch": True})),
+                    timeout=1.5,
+                )
+                check("prefetch post_detect fast-rejects with 429 while warmup holds background slot",
+                      bg_resp.status == 429, f"status={bg_resp.status}")
+
+                warm_release.set()
+                if labeler._detector_warm_task is not None:
+                    await asyncio.wait_for(labeler._detector_warm_task, timeout=2.0)
+        finally:
+            warm_release.set()
+            labeler._detector_warm_done = orig_done
+            labeler._detector_warm_task = orig_task
+            labeler._detect_result_cache.clear()
+
+        snap_end = labeler._labeler_runtime_snapshot()["cv_scheduler"]
+        check("CV scheduler returns to zero active and queued slots",
+              snap_end["active_total"] == 0 and snap_end["queued_total"] == 0,
+              f"snap={snap_end!r}")
+
+    asyncio.run(run())
+
+
+def test_cv_prefetch_cap_and_fast_reject() -> None:
+    """At most one prefetch occupies CV at once; excess prefetches get 429 while foreground runs."""
+    import io
+    from types import SimpleNamespace
+    from unittest.mock import patch
+    from PIL import Image
+    from tomcat.handlers import labeler
+
+    buf = io.BytesIO()
+    Image.new("RGB", (64, 64), color=(90, 90, 90)).save(buf, format="JPEG")
+    jpeg_bytes = buf.getvalue()
+
+    class FakeRequest:
+        def __init__(self, payload: dict):
+            self._payload = payload
+            self.headers: dict[str, str] = {}
+
+        async def json(self):
+            return dict(self._payload)
+
+    async def fake_cached_image(_serial: int):
+        return jpeg_bytes
+
+    async def run() -> None:
+        prefetch1_started = threading.Event()
+        prefetch1_release = threading.Event()
+        detect_calls = {"n": 0}
+
+        def fake_detect(_img_bytes, include_boxed_image=False):
+            detect_calls["n"] += 1
+            if detect_calls["n"] == 1:
+                prefetch1_started.set()
+                prefetch1_release.wait(2.0)
+            return SimpleNamespace(
+                boxed_jpeg=b"",
+                image_size=(64, 64),
+                results=[{"box": (6.0, 6.0, 42.0, 42.0), "conf": 0.9}],
+            )
+
+        orig_streak = labeler._identify_prefetch_timeout_streak
+        orig_backoff = labeler._identify_prefetch_backoff_until_mono
+        labeler._detect_result_cache.clear()
+        labeler._refine_result_cache.clear()
+        labeler._identify_result_cache.clear()
+        try:
+            labeler._identify_prefetch_timeout_streak = 0
+            labeler._identify_prefetch_backoff_until_mono = 0.0
+
+            with patch.object(labeler.labeler_cache, "get_cached_image_async", side_effect=fake_cached_image), \
+                    patch.object(labeler.V, "detect", side_effect=fake_detect):
+                prefetch1_task = asyncio.create_task(
+                    labeler.post_detect(FakeRequest({"serial": 2201, "fast": True, "prefetch": True}))
+                )
+                deadline = time.monotonic() + 2.0
+                while not prefetch1_started.is_set() and time.monotonic() < deadline:
+                    await asyncio.sleep(0.01)
+                snap_busy = labeler._labeler_runtime_snapshot()["cv_scheduler"]
+                check("first prefetch acquires the single background slot",
+                      prefetch1_started.is_set() and snap_busy["active_background"] == 1,
+                      f"snap={snap_busy!r}")
+
+                # Simultaneous second prefetch requests across detect, refine, identify all get 429 Busy.
+                prefetch2_resp = await labeler.post_detect(
+                    FakeRequest({"serial": 2202, "fast": True, "prefetch": True})
+                )
+                refine_bg_resp = await labeler.post_refine(
+                    FakeRequest({"serial": 2203, "boxes": ["0.5 0.5 0.4 0.4"], "prefetch": True})
+                )
+                identify_bg_resp = await labeler.post_identify(
+                    FakeRequest({"serial": 2204, "boxes": ["0.5 0.5 0.4 0.4"], "prefetch": True})
+                )
+                check("second concurrent detect prefetch returns 429 Busy",
+                      prefetch2_resp.status == 429, f"status={prefetch2_resp.status}")
+                check("concurrent refine prefetch returns 429 Busy",
+                      refine_bg_resp.status == 429, f"status={refine_bg_resp.status}")
+                check("concurrent identify prefetch returns 429 Busy",
+                      identify_bg_resp.status == 429, f"status={identify_bg_resp.status}")
+                check("fast-rejected identify prefetch does not bump timeout streak",
+                      labeler._identify_prefetch_timeout_streak == 0)
+
+                # Meanwhile a foreground detect runs immediately on the second CV worker.
+                fg_resp = await asyncio.wait_for(
+                    labeler.post_detect(FakeRequest({"serial": 2205, "fast": True, "prefetch": False})),
+                    timeout=1.5,
+                )
+                check("foreground detect completes while background prefetch holds slot 1",
+                      fg_resp.status == 200 and detect_calls["n"] == 2,
+                      f"status={fg_resp.status} calls={detect_calls['n']}")
+
+                prefetch1_release.set()
+                prefetch1_resp = await asyncio.wait_for(prefetch1_task, timeout=2.0)
+                check("first prefetch completes cleanly", prefetch1_resp.status == 200)
+
+            snap_after = labeler._labeler_runtime_snapshot()["cv_scheduler"]
+            check("no scheduler slots or detect_inflight entries leaked after prefetch cap test",
+                  snap_after["active_total"] == 0 and len(labeler._detect_inflight) == 0,
+                  f"snap={snap_after!r} inflight={len(labeler._detect_inflight)}")
+        finally:
+            prefetch1_release.set()
+            labeler._identify_prefetch_timeout_streak = orig_streak
+            labeler._identify_prefetch_backoff_until_mono = orig_backoff
+            labeler._detect_result_cache.clear()
+            labeler._refine_result_cache.clear()
+            labeler._identify_result_cache.clear()
+
+    asyncio.run(run())
+
+
+def test_detect_singleflight_join_and_timeout() -> None:
+    """Foreground post_detect joins an in-flight prefetch for the same key and handles timeout cleanly."""
+    import io
+    import json
+    from types import SimpleNamespace
+    from unittest.mock import patch
+    from PIL import Image
+    from tomcat.handlers import labeler
+
+    buf = io.BytesIO()
+    Image.new("RGB", (64, 64), color=(70, 80, 90)).save(buf, format="JPEG")
+    jpeg_bytes = buf.getvalue()
+
+    class FakeRequest:
+        def __init__(self, payload: dict):
+            self._payload = payload
+            self.headers: dict[str, str] = {}
+
+        async def json(self):
+            return dict(self._payload)
+
+    async def fake_cached_image(_serial: int):
+        return jpeg_bytes
+
+    async def run() -> None:
+        # 1. Foreground joins in-flight prefetch and triggers only one YOLO+SAM invocation.
+        started = threading.Event()
+        release = threading.Event()
+        calls = {"n": 0}
+
+        def fake_detect_and_refine(_img_bytes, **kwargs):
+            calls["n"] += 1
+            on_detect_done = kwargs.get("on_detect_done")
+            started.set()
+            release.wait(2.0)
+            if callable(on_detect_done):
+                on_detect_done()
+            return SimpleNamespace(
+                boxed_jpeg=b"",
+                image_size=(64, 64),
+                results=[{"box": (8.0, 8.0, 40.0, 40.0), "conf": 0.92}],
+                refine=SimpleNamespace(
+                    boxes=[(10.0, 10.0, 38.0, 38.0)],
+                    polygons=[[]],
+                    mask_tiles=[{}],
+                    summary={"passes": 1, "boxes": 1, "accepted_boxes": 1},
+                ),
+                detect_ms=12.0,
+                sam_ms=8.0,
+            )
+
+        labeler._detect_result_cache.clear()
+        try:
+            with patch.object(labeler.labeler_cache, "get_cached_image_async", side_effect=fake_cached_image), \
+                    patch.object(labeler.V, "detect_and_refine_with_diagnostics", side_effect=fake_detect_and_refine):
+                prefetch_task = asyncio.create_task(
+                    labeler.post_detect(FakeRequest({"serial": 3001, "fast": False, "prefetch": True}))
+                )
+                deadline = time.monotonic() + 2.0
+                while not started.is_set() and time.monotonic() < deadline:
+                    await asyncio.sleep(0.01)
+                snap_mid = labeler._labeler_runtime_snapshot()
+                check("runtime snapshot reports active detect_singleflight entry",
+                      snap_mid["inflight"]["detect_singleflight"] == 1,
+                      f"inflight={snap_mid['inflight']!r}")
+
+                fg_task = asyncio.create_task(
+                    labeler.post_detect(FakeRequest({"serial": 3001, "fast": False, "prefetch": False}))
+                )
+                await asyncio.sleep(0.03)
+                release.set()
+                prefetch_resp, fg_resp = await asyncio.wait_for(
+                    asyncio.gather(prefetch_task, fg_task),
+                    timeout=2.0,
+                )
+                prefetch_body = json.loads(prefetch_resp.text)
+                fg_body = json.loads(fg_resp.text)
+                check("both prefetch and joined foreground detect return 200",
+                      prefetch_resp.status == 200 and fg_resp.status == 200,
+                      f"statuses={(prefetch_resp.status, fg_resp.status)}")
+                check("singleflight triggers only one Modal detect+SAM invocation",
+                      calls["n"] == 1, f"calls={calls['n']}")
+                check("joined foreground response shares boxes and marks singleflight_join",
+                      fg_body.get("boxes_yolo") == prefetch_body.get("boxes_yolo")
+                      and bool((fg_body.get("detect_diag") or {}).get("singleflight_join")),
+                      f"fg_diag={fg_body.get('detect_diag')!r}")
+                check("detect_singleflight map clears after completion",
+                      len(labeler._detect_inflight) == 0)
+
+            # 2. Joiner timeout returns 504 safely without leaking _detect_inflight or scheduler slots.
+            started2 = threading.Event()
+            release2 = threading.Event()
+
+            def slow_fast_detect(_img_bytes, include_boxed_image=False):
+                started2.set()
+                release2.wait(2.0)
+                return SimpleNamespace(
+                    boxed_jpeg=b"",
+                    image_size=(64, 64),
+                    results=[{"box": (8.0, 8.0, 40.0, 40.0), "conf": 0.9}],
+                )
+
+            with patch.object(labeler.labeler_cache, "get_cached_image_async", side_effect=fake_cached_image), \
+                    patch.object(labeler.V, "detect", side_effect=slow_fast_detect), \
+                    patch.object(labeler, "_DETECT_TIMEOUT_SEC", 0.08), \
+                    patch.object(labeler, "_DETECT_PREFETCH_TIMEOUT_SEC", 0.4):
+                owner_task = asyncio.create_task(
+                    labeler.post_detect(FakeRequest({"serial": 3002, "fast": True, "prefetch": True}))
+                )
+                deadline = time.monotonic() + 2.0
+                while not started2.is_set() and time.monotonic() < deadline:
+                    await asyncio.sleep(0.01)
+
+                # Patch prefetch timeout low just for the joiner wait_timeout calculation.
+                with patch.object(labeler, "_DETECT_PREFETCH_TIMEOUT_SEC", 0.08):
+                    joiner_resp = await asyncio.wait_for(
+                        labeler.post_detect(FakeRequest({"serial": 3002, "fast": True, "prefetch": False})),
+                        timeout=1.0,
+                    )
+                check("foreground singleflight joiner returns 504 on timeout",
+                      joiner_resp.status == 504, f"status={joiner_resp.status}")
+
+                release2.set()
+                owner_resp = await asyncio.wait_for(owner_task, timeout=2.0)
+                check("owner finishes cleanly after joiner timeout", owner_resp.status == 200)
+                check("detect_inflight and scheduler slots are clean after joiner timeout",
+                      len(labeler._detect_inflight) == 0
+                      and labeler._labeler_runtime_snapshot()["cv_scheduler"]["active_total"] == 0)
+        finally:
+            release.set()
+            release2.set()
+            labeler._detect_result_cache.clear()
+
+    asyncio.run(run())
+
+
+def test_detect_releases_slots_and_singleflight_on_failure_and_cancel() -> None:
+    """Timeout, inline SAM failure, and cancellation in post_detect leak zero slots or inflight entries."""
+    import io
+    from unittest.mock import patch
+    from PIL import Image
+    from tomcat.handlers import labeler
+
+    buf = io.BytesIO()
+    Image.new("RGB", (64, 64), color=(110, 110, 110)).save(buf, format="JPEG")
+    jpeg_bytes = buf.getvalue()
+
+    class FakeRequest:
+        def __init__(self, payload: dict):
+            self._payload = payload
+            self.headers: dict[str, str] = {}
+
+        async def json(self):
+            return dict(self._payload)
+
+    async def fake_cached_image(_serial: int):
+        return jpeg_bytes
+
+    async def run() -> None:
+        labeler._detect_result_cache.clear()
+        release_timeout = threading.Event()
+        cancel_started = threading.Event()
+        release_cancel = threading.Event()
+        try:
+            # 1. Detect timeout in non-fast path with real _run_labeler_cv / scheduler.
+            def hanging_detect(_img_bytes, **kwargs):
+                cancel_ev = kwargs.get("cancel_event")
+                deadline = time.monotonic() + 2.0
+                while time.monotonic() < deadline:
+                    if release_timeout.is_set() or (cancel_ev is not None and cancel_ev.is_set()):
+                        break
+                    time.sleep(0.01)
+                raise TimeoutError("synthetic detect timeout")
+
+            sem_before = labeler._detect_sem._value
+            with patch.object(labeler.labeler_cache, "get_cached_image_async", side_effect=fake_cached_image), \
+                    patch.object(labeler.V, "detect_and_refine_with_diagnostics", side_effect=hanging_detect), \
+                    patch.object(labeler, "_DETECT_TIMEOUT_SEC", 0.08):
+                resp = await labeler.post_detect(FakeRequest({"serial": 4001, "fast": False}))
+            release_timeout.set()
+            snap1 = labeler._labeler_runtime_snapshot()["cv_scheduler"]
+            check("post_detect timeout clears inflight, semaphore, and scheduler slot",
+                  resp.status == 504
+                  and labeler._detect_sem._value == sem_before
+                  and len(labeler._detect_inflight) == 0
+                  and snap1["active_total"] == 0,
+                  f"status={resp.status} sem={labeler._detect_sem._value}/{sem_before} "
+                  f"inflight={len(labeler._detect_inflight)} snap={snap1!r}")
+
+            # 2. Inline SAM failure in non-fast path with real _run_labeler_cv / scheduler.
+            def sam_error_detect(_img_bytes, **kwargs):
+                raise labeler.V.InlineSamRefineError(RuntimeError("sam failed"), timed_out=False)
+
+            sem_before = labeler._detect_sem._value
+            with patch.object(labeler.labeler_cache, "get_cached_image_async", side_effect=fake_cached_image), \
+                    patch.object(labeler.V, "detect_and_refine_with_diagnostics", side_effect=sam_error_detect):
+                resp = await labeler.post_detect(FakeRequest({"serial": 4002, "fast": False}))
+            snap2 = labeler._labeler_runtime_snapshot()["cv_scheduler"]
+            check("post_detect inline SAM failure clears inflight, semaphore, and scheduler slot",
+                  resp.status == 503
+                  and labeler._detect_sem._value == sem_before
+                  and len(labeler._detect_inflight) == 0
+                  and snap2["active_total"] == 0,
+                  f"status={resp.status} sem={labeler._detect_sem._value}/{sem_before} "
+                  f"inflight={len(labeler._detect_inflight)} snap={snap2!r}")
+
+            # 3. Task cancellation in non-fast path with real _run_labeler_cv / scheduler.
+            def cancellable_detect(_img_bytes, **kwargs):
+                cancel_ev = kwargs.get("cancel_event")
+                cancel_started.set()
+                deadline = time.monotonic() + 2.0
+                while time.monotonic() < deadline:
+                    if release_cancel.is_set() or (cancel_ev is not None and cancel_ev.is_set()):
+                        break
+                    time.sleep(0.01)
+                raise TimeoutError("cancelled")
+
+            sem_before = labeler._detect_sem._value
+            with patch.object(labeler.labeler_cache, "get_cached_image_async", side_effect=fake_cached_image), \
+                    patch.object(labeler.V, "detect_and_refine_with_diagnostics", side_effect=cancellable_detect):
+                task = asyncio.create_task(
+                    labeler.post_detect(FakeRequest({"serial": 4003, "fast": False}))
+                )
+                deadline = time.monotonic() + 2.0
+                while not cancel_started.is_set() and time.monotonic() < deadline:
+                    await asyncio.sleep(0.01)
+                task.cancel()
+                cancelled = False
+                try:
+                    await task
+                except asyncio.CancelledError:
+                    cancelled = True
+            release_cancel.set()
+            snap3 = labeler._labeler_runtime_snapshot()["cv_scheduler"]
+            check("post_detect cancellation clears inflight, semaphore, and scheduler slot",
+                  cancelled
+                  and labeler._detect_sem._value == sem_before
+                  and len(labeler._detect_inflight) == 0
+                  and snap3["active_total"] == 0,
+                  f"cancelled={cancelled} sem={labeler._detect_sem._value}/{sem_before} "
+                  f"inflight={len(labeler._detect_inflight)} snap={snap3!r}")
+        finally:
+            release_timeout.set()
+            release_cancel.set()
+            labeler._detect_result_cache.clear()
+
+    asyncio.run(run())
+
+
 def main() -> int:
     print("labeler hot paths")
     print("=" * 70)
@@ -1760,6 +2283,14 @@ def main() -> int:
     test_labeler_cv_endpoints_return_504_and_release_semaphores()
     print("labeler CV keep-warm notification")
     test_labeler_cv_notifies_modal_activity_safely()
+    print("CV scheduler priority and parallelism")
+    test_cv_scheduler_priority_and_parallelism()
+    print("CV prefetch cap and fast-reject")
+    test_cv_prefetch_cap_and_fast_reject()
+    print("detect singleflight join and timeout")
+    test_detect_singleflight_join_and_timeout()
+    print("detect leak checks on failure and cancellation")
+    test_detect_releases_slots_and_singleflight_on_failure_and_cancel()
     print("labeler image decode copy guards")
     test_labeler_open_rgb_image_skips_noop_copies_and_closes_intermediates()
     print("labeler budgeted PIL cleanup")

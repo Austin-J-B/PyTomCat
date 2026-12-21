@@ -47,6 +47,7 @@ _LABELER_ALLOWED_ORIGINS = {
     for origin in os.getenv("UI_ALLOWED_ORIGINS", "http://localhost:8080").split(",")
     if origin.strip()
 }
+_LABELER_CORS_MAX_AGE_SECONDS = max(0, int(os.getenv("UI_CORS_MAX_AGE_SECONDS", "7200") or "7200"))
 _SAVE_BATCH_MAX = max(1, int(os.getenv("LABELER_SAVE_BATCH_MAX", "500") or "500"))
 
 #Column indices in local photo metadata rows (0-indexed)
@@ -3813,6 +3814,7 @@ def _with_cors(resp: web.Response, request: web.Request) -> web.Response:
     resp.headers["Vary"] = "Origin"
     if allow_origin:
         resp.headers["Access-Control-Allow-Origin"] = allow_origin
+        resp.headers["Access-Control-Max-Age"] = str(_LABELER_CORS_MAX_AGE_SECONDS)
     if allow_origin and allow_origin != "*":
         resp.headers["Access-Control-Allow-Credentials"] = "true"
     return resp

@@ -48,6 +48,7 @@ _ALLOWED_ORIGINS = {
     for origin in os.getenv("UI_ALLOWED_ORIGINS", "http://localhost:8080").split(",")
     if origin.strip()
 }
+CORS_MAX_AGE_SECONDS = max(0, int(os.getenv("UI_CORS_MAX_AGE_SECONDS", "7200") or "7200"))
 
 _OAUTH_REDIRECT_URIS = {
     uri.strip()
@@ -115,6 +116,15 @@ def _week_start_iso(dt: datetime | None = None) -> str:
 #Rate limiting constants for the web API
 RATE_LIMIT_MAX_REQUESTS = 200
 RATE_LIMIT_WINDOW_SECONDS = 60
+API_AUTH_RATE_LIMIT_MAX_REQUESTS = max(
+    1, int(os.getenv("API_AUTH_RATE_LIMIT_MAX_REQUESTS", "300") or "300")
+)
+PREFLIGHT_RATE_LIMIT_MAX_REQUESTS = max(
+    1, int(os.getenv("PREFLIGHT_RATE_LIMIT_MAX_REQUESTS", "600") or "600")
+)
+STATIC_RATE_LIMIT_MAX_REQUESTS = max(
+    1, int(os.getenv("STATIC_RATE_LIMIT_MAX_REQUESTS", "1200") or "1200")
+)
 LABELER_RATE_LIMIT_MAX_REQUESTS = int(os.getenv("LABELER_RATE_LIMIT_MAX_REQUESTS", "700") or "700")
 LABELER_IMAGE_RATE_LIMIT_MAX_REQUESTS = int(os.getenv("LABELER_IMAGE_RATE_LIMIT_MAX_REQUESTS", "1800") or "1800")
 LABELER_CLAIM_RATE_LIMIT_MAX_REQUESTS = int(os.getenv("LABELER_CLAIM_RATE_LIMIT_MAX_REQUESTS", "2600") or "2600")
@@ -1710,8 +1720,8 @@ def _cors_headers(request: web.Request) -> Dict[str, str]:
     _debug(f"CORS origin={origin!r} allow_origin={allow_origin!r}")
     if allow_origin:
         headers["Access-Control-Allow-Origin"] = allow_origin
-    if allow_origin:
         headers["Access-Control-Allow-Credentials"] = "true"
+        headers["Access-Control-Max-Age"] = str(CORS_MAX_AGE_SECONDS)
     return headers
 
 
@@ -2070,6 +2080,25 @@ async def rate_limit_middleware(request: web.Request, handler):
             max_requests = LABELER_RATE_LIMIT_MAX_REQUESTS
         if LABELER_RATE_LIMIT_SPLIT:
             client_id = f"{client_id}:{bucket_suffix}"
+    elif request.method == "OPTIONS":
+        client_id = f"preflight:{client_id}"
+        max_requests = PREFLIGHT_RATE_LIMIT_MAX_REQUESTS
+    elif not request.path.startswith("/api/") and request.method in {"GET", "HEAD"}:
+        client_id = f"static:{client_id}"
+        max_requests = STATIC_RATE_LIMIT_MAX_REQUESTS
+    elif request.path.startswith("/api/"):
+        signed = _get_session_from_request(request)
+        request["tc_verified_session"] = signed
+        signed_id = str((signed or {}).get("user_id") or "").strip()
+        if signed_id:
+            client_id = f"api:user:{signed_id}"
+            max_requests = API_AUTH_RATE_LIMIT_MAX_REQUESTS
+        else:
+            client_id = f"api:unauth:{client_id}"
+            max_requests = RATE_LIMIT_MAX_REQUESTS
+    else:
+        client_id = f"api:unauth:{client_id}"
+        max_requests = RATE_LIMIT_MAX_REQUESTS
     now = time.time()
     bucket = _rate_limit_counters.setdefault(client_id, deque())
     while bucket and now - bucket[0] > RATE_LIMIT_WINDOW_SECONDS:

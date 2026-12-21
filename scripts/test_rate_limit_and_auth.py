@@ -539,6 +539,237 @@ def test_leave_activity_resolves_member_once() -> None:
         tomcat_main._get_session_from_request = orig_get_session
 
 
+def test_cors_access_control_max_age() -> None:
+    print("\n[6] CORS helpers emit Access-Control-Max-Age on allowed origins and OPTIONS preflights")
+    orig_main_origins = set(tomcat_main._ALLOWED_ORIGINS)
+    orig_labeler_origins = set(labeler._LABELER_ALLOWED_ORIGINS)
+    allowed_origin = "https://12345.discordsays.com"
+    disallowed_origin = "https://evil.example"
+
+    try:
+        tomcat_main._ALLOWED_ORIGINS.clear()
+        tomcat_main._ALLOWED_ORIGINS.add(allowed_origin)
+        labeler._LABELER_ALLOWED_ORIGINS.clear()
+        labeler._LABELER_ALLOWED_ORIGINS.add(allowed_origin)
+
+        check("main default CORS max-age is 7200", 7200, tomcat_main.CORS_MAX_AGE_SECONDS)
+        check("labeler default CORS max-age is 7200", 7200, labeler._LABELER_CORS_MAX_AGE_SECONDS)
+
+        # Main _cors_headers and _with_cors on allowed cross-origin GET and OPTIONS.
+        req_get = _make_json_request("GET", "/api/schedule", "", headers={"Origin": allowed_origin})
+        hdrs_get = tomcat_main._cors_headers(req_get)
+        check("main _cors_headers sets Access-Control-Allow-Origin", allowed_origin, hdrs_get.get("Access-Control-Allow-Origin"))
+        check("main _cors_headers sets Access-Control-Max-Age on GET", "7200", hdrs_get.get("Access-Control-Max-Age"))
+
+        req_opt = _make_json_request("OPTIONS", "/api/schedule", "", headers={"Origin": allowed_origin})
+        resp_opt = tomcat_main._with_cors(web.Response(status=204), req_opt)
+        check("main _with_cors sets Access-Control-Max-Age on OPTIONS", "7200", resp_opt.headers.get("Access-Control-Max-Age"))
+
+        # Main _cors_headers omits Access-Control-Max-Age for disallowed or missing origin.
+        req_bad = _make_json_request("OPTIONS", "/api/schedule", "", headers={"Origin": disallowed_origin})
+        hdrs_bad = tomcat_main._cors_headers(req_bad)
+        check("main _cors_headers omits Access-Control-Max-Age for disallowed origin", None, hdrs_bad.get("Access-Control-Max-Age"))
+
+        req_none = _make_json_request("GET", "/api/schedule", "")
+        hdrs_none = tomcat_main._cors_headers(req_none)
+        check("main _cors_headers omits Access-Control-Max-Age without Origin", None, hdrs_none.get("Access-Control-Max-Age"))
+
+        # Labeler _with_cors and options_handler on allowed origin.
+        req_lbl_get = _make_json_request("GET", "/api/labeler/queue/detect", "", headers={"Origin": allowed_origin})
+        resp_lbl_get = labeler._with_cors(web.Response(status=200), req_lbl_get)
+        check("labeler _with_cors sets Access-Control-Max-Age on GET", "7200", resp_lbl_get.headers.get("Access-Control-Max-Age"))
+
+        req_lbl_opt = _make_json_request("OPTIONS", "/api/labeler/save", "", headers={"Origin": allowed_origin})
+        resp_lbl_opt = asyncio.run(labeler.options_handler(req_lbl_opt))
+        check("labeler options_handler returns 204", 204, resp_lbl_opt.status)
+        check("labeler options_handler sets Access-Control-Max-Age", "7200", resp_lbl_opt.headers.get("Access-Control-Max-Age"))
+
+        # Labeler _with_cors omits Access-Control-Max-Age for disallowed or missing origin.
+        req_lbl_bad = _make_json_request("OPTIONS", "/api/labeler/save", "", headers={"Origin": disallowed_origin})
+        resp_lbl_bad = asyncio.run(labeler.options_handler(req_lbl_bad))
+        check("labeler _with_cors omits Access-Control-Max-Age for disallowed origin", None, resp_lbl_bad.headers.get("Access-Control-Max-Age"))
+
+        req_lbl_none = _make_json_request("GET", "/api/labeler/queue/detect", "")
+        resp_lbl_none = labeler._with_cors(web.Response(status=200), req_lbl_none)
+        check("labeler _with_cors omits Access-Control-Max-Age without Origin", None, resp_lbl_none.headers.get("Access-Control-Max-Age"))
+    finally:
+        tomcat_main._ALLOWED_ORIGINS.clear()
+        tomcat_main._ALLOWED_ORIGINS.update(orig_main_origins)
+        labeler._LABELER_ALLOWED_ORIGINS.clear()
+        labeler._LABELER_ALLOWED_ORIGINS.update(orig_labeler_origins)
+
+
+def test_authenticated_non_labeler_api_per_user_buckets_and_session_cache() -> None:
+    print("\n[7] authenticated non-labeler API uses per-user api:user:<id> buckets and caches tc_verified_session")
+    orig_get_session = tomcat_main._get_session_from_request
+    orig_resolve_member = tomcat_main._resolve_member
+    orig_auth_max = tomcat_main.API_AUTH_RATE_LIMIT_MAX_REQUESTS
+    orig_counters = dict(tomcat_main._rate_limit_counters)
+
+    shared_ip = "198.51.100.55"
+    verify_calls = {"n": 0}
+
+    def fake_session_from_request(req):
+        verify_calls["n"] += 1
+        uid = req.headers.get("X-Test-User")
+        if not uid:
+            return None
+        return {"user_id": uid, "username": f"user_{uid}", "csrf": f"csrf_{uid}"}
+
+    fake_guild = SimpleNamespace(id=123)
+    fake_member = SimpleNamespace(id=1001, name="user_1001", global_name="User 1001", roles=[])
+
+    async def fake_resolve_member(_user_id: int):
+        return fake_guild, fake_member
+
+    async def ok_handler(_req):
+        return web.Response(status=200, text="ok")
+
+    try:
+        tomcat_main._get_session_from_request = fake_session_from_request
+        tomcat_main._resolve_member = fake_resolve_member
+        tomcat_main.API_AUTH_RATE_LIMIT_MAX_REQUESTS = 3
+        tomcat_main._rate_limit_counters.clear()
+
+        async def run() -> None:
+            # User A hits their own per-user limit on the shared campus IP.
+            user_a_statuses = []
+            last_req_a = None
+            for _ in range(4):
+                req = _make_json_request(
+                    "GET",
+                    "/api/schedule",
+                    "",
+                    headers={"X-Test-User": "1001"},
+                    remote=shared_ip,
+                )
+                last_req_a = req
+                resp = await tomcat_main.rate_limit_middleware(req, ok_handler)
+                user_a_statuses.append(resp.status)
+            check("user A throttled at per-user API limit", [200, 200, 200, 429], user_a_statuses)
+            check("user A bucket keyed as api:user:1001", True, "api:user:1001" in tomcat_main._rate_limit_counters)
+
+            # User B on the exact same campus IP is completely unaffected by user A's 429.
+            user_b_statuses = []
+            for _ in range(3):
+                req = _make_json_request(
+                    "GET",
+                    "/api/subs/open",
+                    "",
+                    headers={"X-Test-User": "1002"},
+                    remote=shared_ip,
+                )
+                resp = await tomcat_main.rate_limit_middleware(req, ok_handler)
+                user_b_statuses.append(resp.status)
+            check("user B on same IP is unaffected by user A", [200, 200, 200], user_b_statuses)
+            check("user B bucket keyed as api:user:1002", True, "api:user:1002" in tomcat_main._rate_limit_counters)
+            check("authenticated API calls do not touch unauth IP bucket", False, f"api:unauth:{shared_ip}" in tomcat_main._rate_limit_counters)
+
+            # Middleware cached tc_verified_session so _get_live_session reuses it without re-verifying.
+            check("tc_verified_session cached on request", "1001", (last_req_a.get("tc_verified_session") or {}).get("user_id"))
+            calls_before = verify_calls["n"]
+            live_session, err = await tomcat_main._get_live_session(last_req_a)
+            check("_get_live_session succeeded using cached session", None, err)
+            check("_get_live_session returned expected user", "1001", (live_session or {}).get("user_id"))
+            check("_get_live_session did not call _get_session_from_request again", calls_before, verify_calls["n"])
+
+        asyncio.run(run())
+    finally:
+        tomcat_main._get_session_from_request = orig_get_session
+        tomcat_main._resolve_member = orig_resolve_member
+        tomcat_main.API_AUTH_RATE_LIMIT_MAX_REQUESTS = orig_auth_max
+        tomcat_main._rate_limit_counters.clear()
+        tomcat_main._rate_limit_counters.update(orig_counters)
+
+
+def test_isolated_preflight_static_and_unauth_api_buckets() -> None:
+    print("\n[8] OPTIONS preflights, static assets, and unauthenticated API calls use isolated buckets")
+    orig_get_session = tomcat_main._get_session_from_request
+    orig_max = tomcat_main.RATE_LIMIT_MAX_REQUESTS
+    orig_auth_max = tomcat_main.API_AUTH_RATE_LIMIT_MAX_REQUESTS
+    orig_preflight_max = tomcat_main.PREFLIGHT_RATE_LIMIT_MAX_REQUESTS
+    orig_static_max = tomcat_main.STATIC_RATE_LIMIT_MAX_REQUESTS
+    orig_counters = dict(tomcat_main._rate_limit_counters)
+
+    shared_ip = "198.51.100.66"
+
+    async def ok_handler(_req):
+        return web.Response(status=200, text="ok")
+
+    def fake_session_from_request(req):
+        uid = req.headers.get("X-Test-User")
+        return {"user_id": uid} if uid else None
+
+    try:
+        check("default unauthenticated API limit remains 200", 200, tomcat_main.RATE_LIMIT_MAX_REQUESTS)
+        tomcat_main._get_session_from_request = fake_session_from_request
+        tomcat_main.RATE_LIMIT_MAX_REQUESTS = 2
+        tomcat_main.API_AUTH_RATE_LIMIT_MAX_REQUESTS = 2
+        tomcat_main.PREFLIGHT_RATE_LIMIT_MAX_REQUESTS = 3
+        tomcat_main.STATIC_RATE_LIMIT_MAX_REQUESTS = 4
+        tomcat_main._rate_limit_counters.clear()
+
+        async def run() -> None:
+            # 8a. Burst OPTIONS preflights (both general and labeler routes) -> isolated preflight bucket.
+            preflight_statuses = []
+            for path in ["/api/schedule", "/api/labeler/save", "/api/subs/claim", "/api/schedule"]:
+                req = _make_json_request("OPTIONS", path, "", remote=shared_ip)
+                resp = await tomcat_main.rate_limit_middleware(req, ok_handler)
+                preflight_statuses.append(resp.status)
+            check("OPTIONS preflights bounded by dedicated preflight bucket", [200, 200, 200, 429], preflight_statuses)
+            check("preflight bucket populated", True, f"preflight:{shared_ip}" in tomcat_main._rate_limit_counters)
+            check("preflights do not touch unauth API bucket", False, f"api:unauth:{shared_ip}" in tomcat_main._rate_limit_counters)
+
+            # 8b. Burst static GET/HEAD requests -> isolated static bucket.
+            static_statuses = []
+            for method, path in [
+                ("GET", "/"),
+                ("GET", "/app.js"),
+                ("HEAD", "/labeler.js"),
+                ("GET", "/app.css"),
+                ("GET", "/app-auth.js"),
+            ]:
+                req = _make_json_request(method, path, "", remote=shared_ip)
+                resp = await tomcat_main.rate_limit_middleware(req, ok_handler)
+                static_statuses.append(resp.status)
+            check("static GET/HEAD bounded by dedicated static bucket", [200, 200, 200, 200, 429], static_statuses)
+            check("static bucket populated", True, f"static:{shared_ip}" in tomcat_main._rate_limit_counters)
+            check("static assets do not touch unauth API bucket", False, f"api:unauth:{shared_ip}" in tomcat_main._rate_limit_counters)
+
+            # 8c. Unauthenticated API flood still gets its full quota and transitions to 429 after limit.
+            unauth_statuses = []
+            for _ in range(3):
+                req = _make_json_request("GET", "/api/schedule", "", remote=shared_ip)
+                resp = await tomcat_main.rate_limit_middleware(req, ok_handler)
+                unauth_statuses.append(resp.status)
+            check("unauthenticated API flood transitions to 429 after RATE_LIMIT_MAX_REQUESTS", [200, 200, 429], unauth_statuses)
+            check("unauth API bucket populated", True, f"api:unauth:{shared_ip}" in tomcat_main._rate_limit_counters)
+
+            # 8d. Authenticated user on the same saturated IP still gets their own full API quota.
+            auth_statuses = []
+            for _ in range(2):
+                req = _make_json_request(
+                    "GET",
+                    "/api/schedule",
+                    "",
+                    headers={"X-Test-User": "2002"},
+                    remote=shared_ip,
+                )
+                resp = await tomcat_main.rate_limit_middleware(req, ok_handler)
+                auth_statuses.append(resp.status)
+            check("authenticated user survives saturated IP preflight/static/unauth buckets", [200, 200], auth_statuses)
+
+        asyncio.run(run())
+    finally:
+        tomcat_main._get_session_from_request = orig_get_session
+        tomcat_main.RATE_LIMIT_MAX_REQUESTS = orig_max
+        tomcat_main.API_AUTH_RATE_LIMIT_MAX_REQUESTS = orig_auth_max
+        tomcat_main.PREFLIGHT_RATE_LIMIT_MAX_REQUESTS = orig_preflight_max
+        tomcat_main.STATIC_RATE_LIMIT_MAX_REQUESTS = orig_static_max
+        tomcat_main._rate_limit_counters.clear()
+        tomcat_main._rate_limit_counters.update(orig_counters)
+
+
 def main() -> int:
     print("=" * 70)
     print("rate-limit middleware and auth lookup regression tests")
@@ -548,6 +779,9 @@ def main() -> int:
     test_resolve_member_fail_fast_and_transient_retry()
     test_labeler_single_json_decode_and_error_preservation()
     test_leave_activity_resolves_member_once()
+    test_cors_access_control_max_age()
+    test_authenticated_non_labeler_api_per_user_buckets_and_session_cache()
+    test_isolated_preflight_static_and_unauth_api_buckets()
 
     print("\n" + "=" * 70)
     if FAILURES:

@@ -756,6 +756,962 @@ def test_labeler_cv_endpoints_return_504_and_release_semaphores() -> None:
     asyncio.run(run())
 
 
+def _is_pil_closed(img) -> bool:
+    im = getattr(img, "_im", None)
+    if im is None:
+        return True
+    return isinstance(getattr(im, "ex", None), Exception)
+
+
+def test_labeler_open_rgb_image_skips_noop_copies_and_closes_intermediates() -> None:
+    """_open_rgb_image skips no-op transpose/convert and closes superseded intermediates."""
+    import io
+    from unittest.mock import patch
+    from PIL import Image, ImageOps
+    from tomcat.handlers import labeler
+
+    def encode_img(img: Image.Image, fmt: str = "JPEG", **kw) -> bytes:
+        buf = io.BytesIO()
+        img.save(buf, format=fmt, **kw)
+        img.close()
+        return buf.getvalue()
+
+    upright_bytes = encode_img(Image.new("RGB", (40, 20), color=(10, 20, 30)), "JPEG", quality=90)
+    exif_1 = Image.Exif()
+    exif_1[labeler._EXIF_ORIENTATION_TAG] = 1
+    orient1_bytes = encode_img(Image.new("RGB", (40, 20), color=(10, 20, 30)), "JPEG", quality=90, exif=exif_1)
+    exif_6 = Image.Exif()
+    exif_6[labeler._EXIF_ORIENTATION_TAG] = 6
+    orient6_bytes = encode_img(Image.new("RGB", (40, 20), color=(10, 20, 30)), "JPEG", quality=90, exif=exif_6)
+    rgba_bytes = encode_img(Image.new("RGBA", (30, 18), color=(10, 20, 30, 255)), "PNG")
+
+    transpose_calls = 0
+    convert_calls = 0
+    opened_imgs: list[Image.Image] = []
+    real_open = Image.open
+    real_transpose = ImageOps.exif_transpose
+    real_convert = Image.Image.convert
+
+    def spy_open(*args, **kwargs):
+        im = real_open(*args, **kwargs)
+        opened_imgs.append(im)
+        return im
+
+    def spy_transpose(im, *args, **kwargs):
+        nonlocal transpose_calls
+        transpose_calls += 1
+        return real_transpose(im, *args, **kwargs)
+
+    def spy_convert(self, *args, **kwargs):
+        nonlocal convert_calls
+        convert_calls += 1
+        return real_convert(self, *args, **kwargs)
+
+    with patch.object(labeler.Image, "open", side_effect=spy_open), \
+            patch.object(labeler.ImageOps, "exif_transpose", side_effect=spy_transpose), \
+            patch.object(Image.Image, "convert", autospec=True, side_effect=spy_convert):
+        img = labeler._open_rgb_image(io.BytesIO(upright_bytes))
+        try:
+            check("upright RGB skips exif_transpose", transpose_calls == 0, f"calls={transpose_calls}")
+            check("upright RGB skips convert('RGB')", convert_calls == 0, f"calls={convert_calls}")
+            check("upright RGB loads pixels", not _is_pil_closed(img) and img.im is not None)
+        finally:
+            img.close()
+
+        img = labeler._open_rgb_image(io.BytesIO(orient1_bytes))
+        try:
+            check("orientation=1 skips exif_transpose", transpose_calls == 0, f"calls={transpose_calls}")
+            check("orientation=1 skips convert('RGB')", convert_calls == 0, f"calls={convert_calls}")
+        finally:
+            img.close()
+
+        opened_imgs.clear()
+        img = labeler._open_rgb_image(io.BytesIO(orient6_bytes))
+        try:
+            check("orientation=6 calls exif_transpose", transpose_calls == 1, f"calls={transpose_calls}")
+            check("orientation=6 swaps dimensions", img.size == (20, 40), f"size={img.size}")
+            check("orientation=6 closes superseded original image",
+                  len(opened_imgs) == 1 and _is_pil_closed(opened_imgs[0]))
+        finally:
+            img.close()
+
+        opened_imgs.clear()
+        transpose_calls = 0
+        convert_calls = 0
+        img = labeler._open_rgb_image(io.BytesIO(rgba_bytes))
+        try:
+            check("RGBA skips exif_transpose", transpose_calls == 0, f"calls={transpose_calls}")
+            check("RGBA calls convert('RGB')", convert_calls == 1, f"calls={convert_calls}")
+            check("RGBA returns RGB image", img.mode == "RGB", f"mode={img.mode}")
+            check("RGBA closes superseded intermediate image",
+                  len(opened_imgs) == 1 and _is_pil_closed(opened_imgs[0]))
+        finally:
+            img.close()
+
+
+def test_labeler_budgeted_image_cleanup() -> None:
+    """PIL images in crop rendering, quality decode, and size probe close before budget exit."""
+    import contextlib
+    import io
+    from unittest.mock import patch
+    from PIL import Image
+    from tomcat.handlers import labeler
+
+    buf = io.BytesIO()
+    Image.new("RGB", (120, 80), color=(80, 120, 160)).save(buf, format="JPEG", quality=90)
+    jpeg_bytes = buf.getvalue()
+
+    real_open = Image.open
+    real_crop = Image.Image.crop
+    real_reserve = labeler.image_budget.BUDGET.reserve
+
+    def run_and_check_closed(fn):
+        tracked_imgs: list[Image.Image] = []
+        tracked_crops: list[Image.Image] = []
+        closed_at_budget_exit: list[bool] = []
+
+        def spy_open(*args, **kwargs):
+            im = real_open(*args, **kwargs)
+            tracked_imgs.append(im)
+            return im
+
+        def spy_crop(self, *args, **kwargs):
+            c = real_crop(self, *args, **kwargs)
+            tracked_crops.append(c)
+            return c
+
+        @contextlib.contextmanager
+        def spy_reserve(cost):
+            with real_reserve(cost):
+                try:
+                    yield
+                finally:
+                    # Assert inside the budget context right before it releases.
+                    all_handles = list(tracked_imgs) + list(tracked_crops)
+                    closed_at_budget_exit.append(bool(all_handles) and all(_is_pil_closed(h) for h in all_handles))
+
+        with patch.object(labeler.Image, "open", side_effect=spy_open), \
+                patch.object(Image.Image, "crop", autospec=True, side_effect=spy_crop), \
+                patch.object(labeler.image_budget.BUDGET, "reserve", side_effect=spy_reserve):
+            result = fn()
+        return result, tracked_imgs, tracked_crops, closed_at_budget_exit
+
+    # 1. _oriented_image_size closes its header-only handle.
+    header_imgs: list[Image.Image] = []
+
+    def spy_header_open(*args, **kwargs):
+        im = real_open(*args, **kwargs)
+        header_imgs.append(im)
+        return im
+
+    with patch.object(labeler.Image, "open", side_effect=spy_header_open):
+        size = labeler._oriented_image_size(jpeg_bytes)
+    check("_oriented_image_size returns dimensions", size == (120, 80), f"size={size}")
+    check("_oriented_image_size closes PIL handle",
+          len(header_imgs) == 1 and _is_pil_closed(header_imgs[0]))
+
+    # 2. _render_ref_crop_jpeg normal path.
+    (out_bytes, err, _detail), imgs, crops, closed_before_exit = run_and_check_closed(
+        lambda: labeler._render_ref_crop_jpeg(jpeg_bytes, (0.5, 0.5, 0.5, 0.5), 64, 0.1)
+    )
+    check("_render_ref_crop_jpeg succeeds", out_bytes is not None and err is None)
+    check("_render_ref_crop_jpeg closes img and crop before budget exits",
+          len(crops) == 1 and closed_before_exit == [True],
+          f"imgs={len(imgs)} crops={len(crops)} closed={closed_before_exit}")
+
+    # 3. _render_ref_crop_jpeg invalid_bounds path.
+    (out_bytes, err, _detail), imgs, crops, closed_before_exit = run_and_check_closed(
+        lambda: labeler._render_ref_crop_jpeg(jpeg_bytes, (2.5, 2.5, 0.1, 0.1), 64, 0.0)
+    )
+    check("_render_ref_crop_jpeg returns invalid_bounds", out_bytes is None and err == "invalid_bounds")
+    check("_render_ref_crop_jpeg closes img on invalid_bounds before budget exits",
+          closed_before_exit == [True], f"closed={closed_before_exit}")
+
+    # 4. _render_ref_crop_jpeg exception during save.
+    save_raised = False
+
+    def fail_save(self, *args, **kwargs):
+        raise RuntimeError("synthetic jpeg save failure")
+
+    try:
+        with patch.object(Image.Image, "save", autospec=True, side_effect=fail_save):
+            run_and_check_closed(
+                lambda: labeler._render_ref_crop_jpeg(jpeg_bytes, (0.5, 0.5, 0.5, 0.5), 64, 0.1)
+            )
+    except RuntimeError:
+        save_raised = True
+    check("_render_ref_crop_jpeg propagates save error", save_raised)
+
+    tracked_imgs_err: list[Image.Image] = []
+    tracked_crops_err: list[Image.Image] = []
+    closed_on_err: list[bool] = []
+
+    @contextlib.contextmanager
+    def spy_reserve_err(cost):
+        with real_reserve(cost):
+            try:
+                yield
+            finally:
+                all_h = list(tracked_imgs_err) + list(tracked_crops_err)
+                closed_on_err.append(bool(all_h) and all(_is_pil_closed(h) for h in all_h))
+
+    try:
+        with patch.object(labeler.Image, "open", side_effect=lambda *a, **kw: (tracked_imgs_err.append(im := real_open(*a, **kw)) or im)), \
+                patch.object(Image.Image, "crop", autospec=True, side_effect=lambda self, *a, **kw: (tracked_crops_err.append(c := real_crop(self, *a, **kw)) or c)), \
+                patch.object(Image.Image, "save", autospec=True, side_effect=fail_save), \
+                patch.object(labeler.image_budget.BUDGET, "reserve", side_effect=spy_reserve_err):
+            labeler._render_ref_crop_jpeg(jpeg_bytes, (0.5, 0.5, 0.5, 0.5), 64, 0.1)
+    except RuntimeError:
+        pass
+    check("_render_ref_crop_jpeg closes img and crop on save error before budget exits",
+          len(tracked_crops_err) == 1 and closed_on_err == [True],
+          f"closed={closed_on_err}")
+
+    # 5. _decode_classify_quality_metrics normal path.
+    (w, h, blur), imgs, _crops, closed_before_exit = run_and_check_closed(
+        lambda: labeler._decode_classify_quality_metrics(jpeg_bytes)
+    )
+    check("_decode_classify_quality_metrics returns dimensions and blur",
+          w == 120 and h == 80 and isinstance(blur, float))
+    check("_decode_classify_quality_metrics closes img before budget exits",
+          closed_before_exit == [True], f"closed={closed_before_exit}")
+
+
+def test_post_refine_does_not_cache_passthrough_no_image() -> None:
+    """Transient missing-image fallback in post_refine is not cached, so retries succeed."""
+    import io
+    import json
+    from types import SimpleNamespace
+    from unittest.mock import patch
+    from PIL import Image
+    from tomcat.handlers import labeler
+
+    buf = io.BytesIO()
+    Image.new("RGB", (100, 100), color=(90, 90, 90)).save(buf, format="JPEG")
+    jpeg_bytes = buf.getvalue()
+
+    class FakeRequest:
+        def __init__(self, payload: dict):
+            self._payload = payload
+            self.headers: dict[str, str] = {}
+
+        async def json(self):
+            return dict(self._payload)
+
+    async def run() -> None:
+        state = {"image_bytes": None, "cv_calls": 0}
+
+        async def fake_cached_image(_serial: int):
+            return state["image_bytes"]
+
+        async def fake_fetch_image(_serial, _url):
+            return state["image_bytes"]
+
+        async def fake_meta_rows(ttl_sec=None):
+            return []
+
+        async def fake_run_cv(fn, *args, timeout_sec=None, **kwargs):
+            state["cv_calls"] += 1
+            return SimpleNamespace(
+                boxes=[(10.0, 10.0, 90.0, 90.0)],
+                polygons=[[]],
+                mask_tiles=[{}],
+                summary={"accepted_boxes": 1},
+            )
+
+        labeler._refine_result_cache.clear()
+        try:
+            with patch.object(labeler.labeler_cache, "get_cached_image_async", side_effect=fake_cached_image), \
+                    patch.object(labeler, "_fetch_image_bytes_for_labeler", side_effect=fake_fetch_image), \
+                    patch.object(labeler, "_get_photo_metadata_rows_async", side_effect=fake_meta_rows), \
+                    patch.object(labeler, "_run_labeler_cv", side_effect=fake_run_cv):
+                req_payload = {"serial": 2001, "boxes": ["0.5 0.5 0.4 0.4"]}
+
+                # First attempt: image unavailable -> fail-soft passthrough, NOT cached.
+                resp1 = await labeler.post_refine(FakeRequest(req_payload))
+                body1 = json.loads(resp1.text)
+                check("missing image returns 200 fail-soft response", resp1.status == 200)
+                check("missing image sets passthrough_no_image fallback",
+                      body1.get("fallback") == "passthrough_no_image")
+                check("passthrough_no_image is not stored in _refine_result_cache",
+                      len(labeler._refine_result_cache) == 0,
+                      f"cache_len={len(labeler._refine_result_cache)}")
+
+                # Retry after image becomes available -> runs SAM refinement and caches result.
+                state["image_bytes"] = jpeg_bytes
+                resp2 = await labeler.post_refine(FakeRequest(req_payload))
+                body2 = json.loads(resp2.text)
+                check("retry after image recovery returns 200", resp2.status == 200)
+                check("retry runs SAM refinement instead of serving stale fallback",
+                      state["cv_calls"] == 1 and "fallback" not in body2,
+                      f"cv_calls={state['cv_calls']} fallback={body2.get('fallback')!r}")
+                check("successful SAM refinement is cached", len(labeler._refine_result_cache) == 1)
+
+                # Third call hits the cache for the successful SAM result.
+                resp3 = await labeler.post_refine(FakeRequest(req_payload))
+                body3 = json.loads(resp3.text)
+                check("subsequent call serves cached SAM refinement",
+                      resp3.status == 200
+                      and state["cv_calls"] == 1
+                      and bool((body3.get("refine_diag") or {}).get("cache_hit")))
+        finally:
+            labeler._refine_result_cache.clear()
+
+    asyncio.run(run())
+
+
+def test_post_identify_warms_manual_metadata_ref_cache_on_demand() -> None:
+    """post_identify warms _manual_metadata_ref_cache on demand and fails soft on error."""
+    import io
+    import json
+    from types import SimpleNamespace
+    from unittest.mock import patch
+    from PIL import Image
+    from tomcat.handlers import labeler
+
+    buf = io.BytesIO()
+    Image.new("RGB", (80, 80), color=(110, 120, 130)).save(buf, format="JPEG")
+    jpeg_bytes = buf.getvalue()
+
+    class FakeRequest:
+        def __init__(self, payload: dict):
+            self._payload = payload
+            self.headers: dict[str, str] = {}
+
+        async def json(self):
+            return dict(self._payload)
+
+    async def fake_cached_image(_serial: int):
+        return jpeg_bytes
+
+    async def fake_ensure_crop_index(force: bool = False):
+        return None
+
+    async def run() -> None:
+        orig_manual_cache = labeler._manual_metadata_ref_cache
+        orig_manual_built = labeler._manual_metadata_ref_built_mono
+        orig_crop_index = labeler._photo_crop_index_cache
+        orig_crop_built = labeler._photo_crop_index_built_mono
+
+        try:
+            # Case 1: Empty fallback cache + candidate with 0 gallery refs -> warms cache on demand.
+            labeler._identify_result_cache.clear()
+            labeler._manual_metadata_ref_cache = {}
+            labeler._manual_metadata_ref_built_mono = 0.0
+            labeler._photo_crop_index_cache = {
+                (501, 1): {"serial": 501, "crop": 1, "url": "", "box": "0.5 0.5 0.3 0.3"},
+                (502, 1): {"serial": 502, "crop": 1, "url": "", "box": "0.5 0.5 0.3 0.3"},
+            }
+            labeler._photo_crop_index_built_mono = time.monotonic()
+
+            catalog_calls = 0
+            warm_calls = 0
+
+            def fake_load_catalog():
+                nonlocal catalog_calls
+                catalog_calls += 1
+                return {"miso": {"name": "Miso"}}, ["Miso"], {}
+
+            async def fake_ensure_manual(alias_lookup, force: bool = False):
+                nonlocal warm_calls
+                warm_calls += 1
+                labeler._manual_metadata_ref_cache = {
+                    "Miso": [
+                        {"serial": 501, "crop": 1, "box": "0.5 0.5 0.3 0.3", "source": "metadata_fallback"},
+                        {"serial": 502, "crop": 1, "box": "0.5 0.5 0.3 0.3", "source": "metadata_fallback"},
+                    ]
+                }
+                labeler._manual_metadata_ref_built_mono = time.monotonic()
+
+            async def fake_run_cv_sparse(fn, *args, timeout_sec=None, **kwargs):
+                return SimpleNamespace(
+                    results=[{"crop": 1, "candidates": [{"name": "Miso", "score": 0.9, "refs": []}]}]
+                )
+
+            with patch.object(labeler.settings, "labeler_ref_per_candidate", 2, create=True), \
+                    patch.object(labeler.labeler_cache, "get_cached_image_async", side_effect=fake_cached_image), \
+                    patch.object(labeler, "_ensure_photo_crop_index_cache", side_effect=fake_ensure_crop_index), \
+                    patch.object(labeler, "_load_profile_catalog", side_effect=fake_load_catalog), \
+                    patch.object(labeler, "_ensure_manual_metadata_ref_cache", side_effect=fake_ensure_manual), \
+                    patch.object(labeler, "_run_labeler_cv", side_effect=fake_run_cv_sparse), \
+                    patch.object(labeler, "_schedule_ref_crop_warm", lambda *a, **kw: None):
+                resp = await labeler.post_identify(FakeRequest({
+                    "serial": 3001,
+                    "boxes": ["0.5 0.5 0.4 0.4"],
+                }))
+                body = json.loads(resp.text)
+                refs = body["results"][0]["candidates"][0]["refs"]
+                check("post_identify warms empty fallback cache on demand",
+                      resp.status == 200 and catalog_calls == 1 and warm_calls == 1,
+                      f"status={resp.status} catalog={catalog_calls} warm={warm_calls}")
+                check("post_identify supplements candidate refs from warmed cache",
+                      len(refs) == 2 and {r["serial"] for r in refs} == {501, 502},
+                      f"refs={refs!r}")
+
+                # Case 2: Cache is now warm -> second identify with different serial skips warming.
+                resp2 = await labeler.post_identify(FakeRequest({
+                    "serial": 3002,
+                    "boxes": ["0.5 0.5 0.4 0.4"],
+                }))
+                check("post_identify skips warming when fallback cache is already warm",
+                      resp2.status == 200 and catalog_calls == 1 and warm_calls == 1,
+                      f"catalog={catalog_calls} warm={warm_calls}")
+
+                # Case 3a: Cache is invalidated (built_mono == 0.0) even on a freshly booted host
+                # where time.monotonic() < _MANUAL_METADATA_REF_TTL_SEC -> warms again on demand.
+                labeler._manual_metadata_ref_built_mono = 0.0
+                with patch.object(labeler.time, "monotonic", return_value=15.0):
+                    resp3 = await labeler.post_identify(FakeRequest({
+                        "serial": 3003,
+                        "boxes": ["0.5 0.5 0.4 0.4"],
+                    }))
+                check("post_identify re-warms invalidated fallback cache under low monotonic uptime",
+                      resp3.status == 200 and catalog_calls == 2 and warm_calls == 2,
+                      f"catalog={catalog_calls} warm={warm_calls}")
+
+                # Case 3b: Cache is TTL-expired with a positive built_mono -> warms again on demand.
+                now_expired = float(labeler._MANUAL_METADATA_REF_TTL_SEC) + 100.0
+                labeler._manual_metadata_ref_built_mono = 50.0
+                with patch.object(labeler.time, "monotonic", return_value=now_expired):
+                    resp3b = await labeler.post_identify(FakeRequest({
+                        "serial": 3006,
+                        "boxes": ["0.5 0.5 0.4 0.4"],
+                    }))
+                check("post_identify re-warms expired fallback cache on demand",
+                      resp3b.status == 200 and catalog_calls == 3 and warm_calls == 3,
+                      f"catalog={catalog_calls} warm={warm_calls}")
+
+            # Case 4: Candidates already meet ref_target -> skips warming even when cache is empty.
+            labeler._identify_result_cache.clear()
+            labeler._manual_metadata_ref_cache = {}
+            labeler._manual_metadata_ref_built_mono = 0.0
+            catalog_calls = 0
+            warm_calls = 0
+
+            async def fake_run_cv_full(fn, *args, timeout_sec=None, **kwargs):
+                return SimpleNamespace(
+                    results=[{
+                        "crop": 1,
+                        "candidates": [{
+                            "name": "Miso",
+                            "score": 0.9,
+                            "refs": [
+                                {"serial": 501, "crop": 1, "img": ""},
+                                {"serial": 502, "crop": 1, "img": ""},
+                            ],
+                        }],
+                    }]
+                )
+
+            with patch.object(labeler.settings, "labeler_ref_per_candidate", 2, create=True), \
+                    patch.object(labeler.labeler_cache, "get_cached_image_async", side_effect=fake_cached_image), \
+                    patch.object(labeler, "_ensure_photo_crop_index_cache", side_effect=fake_ensure_crop_index), \
+                    patch.object(labeler, "_load_profile_catalog", side_effect=fake_load_catalog), \
+                    patch.object(labeler, "_ensure_manual_metadata_ref_cache", side_effect=fake_ensure_manual), \
+                    patch.object(labeler, "_run_labeler_cv", side_effect=fake_run_cv_full), \
+                    patch.object(labeler, "_schedule_ref_crop_warm", lambda *a, **kw: None):
+                resp4 = await labeler.post_identify(FakeRequest({
+                    "serial": 3004,
+                    "boxes": ["0.5 0.5 0.4 0.4"],
+                }))
+                check("post_identify skips warming when DINO gallery already meets ref_target",
+                      resp4.status == 200 and catalog_calls == 0 and warm_calls == 0,
+                      f"catalog={catalog_calls} warm={warm_calls}")
+
+            # Case 5: Warming error fails soft and keeps existing DINO gallery refs.
+            labeler._identify_result_cache.clear()
+            labeler._manual_metadata_ref_cache = {}
+            labeler._manual_metadata_ref_built_mono = 0.0
+            logged_events: list[str] = []
+
+            def fail_catalog():
+                raise RuntimeError("synthetic sheet outage")
+
+            async def fake_run_cv_partial(fn, *args, timeout_sec=None, **kwargs):
+                return SimpleNamespace(
+                    results=[{
+                        "crop": 1,
+                        "candidates": [{
+                            "name": "Miso",
+                            "score": 0.9,
+                            "refs": [{"serial": 501, "crop": 1, "img": ""}],
+                        }],
+                    }]
+                )
+
+            with patch.object(labeler.settings, "labeler_ref_per_candidate", 2, create=True), \
+                    patch.object(labeler.labeler_cache, "get_cached_image_async", side_effect=fake_cached_image), \
+                    patch.object(labeler, "_ensure_photo_crop_index_cache", side_effect=fake_ensure_crop_index), \
+                    patch.object(labeler, "_load_profile_catalog", side_effect=fail_catalog), \
+                    patch.object(labeler, "_run_labeler_cv", side_effect=fake_run_cv_partial), \
+                    patch.object(labeler, "_schedule_ref_crop_warm", lambda *a, **kw: None), \
+                    patch.object(labeler, "log_action", side_effect=lambda ev, *a, **kw: logged_events.append(ev)):
+                resp5 = await labeler.post_identify(FakeRequest({
+                    "serial": 3005,
+                    "boxes": ["0.5 0.5 0.4 0.4"],
+                }))
+                body5 = json.loads(resp5.text)
+                refs5 = body5["results"][0]["candidates"][0]["refs"]
+                check("post_identify fails soft on fallback cache warm error",
+                      resp5.status == 200 and len(refs5) == 1 and refs5[0]["serial"] == 501,
+                      f"status={resp5.status} refs={refs5!r}")
+                check("post_identify logs fallback cache warm error",
+                      "labeler_manual_metadata_ref_cache_error" in logged_events,
+                      f"logged={logged_events!r}")
+        finally:
+            labeler._identify_result_cache.clear()
+            labeler._manual_metadata_ref_cache = orig_manual_cache
+            labeler._manual_metadata_ref_built_mono = orig_manual_built
+            labeler._photo_crop_index_cache = orig_crop_index
+            labeler._photo_crop_index_built_mono = orig_crop_built
+
+    asyncio.run(run())
+
+
+def test_item_context_cache_signature_and_reuse() -> None:
+    """Missing serials skip rebuild on unchanged CSV and resolved payload loads cache once."""
+    from tomcat.handlers import labeler
+    from tomcat.services import local_photos
+
+    tmp_dir = Path(tempfile.mkdtemp(prefix="tomcat_ctx_sig_"))
+    csv_path = tmp_dir / "metadata.csv"
+    with csv_path.open("w", newline="", encoding="utf-8") as handle:
+        writer = csv.DictWriter(handle, fieldnames=local_photos.CSV_HEADERS)
+        writer.writeheader()
+        writer.writerow({
+            "Discord URL": "https://cdn.example/1.jpg",
+            "Timestamp": "2026-01-01T00:00:00Z",
+            "Author ID": "111",
+            "Channel": "222",
+            "Guild ID": "333",
+            "Message ID": "444",
+            "Serial Number": "sn1",
+            "Box Coordinates": "",
+            "Box Cat IDs": "",
+            "Label Author": "",
+            "Comments": "",
+        })
+
+    orig_state = (
+        local_photos.metadata_csv_path,
+        local_photos.photo_root,
+        labeler._build_photo_item_context_cache_sync,
+        labeler._photo_item_context_cache,
+        labeler._photo_item_context_cache_built_mono,
+        labeler._photo_item_context_cache_sig,
+        labeler._photo_item_context_cache_write_gen,
+        labeler._resolve_author_display_name,
+        labeler._resolve_channel_name,
+    )
+    builds = {"n": 0}
+    orig_build = labeler._build_photo_item_context_cache_sync
+
+    def counting_build():
+        builds["n"] += 1
+        return orig_build()
+
+    async def fake_author(gid, uid, allow_fetch=True):
+        return "Tester"
+
+    async def fake_channel(cid, allow_fetch=True):
+        return "#cats"
+
+    try:
+        local_photos.metadata_csv_path = lambda: csv_path
+        local_photos.photo_root = lambda: tmp_dir
+        with local_photos._METADATA_FILE_LOCK:
+            local_photos._invalidate_metadata_cache_locked()
+        labeler._build_photo_item_context_cache_sync = counting_build
+        labeler._photo_item_context_cache = {}
+        labeler._photo_item_context_cache_built_mono = 0.0
+        labeler._photo_item_context_cache_sig = None
+        labeler._photo_item_context_cache_write_gen = -1
+        labeler._resolve_author_display_name = fake_author
+        labeler._resolve_channel_name = fake_channel
+
+        async def run() -> None:
+            # First call builds once.
+            cache1 = await labeler._get_photo_item_context_cache_async(serials=[1, 9999])
+            check("initial context cache build populates serial 1", 1 in cache1)
+            check("initial context cache build runs once", builds["n"] == 1, f"builds={builds['n']}")
+
+            # Repeated calls with missing serials or force=True on unchanged CSV do not rebuild.
+            await labeler._get_photo_item_context_cache_async(serials=[9999, 8888])
+            await labeler._get_photo_item_context_cache_async(force=True, serials=[9999])
+            check("missing serials on unchanged CSV do not rebuild cache", builds["n"] == 1, f"builds={builds['n']}")
+
+            # _get_resolved_item_context_payload calls _get_photo_item_context_cache_async once.
+            cache_calls = {"n": 0}
+            orig_get_cache = labeler._get_photo_item_context_cache_async
+
+            async def counting_get_cache(*args, **kwargs):
+                cache_calls["n"] += 1
+                return await orig_get_cache(*args, **kwargs)
+
+            labeler._get_photo_item_context_cache_async = counting_get_cache
+            try:
+                payload = await labeler._get_resolved_item_context_payload(1, force_raw=True, allow_fetch=True)
+            finally:
+                labeler._get_photo_item_context_cache_async = orig_get_cache
+            check("resolved payload returns context for serial 1", payload.get("has_context") is True)
+            check(
+                "resolved payload calls context cache getter once",
+                cache_calls["n"] == 1,
+                f"calls={cache_calls['n']}",
+            )
+            check("resolved payload does not rebuild unchanged CSV", builds["n"] == 1, f"builds={builds['n']}")
+
+            # Appending to CSV updates signature and triggers one rebuild.
+            local_photos._append_metadata_row(
+                csv_path,
+                local_photos._build_metadata_row(
+                    discord_url="https://cdn.example/2.jpg",
+                    timestamp="2026-01-02T00:00:00Z",
+                    author_id="111",
+                    channel="222",
+                    guild_id="333",
+                    message_id="445",
+                    serial_token="sn2",
+                ),
+            )
+            cache2 = await labeler._get_photo_item_context_cache_async(serials=[2])
+            check("appended CSV triggers rebuild", builds["n"] == 2, f"builds={builds['n']}")
+            check("rebuilt context cache contains serial 2", 2 in cache2)
+
+        asyncio.run(run())
+    finally:
+        (
+            local_photos.metadata_csv_path,
+            local_photos.photo_root,
+            labeler._build_photo_item_context_cache_sync,
+            labeler._photo_item_context_cache,
+            labeler._photo_item_context_cache_built_mono,
+            labeler._photo_item_context_cache_sig,
+            labeler._photo_item_context_cache_write_gen,
+            labeler._resolve_author_display_name,
+            labeler._resolve_channel_name,
+        ) = orig_state
+        with local_photos._METADATA_FILE_LOCK:
+            local_photos._invalidate_metadata_cache_locked()
+        shutil.rmtree(tmp_dir, ignore_errors=True)
+
+
+def test_post_identify_avoids_sync_has_local_photo() -> None:
+    """post_identify uses _local_serials_async snapshot instead of has_local_photo on the loop."""
+    from types import SimpleNamespace
+    from unittest.mock import patch
+    from tomcat.handlers import labeler
+    from tomcat.services import local_photos
+
+    class FakeRequest:
+        headers: dict[str, str] = {}
+
+        def __init__(self, payload: dict):
+            self._payload = payload
+
+        async def json(self):
+            return dict(self._payload)
+
+    orig_crop_cache = dict(labeler._photo_crop_index_cache)
+    orig_manual_cache = dict(labeler._manual_metadata_ref_cache)
+    labeler._identify_result_cache.clear()
+    try:
+        labeler._photo_crop_index_cache = {
+            (10, 1): {"serial": 10, "crop": 1, "url": "", "box": "0.5 0.5 0.2 0.2"},
+            (20, 1): {"serial": 20, "crop": 1, "url": "", "box": "0.5 0.5 0.2 0.2"},
+        }
+        labeler._manual_metadata_ref_cache = {
+            "Miso": [
+                {"serial": 10, "crop": 1, "url": "", "box": "0.5 0.5 0.2 0.2"},
+                {"serial": 20, "crop": 1, "url": "", "box": "0.5 0.5 0.2 0.2"},
+            ],
+        }
+
+        async def run() -> None:
+            import json as _json
+
+            async def fake_cached_image(_serial: int):
+                return b"jpeg-bytes"
+
+            async def fake_run_cv(fn, *args, **kwargs):
+                return SimpleNamespace(
+                    results=[{"crop_index": 0, "candidates": [{"name": "Miso", "conf": 0.9, "refs": []}]}],
+                    diag={},
+                )
+
+            async def fake_ensure_crop_index(*, force: bool = False):
+                return None
+
+            async def fake_local_serials(*, force_refresh: bool = False):
+                return {20}
+
+            def explode_has_local_photo(*args, **kwargs):
+                raise AssertionError("has_local_photo must not be called synchronously in post_identify")
+
+            with patch.object(labeler.labeler_cache, "get_cached_image_async", side_effect=fake_cached_image), \
+                    patch.object(labeler, "_run_labeler_cv", side_effect=fake_run_cv), \
+                    patch.object(labeler, "_ensure_photo_crop_index_cache", side_effect=fake_ensure_crop_index), \
+                    patch.object(labeler, "_local_serials_async", side_effect=fake_local_serials), \
+                    patch.object(labeler, "_schedule_ref_crop_warm", lambda *a, **kw: None), \
+                    patch.object(local_photos, "has_local_photo", side_effect=explode_has_local_photo):
+                resp = await labeler.post_identify(FakeRequest({
+                    "serial": 1,
+                    "boxes": ["0.5 0.5 0.4 0.4"],
+                    "refs_per": 1,
+                }))
+                check("post_identify succeeds without sync has_local_photo", resp.status == 200, f"status={resp.status}")
+                body = _json.loads(resp.text)
+                refs = body["results"][0]["candidates"][0]["refs"]
+                check("fallback selection prefers cached serial from snapshot", bool(refs) and refs[0]["serial"] == 20, f"refs={refs!r}")
+
+        asyncio.run(run())
+    finally:
+        labeler._photo_crop_index_cache = orig_crop_cache
+        labeler._manual_metadata_ref_cache = orig_manual_cache
+        labeler._identify_result_cache.clear()
+
+
+def test_post_refine_and_detect_offload_and_o1_serial_lookup() -> None:
+    """post_refine offloads _vision_working_image_size; refine and detect avoid rows[1:] scans."""
+    from types import SimpleNamespace
+    from unittest.mock import patch
+    from tomcat.handlers import labeler
+
+    class FakeRequest:
+        headers: dict[str, str] = {}
+
+        def __init__(self, payload: dict):
+            self._payload = payload
+
+        async def json(self):
+            return dict(self._payload)
+
+    labeler._detect_result_cache.clear()
+    labeler._refine_result_cache.clear()
+
+    async def run() -> None:
+        loop_thread_id = threading.get_ident()
+        size_thread_ids: list[int] = []
+        fetched_urls: list[str] = []
+
+        async def fake_no_cache(_serial: int):
+            return None
+
+        async def fake_fetch_image(serial_i, url, **kwargs):
+            fetched_urls.append(str(url or ""))
+            return b"jpeg-bytes"
+
+        async def fake_context_cache(*, force: bool = False, serials=None):
+            return {777: {"serial": 777, "url": "https://cdn.example/sn777.jpg"}}
+
+        async def explode_rows(*args, **kwargs):
+            raise AssertionError("_get_photo_metadata_rows_async linear scan must not be called")
+
+        def spy_working_size(_image_bytes: bytes):
+            size_thread_ids.append(threading.get_ident())
+            return (100, 100)
+
+        async def fake_run_cv_refine(fn, *args, **kwargs):
+            return SimpleNamespace(
+                boxes=[(10.0, 10.0, 50.0, 50.0)],
+                polygons=[[]],
+                mask_tiles=[{}],
+                summary={"passes": 1},
+            )
+
+        async def fake_run_cv_detect(fn, *args, **kwargs):
+            return SimpleNamespace(
+                boxes=[(10.0, 10.0, 50.0, 50.0)],
+                boxed_jpeg=b"",
+                image_size=(100, 100),
+            )
+
+        with patch.object(labeler.labeler_cache, "get_cached_image_async", side_effect=fake_no_cache), \
+                patch.object(labeler, "_fetch_image_bytes_for_labeler", side_effect=fake_fetch_image), \
+                patch.object(labeler, "_get_photo_item_context_cache_async", side_effect=fake_context_cache), \
+                patch.object(labeler, "_get_photo_metadata_rows_async", side_effect=explode_rows), \
+                patch.object(labeler, "_vision_working_image_size", side_effect=spy_working_size), \
+                patch.object(labeler, "_run_labeler_cv", side_effect=fake_run_cv_refine):
+            resp_refine = await labeler.post_refine(FakeRequest({
+                "serial": 777,
+                "boxes": ["0.3 0.3 0.4 0.4"],
+            }))
+            check("post_refine succeeds with O(1) serial URL lookup", resp_refine.status == 200, f"status={resp_refine.status}")
+            check("post_refine resolved URL from context cache", fetched_urls == ["https://cdn.example/sn777.jpg"], f"urls={fetched_urls!r}")
+            check(
+                "post_refine ran _vision_working_image_size on a worker thread",
+                len(size_thread_ids) == 1 and size_thread_ids[0] != loop_thread_id,
+                f"loop={loop_thread_id}, size_threads={size_thread_ids!r}",
+            )
+
+        fetched_urls.clear()
+        with patch.object(labeler.labeler_cache, "get_cached_image_async", side_effect=fake_no_cache), \
+                patch.object(labeler, "_fetch_image_bytes_for_labeler", side_effect=fake_fetch_image), \
+                patch.object(labeler, "_get_photo_item_context_cache_async", side_effect=fake_context_cache), \
+                patch.object(labeler, "_get_photo_metadata_rows_async", side_effect=explode_rows), \
+                patch.object(labeler, "_vision_working_image_size", side_effect=spy_working_size), \
+                patch.object(labeler, "_run_labeler_cv", side_effect=fake_run_cv_detect):
+            resp_detect = await labeler.post_detect(FakeRequest({
+                "serial": 777,
+                "fast": True,
+            }))
+            check("post_detect succeeds with O(1) serial URL lookup", resp_detect.status == 200, f"status={resp_detect.status}")
+            check("post_detect resolved URL from context cache", fetched_urls == ["https://cdn.example/sn777.jpg"], f"urls={fetched_urls!r}")
+
+    try:
+        asyncio.run(run())
+    finally:
+        labeler._detect_result_cache.clear()
+        labeler._refine_result_cache.clear()
+
+
+def test_manual_candidates_singleflight() -> None:
+    """Concurrent post_manual_candidates misses coalesce into one CV/catalog run and clean up on errors."""
+    import json
+    from unittest.mock import patch
+    from tomcat.handlers import labeler
+
+    class FakeRequest:
+        def __init__(self, body: dict):
+            self._body = body
+            self.headers = {}
+
+        async def json(self) -> dict:
+            return dict(self._body)
+
+    async def run() -> None:
+        labeler._manual_result_cache.clear()
+        labeler._manual_inflight.clear()
+
+        async def fake_cached_image(_serial: int) -> bytes:
+            return b"fake-jpeg-bytes"
+
+        async def fake_warm_refs(force: bool = False) -> None:
+            return None
+
+        async def fake_ensure_meta(_alias_lookup, force: bool = False) -> None:
+            return None
+
+        async def fake_ensure_crop_idx(force: bool = False) -> None:
+            return None
+
+        try:
+            # 1. Two concurrent identical cache misses execute CV and catalog build once.
+            cv_started = asyncio.Event()
+            cv_release = asyncio.Event()
+            counts = {"cv": 0, "catalog": 0}
+
+            async def gated_run_cv(fn, *args, **kwargs):
+                counts["cv"] += 1
+                cv_started.set()
+                await cv_release.wait()
+                return [{"name": "Miso", "score": 0.91}]
+
+            def fake_catalog(raw, *, alias_lookup, ordered_profile, prefer_serial=None):
+                counts["catalog"] += 1
+                return [{"name": "Miso", "display_name": "1. Miso", "cat_id": 1, "conf": 0.91, "refs": []}]
+
+            with patch.object(labeler.labeler_cache, "get_cached_image_async", side_effect=fake_cached_image), \
+                    patch.object(labeler.V, "warm_labeler_manual_refs", side_effect=fake_warm_refs), \
+                    patch.object(labeler, "_run_labeler_cv", side_effect=gated_run_cv), \
+                    patch.object(labeler, "_load_profile_catalog", return_value=({}, [], {})), \
+                    patch.object(labeler, "_ensure_manual_metadata_ref_cache", side_effect=fake_ensure_meta), \
+                    patch.object(labeler, "_ensure_photo_crop_index_cache", side_effect=fake_ensure_crop_idx), \
+                    patch.object(labeler, "_build_manual_candidate_catalog", side_effect=fake_catalog), \
+                    patch.object(labeler, "_schedule_ref_crop_warm"):
+                req_body = {"serial": 2001, "box": "0.5 0.5 0.3 0.3"}
+                t1 = asyncio.create_task(labeler.post_manual_candidates(FakeRequest(req_body)))
+                await asyncio.wait_for(cv_started.wait(), timeout=2.0)
+                t2 = asyncio.create_task(labeler.post_manual_candidates(FakeRequest(req_body)))
+                await asyncio.sleep(0.02)
+                check("singleflight tracks active manual key", len(labeler._manual_inflight) == 1,
+                      f"inflight={len(labeler._manual_inflight)}")
+                cv_release.set()
+                r1, r2 = await asyncio.wait_for(asyncio.gather(t1, t2), timeout=2.0)
+                p1 = json.loads(r1.text)
+                p2 = json.loads(r2.text)
+                check("both coalesced requests return 200", r1.status == 200 and r2.status == 200,
+                      f"statuses={(r1.status, r2.status)}")
+                check("both coalesced requests receive identical candidates",
+                      p1.get("candidates") == p2.get("candidates") and len(p1.get("candidates") or []) == 1)
+                check("V.manual_review_candidates runs once for concurrent misses",
+                      counts["cv"] == 1, f"cv_calls={counts['cv']}")
+                check("_build_manual_candidate_catalog runs once for concurrent misses",
+                      counts["catalog"] == 1, f"catalog_calls={counts['catalog']}")
+                check("_manual_inflight is empty after success",
+                      len(labeler._manual_inflight) == 0, f"inflight={len(labeler._manual_inflight)}")
+
+            # 2. Timeout path cleans up _manual_inflight and allows subsequent requests to succeed.
+            labeler._manual_result_cache.clear()
+            timeout_started = asyncio.Event()
+            timeout_release = asyncio.Event()
+            timeout_calls = {"n": 0}
+
+            async def timeout_then_succeed(fn, *args, **kwargs):
+                timeout_calls["n"] += 1
+                if timeout_calls["n"] == 1:
+                    timeout_started.set()
+                    await timeout_release.wait()
+                    raise asyncio.TimeoutError("simulated manual timeout")
+                return [{"name": "Twix", "score": 0.85}]
+
+            with patch.object(labeler.labeler_cache, "get_cached_image_async", side_effect=fake_cached_image), \
+                    patch.object(labeler.V, "warm_labeler_manual_refs", side_effect=fake_warm_refs), \
+                    patch.object(labeler, "_run_labeler_cv", side_effect=timeout_then_succeed), \
+                    patch.object(labeler, "_load_profile_catalog", return_value=({}, [], {})), \
+                    patch.object(labeler, "_ensure_manual_metadata_ref_cache", side_effect=fake_ensure_meta), \
+                    patch.object(labeler, "_ensure_photo_crop_index_cache", side_effect=fake_ensure_crop_idx), \
+                    patch.object(labeler, "_build_manual_candidate_catalog", return_value=[{"name": "Twix", "refs": []}]), \
+                    patch.object(labeler, "_schedule_ref_crop_warm"):
+                req_body = {"serial": 2002, "box": "0.4 0.4 0.2 0.2"}
+                t_owner = asyncio.create_task(labeler.post_manual_candidates(FakeRequest(req_body)))
+                await asyncio.wait_for(timeout_started.wait(), timeout=2.0)
+                t_waiter = asyncio.create_task(labeler.post_manual_candidates(FakeRequest(req_body)))
+                await asyncio.sleep(0.02)
+                timeout_release.set()
+                r_owner, r_waiter = await asyncio.wait_for(asyncio.gather(t_owner, t_waiter), timeout=2.0)
+                check("owner returns 504 on timeout", r_owner.status == 504, f"status={r_owner.status}")
+                check("waiter recovers cleanly after owner timeout", r_waiter.status == 200, f"status={r_waiter.status}")
+                check("_manual_inflight is empty after timeout", len(labeler._manual_inflight) == 0,
+                      f"inflight={len(labeler._manual_inflight)}")
+
+            # 3. Unhandled exception path cleans up _manual_inflight so next request is not stuck.
+            labeler._manual_result_cache.clear()
+            err_calls = {"n": 0}
+
+            def fail_once_profile():
+                err_calls["n"] += 1
+                if err_calls["n"] == 1:
+                    raise RuntimeError("boom")
+                return ({}, [], {})
+
+            async def quick_cv(fn, *args, **kwargs):
+                return [{"name": "Mango", "score": 0.77}]
+
+            with patch.object(labeler.labeler_cache, "get_cached_image_async", side_effect=fake_cached_image), \
+                    patch.object(labeler.V, "warm_labeler_manual_refs", side_effect=fake_warm_refs), \
+                    patch.object(labeler, "_run_labeler_cv", side_effect=quick_cv), \
+                    patch.object(labeler, "_load_profile_catalog", side_effect=fail_once_profile), \
+                    patch.object(labeler, "_ensure_manual_metadata_ref_cache", side_effect=fake_ensure_meta), \
+                    patch.object(labeler, "_ensure_photo_crop_index_cache", side_effect=fake_ensure_crop_idx), \
+                    patch.object(labeler, "_build_manual_candidate_catalog", return_value=[{"name": "Mango", "refs": []}]), \
+                    patch.object(labeler, "_schedule_ref_crop_warm"):
+                req_body = {"serial": 2003, "box": "0.3 0.3 0.2 0.2"}
+                r_err = await labeler.post_manual_candidates(FakeRequest(req_body))
+                check("unhandled error returns 500", r_err.status == 500, f"status={r_err.status}")
+                check("_manual_inflight is empty after exception", len(labeler._manual_inflight) == 0,
+                      f"inflight={len(labeler._manual_inflight)}")
+                r_retry = await labeler.post_manual_candidates(FakeRequest(req_body))
+                check("subsequent request after error succeeds with 200", r_retry.status == 200,
+                      f"status={r_retry.status}")
+        finally:
+            labeler._manual_result_cache.clear()
+            labeler._manual_inflight.clear()
+
+    asyncio.run(run())
+
+
+
 def test_boot_cache_warm_populates_local_refs_without_modal_cv() -> None:
     """Boot warm populates local ref caches and skips Modal CV inference."""
     from unittest.mock import patch
@@ -1355,6 +2311,14 @@ def main() -> int:
     test_detector_warm_task_uses_bounded_timeout()
     print("labeler CV endpoint 504 handling")
     test_labeler_cv_endpoints_return_504_and_release_semaphores()
+    print("labeler image decode copy guards")
+    test_labeler_open_rgb_image_skips_noop_copies_and_closes_intermediates()
+    print("labeler budgeted PIL cleanup")
+    test_labeler_budgeted_image_cleanup()
+    print("post_refine passthrough_no_image caching")
+    test_post_refine_does_not_cache_passthrough_no_image()
+    print("post_identify on-demand fallback ref warming")
+    test_post_identify_warms_manual_metadata_ref_cache_on_demand()
     print("reference-cache memory bound")
     test_reference_cache_builds_in_bounded_batches()
     print("crop index rebuild")
@@ -1392,5 +2356,226 @@ def main() -> int:
     return 0
 
 
+def test_identify_prefetch_shares_cache_and_singleflight_with_foreground() -> None:
+    """Foreground post_identify reuses prefetch cache and in-flight singleflight entries."""
+    import io
+    import json
+    from types import SimpleNamespace
+    from unittest.mock import patch
+    from PIL import Image
+    from tomcat.handlers import labeler
+
+    buf = io.BytesIO()
+    Image.new("RGB", (64, 64), color=(128, 128, 128)).save(buf, format="JPEG")
+    jpeg_bytes = buf.getvalue()
+
+    class FakeRequest:
+        def __init__(self, payload: dict):
+            self._payload = payload
+            self.headers: dict[str, str] = {}
+
+        async def json(self):
+            return dict(self._payload)
+
+    async def fake_cached_image(_serial: int):
+        return jpeg_bytes
+
+    async def fake_noop_async(*_args, **_kwargs):
+        return None
+
+    async def run() -> None:
+        orig_streak = labeler._identify_prefetch_timeout_streak
+        orig_backoff = labeler._identify_prefetch_backoff_until_mono
+        labeler._identify_result_cache.clear()
+        labeler._identify_inflight.clear()
+        try:
+            labeler._identify_prefetch_timeout_streak = 0
+            labeler._identify_prefetch_backoff_until_mono = 0.0
+
+            refs_per_full = max(1, int(getattr(labeler.settings, "labeler_ref_per_candidate", 5) or 5))
+            expected_refs_per_query = max(max(refs_per_full, refs_per_full + 4), refs_per_full * 3)
+
+            # 1) Cache hit: foreground call after completed prefetch does not re-run identify_boxes.
+            cache_calls: list[dict] = []
+
+            async def fake_run_cv_cache(fn, *args, timeout_sec=None, **kwargs):
+                cache_calls.append({
+                    "name": getattr(fn, "__name__", str(fn)),
+                    "refs_per": kwargs.get("refs_per"),
+                    "timeout_sec": timeout_sec,
+                })
+                return SimpleNamespace(
+                    results=[{
+                        "crop_idx": 0,
+                        "candidates": [{"name": "Twix", "score": 0.91, "refs": []}],
+                    }]
+                )
+
+            with patch.object(labeler.V, "warm_labeler_refs", side_effect=fake_noop_async), \
+                    patch.object(labeler, "_ensure_photo_crop_index_cache", side_effect=fake_noop_async), \
+                    patch.object(labeler, "_schedule_ref_crop_warm"), \
+                    patch.object(labeler.labeler_cache, "get_cached_image_async", side_effect=fake_cached_image), \
+                    patch.object(labeler, "_run_labeler_cv", side_effect=fake_run_cv_cache):
+                prefetch_resp = await labeler.post_identify(FakeRequest({
+                    "serial": 2001,
+                    "boxes": ["0.5 0.5 0.4 0.4"],
+                    "prefetch": True,
+                }))
+                fg_resp = await labeler.post_identify(FakeRequest({
+                    "serial": 2001,
+                    "boxes": ["0.5 0.5 0.4 0.4"],
+                    "prefetch": False,
+                }))
+
+            check("prefetch identify returns 200", prefetch_resp.status == 200, f"status={prefetch_resp.status}")
+            check("foreground identify returns 200 on cache hit", fg_resp.status == 200, f"status={fg_resp.status}")
+            check(
+                "foreground hits _identify_result_cache after prefetch without calling identify_boxes twice",
+                len(cache_calls) == 1 and cache_calls[0]["name"] == "identify_boxes",
+                f"calls={cache_calls!r}",
+            )
+            check(
+                "prefetch uses unified refs_per_query",
+                len(cache_calls) == 1 and cache_calls[0]["refs_per"] == expected_refs_per_query,
+                f"calls={cache_calls!r}, expected={expected_refs_per_query}",
+            )
+            check(
+                "foreground receives identical cached payload from prefetch",
+                json.loads(fg_resp.text) == json.loads(prefetch_resp.text),
+                f"fg={fg_resp.text!r}, prefetch={prefetch_resp.text!r}",
+            )
+
+            # 2) Singleflight join: foreground call during active prefetch shares the in-flight request.
+            labeler._identify_result_cache.clear()
+            labeler._identify_inflight.clear()
+            inflight_calls: list[dict] = []
+            prefetch_started = asyncio.Event()
+            release_prefetch = asyncio.Event()
+
+            async def fake_run_cv_inflight(fn, *args, timeout_sec=None, **kwargs):
+                inflight_calls.append({
+                    "name": getattr(fn, "__name__", str(fn)),
+                    "refs_per": kwargs.get("refs_per"),
+                    "timeout_sec": timeout_sec,
+                })
+                prefetch_started.set()
+                await asyncio.wait_for(release_prefetch.wait(), timeout=2.0)
+                return SimpleNamespace(
+                    results=[{
+                        "crop_idx": 0,
+                        "candidates": [{"name": "Mochi", "score": 0.88, "refs": []}],
+                    }]
+                )
+
+            with patch.object(labeler.V, "warm_labeler_refs", side_effect=fake_noop_async), \
+                    patch.object(labeler, "_ensure_photo_crop_index_cache", side_effect=fake_noop_async), \
+                    patch.object(labeler, "_schedule_ref_crop_warm"), \
+                    patch.object(labeler.labeler_cache, "get_cached_image_async", side_effect=fake_cached_image), \
+                    patch.object(labeler, "_run_labeler_cv", side_effect=fake_run_cv_inflight):
+                prefetch_task = asyncio.create_task(labeler.post_identify(FakeRequest({
+                    "serial": 2002,
+                    "boxes": ["0.5 0.5 0.4 0.4"],
+                    "prefetch": True,
+                })))
+                await asyncio.wait_for(prefetch_started.wait(), timeout=2.0)
+                fg_task = asyncio.create_task(labeler.post_identify(FakeRequest({
+                    "serial": 2002,
+                    "boxes": ["0.5 0.5 0.4 0.4"],
+                    "prefetch": False,
+                })))
+                await asyncio.sleep(0.02)
+                check(
+                    "foreground waits on _identify_inflight while prefetch is active",
+                    not fg_task.done() and len(labeler._identify_inflight) == 1,
+                    f"fg_done={fg_task.done()}, inflight={len(labeler._identify_inflight)}",
+                )
+                release_prefetch.set()
+                sf_prefetch_resp, sf_fg_resp = await asyncio.wait_for(
+                    asyncio.gather(prefetch_task, fg_task),
+                    timeout=2.0,
+                )
+
+            check("singleflight prefetch returns 200", sf_prefetch_resp.status == 200, f"status={sf_prefetch_resp.status}")
+            check("singleflight foreground returns 200", sf_fg_resp.status == 200, f"status={sf_fg_resp.status}")
+            check(
+                "singleflight join calls identify_boxes only once",
+                len(inflight_calls) == 1 and inflight_calls[0]["name"] == "identify_boxes",
+                f"calls={inflight_calls!r}",
+            )
+            check(
+                "singleflight foreground receives identical payload from prefetch",
+                json.loads(sf_fg_resp.text) == json.loads(sf_prefetch_resp.text),
+                f"fg={sf_fg_resp.text!r}, prefetch={sf_prefetch_resp.text!r}",
+            )
+
+            # 3) Edge case: if an active prefetch times out, joined foreground falls through with foreground timeout.
+            labeler._identify_result_cache.clear()
+            labeler._identify_inflight.clear()
+            timeout_calls: list[dict] = []
+            timeout_prefetch_started = asyncio.Event()
+            release_timeout_prefetch = asyncio.Event()
+
+            async def fake_run_cv_prefetch_timeout_then_fg_ok(fn, *args, timeout_sec=None, **kwargs):
+                timeout_calls.append({
+                    "name": getattr(fn, "__name__", str(fn)),
+                    "timeout_sec": timeout_sec,
+                })
+                if len(timeout_calls) == 1:
+                    timeout_prefetch_started.set()
+                    await asyncio.wait_for(release_timeout_prefetch.wait(), timeout=2.0)
+                    raise TimeoutError("synthetic prefetch timeout")
+                return SimpleNamespace(
+                    results=[{
+                        "crop_idx": 0,
+                        "candidates": [{"name": "Biscuit", "score": 0.93, "refs": []}],
+                    }]
+                )
+
+            with patch.object(labeler.V, "warm_labeler_refs", side_effect=fake_noop_async), \
+                    patch.object(labeler, "_ensure_photo_crop_index_cache", side_effect=fake_noop_async), \
+                    patch.object(labeler, "_schedule_ref_crop_warm"), \
+                    patch.object(labeler.labeler_cache, "get_cached_image_async", side_effect=fake_cached_image), \
+                    patch.object(labeler, "_run_labeler_cv", side_effect=fake_run_cv_prefetch_timeout_then_fg_ok):
+                to_prefetch_task = asyncio.create_task(labeler.post_identify(FakeRequest({
+                    "serial": 2003,
+                    "boxes": ["0.5 0.5 0.4 0.4"],
+                    "prefetch": True,
+                })))
+                await asyncio.wait_for(timeout_prefetch_started.wait(), timeout=2.0)
+                to_fg_task = asyncio.create_task(labeler.post_identify(FakeRequest({
+                    "serial": 2003,
+                    "boxes": ["0.5 0.5 0.4 0.4"],
+                    "prefetch": False,
+                })))
+                await asyncio.sleep(0.02)
+                release_timeout_prefetch.set()
+                to_prefetch_resp, to_fg_resp = await asyncio.wait_for(
+                    asyncio.gather(to_prefetch_task, to_fg_task),
+                    timeout=2.0,
+                )
+
+            check("timed-out prefetch returns 504", to_prefetch_resp.status == 504, f"status={to_prefetch_resp.status}")
+            check("joined foreground falls through and returns 200 after prefetch timeout", to_fg_resp.status == 200, f"status={to_fg_resp.status}")
+            check(
+                "prefetch used prefetch timeout and foreground fallback used foreground timeout",
+                len(timeout_calls) == 2
+                and timeout_calls[0]["timeout_sec"] == labeler._IDENTIFY_PREFETCH_TIMEOUT_SEC
+                and timeout_calls[1]["timeout_sec"] == labeler._IDENTIFY_TIMEOUT_SEC,
+                f"calls={timeout_calls!r}",
+            )
+        finally:
+            labeler._identify_prefetch_timeout_streak = orig_streak
+            labeler._identify_prefetch_backoff_until_mono = orig_backoff
+            labeler._identify_result_cache.clear()
+            labeler._identify_inflight.clear()
+
+    asyncio.run(run())
+
+
 if __name__ == "__main__":
+    test_identify_prefetch_shares_cache_and_singleflight_with_foreground()
+    test_item_context_cache_signature_and_reuse()
+    test_post_identify_avoids_sync_has_local_photo()
+    test_post_refine_and_detect_offload_and_o1_serial_lookup()
+    test_manual_candidates_singleflight()
     raise SystemExit(main())

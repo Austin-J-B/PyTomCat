@@ -117,6 +117,9 @@ async function testSaveSurvivesModeSwitchAndTeardown() {
         syncPendingUnloadWarning: () => { unloadSyncCalls += 1; },
     };
 
+    context.boxEditRevision ??= 0;
+    context.scheduleCanvasDraw ??= () => context.drawCanvas?.();
+    context.updateInfo ??= () => {};
     vm.createContext(context);
     vm.runInContext([
         extract('ensureLabelerRequestController'),
@@ -203,7 +206,10 @@ async function testPreclaimDeduplication() {
             handleSessionExpired: () => { expiredCalls += 1; context.sessionExpired = true; },
         };
 
-        vm.createContext(context);
+        context.boxEditRevision ??= 0;
+    context.scheduleCanvasDraw ??= () => context.drawCanvas?.();
+    context.updateInfo ??= () => {};
+    vm.createContext(context);
         vm.runInContext([
             extract('getApiErrorStatus'),
             extract('isNoImageApiError'),
@@ -335,6 +341,9 @@ async function testAuth401StopsRetriesAndTimers() {
         clearCanvas: () => {},
     };
 
+    context.boxEditRevision ??= 0;
+    context.scheduleCanvasDraw ??= () => context.drawCanvas?.();
+    context.updateInfo ??= () => {};
     vm.createContext(context);
     vm.runInContext([
         extract('getApiErrorStatus'),
@@ -398,10 +407,337 @@ async function testAuth401StopsRetriesAndTimers() {
     assert.equal(claimAcquireCalls, 1);
 }
 
+function createDetectorHarness(overrides = {}) {
+    const apiCalls = [];
+    const warmCalls = [];
+    const waitCalls = [];
+    const statuses = [];
+    const autoSkips = [];
+    const detectPrefetch = new Map();
+    let drawCalls = 0;
+    let updateInfoCalls = 0;
+
+    const context = {
+        Array,
+        Boolean,
+        Error,
+        Math,
+        Map,
+        Number,
+        Object,
+        Set,
+        String,
+        DETECTOR_MANUAL_REFINE_PASSES: 1,
+        labelerActive: true,
+        labelerMode: 'detect',
+        loadCurrentItemModeToken: 1,
+        currentSerial: 101,
+        currentItem: { serial: 101, url: 'https://example.com/101.jpg' },
+        currentBoxes: [],
+        currentSamMaskTiles: [],
+        currentLabels: [],
+        selectedBoxIdx: 0,
+        boxesTouched: false,
+        boxEditRevision: 0,
+        detectorRequestToken: 0,
+        detectAutoRefineInFlight: new Set(),
+        detectExtraRefinedSerials: new Set(),
+        detectPrefetch,
+        apiPost: async (endpoint, payload, opts) => {
+            const gate = deferred();
+            apiCalls.push({ endpoint, payload, opts, gate });
+            return gate.promise;
+        },
+        warmCachedImage: async (serial) => {
+            const gate = deferred();
+            warmCalls.push({ serial, gate });
+            return gate.promise;
+        },
+        waitMs: async (ms) => {
+            const gate = deferred();
+            waitCalls.push({ ms, gate });
+            return gate.promise;
+        },
+        parseYoloBoxes: (text) => {
+            if (!text || !String(text).trim()) return [];
+            return String(text).trim().split('\n').map((line) => {
+                const [cx, cy, w, h] = line.trim().split(/\s+/).map(Number);
+                return { cx, cy, w, h };
+            });
+        },
+        normalizeSamMaskTiles: (tiles) => (Array.isArray(tiles) ? tiles.slice() : []),
+        detectRefineSucceeded: (diag, count) => count > 0 && diag?.ok !== false,
+        _getDetectEntry: (key) => detectPrefetch.get(String(key)) || null,
+        setDetectEntry: (key, raw, refined, ready, diag, polygons, tiles) => {
+            detectPrefetch.set(String(key), { raw, refined, ready, diag, polygons, tiles });
+        },
+        getDrawParams: () => ({ imgW: 1000, imgH: 800, scale: 1 }),
+        drawCanvas: () => { drawCalls += 1; },
+        setStatus: (msg) => { statuses.push(msg); },
+        updateInfo: () => { updateInfoCalls += 1; },
+        autoSkipCurrentItem: (reason, extra) => { autoSkips.push({ reason, extra }); },
+        ...overrides,
+    };
+
+    context.boxEditRevision ??= 0;
+    context.scheduleCanvasDraw ??= () => context.drawCanvas?.();
+    context.updateInfo ??= () => {};
+    vm.createContext(context);
+    vm.runInContext([
+        extract('isNoImageApiError'),
+        extract('isAbortApiError'),
+        extract('beginDetectorRequestContext'),
+        extract('isDetectorRequestStale'),
+        extract('runDetection'),
+        extract('runSamRefine'),
+        extract('autoRefineCurrent'),
+        extract('nudgeBox'),
+        extract('addBox'),
+        extract('deleteSelectedBox'),
+    ].join('\n'), context);
+
+    return {
+        context,
+        apiCalls,
+        warmCalls,
+        waitCalls,
+        statuses,
+        autoSkips,
+        detectPrefetch,
+        get drawCalls() { return drawCalls; },
+        get updateInfoCalls() { return updateInfoCalls; },
+    };
+}
+
+async function testAdvanceDuringDetection() {
+    const h = createDetectorHarness();
+    const { context } = h;
+
+    const detectA = context.runDetection();
+    assert.equal(h.apiCalls.length, 1);
+    assert.equal(h.apiCalls[0].endpoint, '/api/labeler/detect');
+    assert.equal(h.apiCalls[0].payload.serial, 101);
+    assert.equal(h.apiCalls[0].payload.url, 'https://example.com/101.jpg');
+
+    // User advances to photo B before photo A detection finishes.
+    context.currentSerial = 202;
+    context.currentItem = { serial: 202, url: 'https://example.com/202.jpg' };
+    const photoBBoxes = [{ cx: 0.3, cy: 0.4, w: 0.2, h: 0.2 }];
+    const photoBTiles = [{ tile: 'b-tile' }];
+    context.currentBoxes = photoBBoxes.map((b) => ({ ...b }));
+    context.currentSamMaskTiles = photoBTiles.slice();
+    context.selectedBoxIdx = 0;
+    context.boxesTouched = false;
+    context.boxEditRevision += 1;
+    context.setDetectEntry('202', '0.3 0.4 0.2 0.2', '0.3 0.4 0.2 0.2', true, null, [], photoBTiles);
+    h.statuses.push('Ready - sn202');
+
+    // Photo A resolves late.
+    h.apiCalls[0].gate.resolve({
+        boxes_yolo: '0.5 0.5 0.4 0.4',
+        raw_boxes_yolo: '0.5 0.5 0.4 0.4',
+        sam_refined: true,
+        sam_mask_tiles: [{ tile: 'a-tile' }],
+    });
+    await detectA;
+
+    assert.deepEqual(context.currentBoxes, photoBBoxes);
+    assert.deepEqual(context.currentSamMaskTiles, photoBTiles);
+    assert.equal(h.detectPrefetch.get('202').refined, '0.3 0.4 0.2 0.2');
+    assert.equal(h.detectPrefetch.has('101'), false);
+    assert.equal(context.detectExtraRefinedSerials.has('101'), false);
+    assert.equal(context.detectExtraRefinedSerials.has('202'), false);
+    assert.equal(h.statuses.at(-1), 'Ready - sn202');
+    assert.equal(h.drawCalls, 0);
+    assert.equal(h.updateInfoCalls, 0);
+}
+
+async function testAdvanceDuringDetectionRetryAndStaleNoImageSkip() {
+    // 1. Advance during retry loop stops subsequent warm/wait/retry calls and uses captured serial.
+    const h = createDetectorHarness();
+    const { context } = h;
+
+    const detectA = context.runDetection();
+    assert.equal(h.apiCalls.length, 1);
+
+    // First attempt fails with no-image error.
+    h.apiCalls[0].gate.reject(new ApiError('API error: 400 No image available', { status: 400 }));
+    await new Promise((resolve) => setImmediate(resolve));
+
+    assert.equal(h.warmCalls.length, 1);
+    assert.equal(h.warmCalls[0].serial, 101);
+
+    // Advance to photo B while warmCachedImage is awaiting.
+    context.currentSerial = 202;
+    context.currentItem = { serial: 202, url: 'https://example.com/202.jpg' };
+    context.currentBoxes = [{ cx: 0.2, cy: 0.2, w: 0.1, h: 0.1 }];
+    context.boxEditRevision += 1;
+    h.statuses.push('Ready - sn202');
+
+    h.warmCalls[0].gate.resolve();
+    await detectA;
+
+    assert.equal(h.waitCalls.length, 0, 'Must not call waitMs after becoming stale');
+    assert.equal(h.apiCalls.length, 1, 'Must not issue retry detect after becoming stale');
+    assert.equal(h.autoSkips.length, 0, 'Must not auto-skip photo B');
+    assert.equal(h.statuses.at(-1), 'Ready - sn202');
+    assert.deepEqual(context.currentBoxes, [{ cx: 0.2, cy: 0.2, w: 0.1, h: 0.1 }]);
+
+    // 2. Stale no-image error on initial call after advancing never calls autoSkipCurrentItem.
+    const h2 = createDetectorHarness();
+    const detectA2 = h2.context.runDetection();
+    h2.context.currentSerial = 303;
+    h2.context.currentItem = { serial: 303, url: 'https://example.com/303.jpg' };
+    h2.context.boxEditRevision += 1;
+    h2.statuses.push('Ready - sn303');
+
+    h2.apiCalls[0].gate.reject(new ApiError('API error: 400 No image available', { status: 400 }));
+    await detectA2;
+
+    assert.equal(h2.warmCalls.length, 0);
+    assert.equal(h2.autoSkips.length, 0);
+    assert.equal(h2.statuses.at(-1), 'Ready - sn303');
+}
+
+async function testManualEditDuringSamRefineDiscardsStaleResponse() {
+    for (const editKind of ['nudge', 'add', 'delete']) {
+        const initialBoxes = [
+            { cx: 0.5, cy: 0.5, w: 0.3, h: 0.3 },
+            { cx: 0.2, cy: 0.2, w: 0.1, h: 0.1 },
+        ];
+        const h = createDetectorHarness({
+            currentBoxes: initialBoxes.map((b) => ({ ...b })),
+            currentSamMaskTiles: [null, null],
+            currentLabels: ['', ''],
+        });
+        const { context } = h;
+        const revBefore = context.boxEditRevision;
+
+        const refinePromise = context.runSamRefine();
+        assert.equal(h.apiCalls.length, 1);
+        assert.equal(h.apiCalls[0].endpoint, '/api/labeler/refine');
+
+        if (editKind === 'nudge') {
+            context.nudgeBox('br', 20, 10);
+        } else if (editKind === 'add') {
+            context.addBox();
+        } else {
+            context.deleteSelectedBox();
+        }
+        assert.equal(context.boxEditRevision, revBefore + 1, `Expected ${editKind} to increment boxEditRevision`);
+        const boxesAfterEdit = context.currentBoxes.map((b) => ({ ...b }));
+        const statusAfterEdit = h.statuses.at(-1);
+        const drawsAfterEdit = h.drawCalls;
+
+        h.apiCalls[0].gate.resolve({
+            boxes_yolo: '0.8 0.8 0.1 0.1',
+            sam_mask_tiles: [{ tile: 'stale-refine' }],
+            refine_diag: { ok: true },
+        });
+        await refinePromise;
+
+        assert.deepEqual(context.currentBoxes.map((b) => ({ ...b })), boxesAfterEdit, `Manual ${editKind} must be preserved`);
+        assert.equal(h.detectPrefetch.has('101'), false, `Stale refine after ${editKind} must not write cache`);
+        assert.equal(context.detectExtraRefinedSerials.has('101'), false);
+        assert.equal(h.statuses.at(-1), statusAfterEdit);
+        assert.equal(h.drawCalls, drawsAfterEdit);
+    }
+}
+
+async function testManualEditBeforeSamRefineAppliesRefinement() {
+    const h = createDetectorHarness({
+        currentBoxes: [{ cx: 0.5, cy: 0.5, w: 0.3, h: 0.3 }],
+        currentSamMaskTiles: [null],
+    });
+    const { context } = h;
+
+    // User manually nudges the box first (boxesTouched becomes true).
+    context.nudgeBox('br', 20, 10);
+    assert.equal(context.boxesTouched, true);
+    assert.equal(context.boxEditRevision, 1);
+
+    // Then user presses 'e' to refine the edited box, with no further edits while in flight.
+    const refinePromise = context.runSamRefine();
+    assert.equal(h.apiCalls.length, 1);
+    assert.equal(h.apiCalls[0].endpoint, '/api/labeler/refine');
+
+    h.apiCalls[0].gate.resolve({
+        boxes_yolo: '0.52 0.51 0.31 0.31',
+        sam_mask_tiles: [{ tile: 'refined-tile' }],
+        refine_diag: { ok: true },
+    });
+    await refinePromise;
+
+    assert.deepEqual(context.currentBoxes, [{ cx: 0.52, cy: 0.51, w: 0.31, h: 0.31 }]);
+    assert.deepEqual(context.currentSamMaskTiles, [{ tile: 'refined-tile' }]);
+    assert.equal(h.detectPrefetch.get('101').refined, '0.52 0.51 0.31 0.31');
+    assert.equal(context.detectExtraRefinedSerials.has('101'), true);
+    assert.equal(h.statuses.at(-1), 'Refined 1 box(es)');
+    assert.equal(h.updateInfoCalls, 1);
+}
+
+async function testModeSwitchAndTeardownDuringDetectorFlows() {
+    // 1. Mode switch during autoRefineCurrent drops response and cleans up in-flight tracking.
+    const hAuto = createDetectorHarness({
+        currentBoxes: [{ cx: 0.4, cy: 0.4, w: 0.2, h: 0.2 }],
+        currentSamMaskTiles: [null],
+    });
+    const autoPromise = hAuto.context.autoRefineCurrent();
+    assert.equal(hAuto.apiCalls.length, 1);
+    assert.equal(hAuto.context.detectAutoRefineInFlight.has('101'), true);
+
+    hAuto.context.labelerMode = 'classify';
+    hAuto.context.loadCurrentItemModeToken += 1;
+    hAuto.statuses.push('Switching to classify...');
+
+    hAuto.apiCalls[0].gate.resolve({
+        boxes_yolo: '0.9 0.9 0.1 0.1',
+        sam_mask_tiles: [{ tile: 'stale-auto' }],
+        refine_diag: { ok: true },
+    });
+    await autoPromise;
+
+    assert.equal(hAuto.context.detectAutoRefineInFlight.has('101'), false);
+    assert.deepEqual(hAuto.context.currentBoxes, [{ cx: 0.4, cy: 0.4, w: 0.2, h: 0.2 }]);
+    assert.equal(hAuto.detectPrefetch.has('101'), false);
+    assert.equal(hAuto.context.detectExtraRefinedSerials.has('101'), false);
+    assert.equal(hAuto.statuses.at(-1), 'Switching to classify...');
+    assert.equal(hAuto.drawCalls, 0);
+
+    // 2. Teardown / aborted failures during runDetection and runSamRefine exit silently.
+    const hDetect = createDetectorHarness();
+    const detectPromise = hDetect.context.runDetection();
+    hDetect.context.labelerActive = false;
+    hDetect.context.loadCurrentItemModeToken += 1;
+    const detectStatusBefore = hDetect.statuses.at(-1);
+    hDetect.apiCalls[0].gate.reject(new ApiError('API request canceled', { code: 'aborted' }));
+    await detectPromise;
+    assert.equal(hDetect.autoSkips.length, 0);
+    assert.equal(hDetect.statuses.at(-1), detectStatusBefore);
+
+    const hRefine = createDetectorHarness({
+        currentBoxes: [{ cx: 0.4, cy: 0.4, w: 0.2, h: 0.2 }],
+        currentSamMaskTiles: [null],
+    });
+    const refinePromise = hRefine.context.runSamRefine();
+    hRefine.context.labelerActive = false;
+    hRefine.context.loadCurrentItemModeToken += 1;
+    const refineStatusBefore = hRefine.statuses.at(-1);
+    hRefine.apiCalls[0].gate.reject(new ApiError('API request canceled', { code: 'aborted' }));
+    await refinePromise;
+    assert.equal(hRefine.statuses.at(-1), refineStatusBefore);
+    assert.equal(hRefine.detectPrefetch.has('101'), false);
+}
+
 async function main() {
     await testSaveSurvivesModeSwitchAndTeardown();
     await testPreclaimDeduplication();
     await testAuth401StopsRetriesAndTimers();
+    await testAdvanceDuringDetection();
+    await testAdvanceDuringDetectionRetryAndStaleNoImageSkip();
+    await testManualEditDuringSamRefineDiscardsStaleResponse();
+    await testManualEditBeforeSamRefineAppliesRefinement();
+    await testModeSwitchAndTeardownDuringDetectorFlows();
     console.log('labeler lifecycle guards: all checks passed');
 }
 

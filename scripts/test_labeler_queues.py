@@ -150,6 +150,14 @@ def main() -> int:
         check(f"{scan.__name__}: header only", [], scan([HEADER], no_claims, "me"))
         check(f"{scan.__name__}: no rows", [], scan([], no_claims, "me"))
 
+    print("\n[8] warm queue items exclude rejected detect rows and carry classify boxes")
+    warm_detect = labeler._queue_items_from_rows(TABLE, mode="detect")
+    check("warm detect excludes rejected rows", [101, 108], serials(warm_detect))
+    warm_classify = labeler._queue_items_from_rows(TABLE, mode="classify")
+    check("warm classify carries boxes for identify pre-warm",
+          True,
+          all(bool(item.get("boxes")) for item in warm_classify) and 103 in serials(warm_classify))
+
     print("\n" + "=" * 70)
     if FAILURES:
         print(f"{len(FAILURES)} failure(s).")

@@ -263,6 +263,14 @@ def test_sam_refine_one_box_downscale_and_rescale() -> None:
                 guard_box=guard_box,
             )
 
+            batch_boxes, _, _, _ = V._sam_refine_boxes_batch(
+                img_array, [list(prompt_box)], detector_boxes=[list(detector_box)],
+                guard_boxes=[list(guard_box)],
+            )
+            check("batch path preserves oversized crop scaling",
+                  len(captured_sam) == 2 and batch_boxes[0] == chosen_box,
+                  f"calls={len(captured_sam)} boxes={batch_boxes}")
+
         check(
             "landscape guard crop 2048x1024 downscaled to 1024x512 on ModalBackend",
             captured_sam[-1]["size"] == (1024, 512),

@@ -170,6 +170,8 @@ _gallery_snapshot: _GallerySnapshot = _make_gallery_snapshot(
     cat_indices=_gallery_cat_indices,
 )
 _gallery_root_hints: Optional[List[Path]] = None
+_gallery_version_seq: int = 0
+_gallery_loaded_signature: str = ""
 _device: Optional[Any] = None  #a torch.device, set only by local model paths
 _half: bool = False
 _font: Optional[Any] = None
@@ -204,6 +206,10 @@ _CROP_NUM_PATTERN = re.compile(
 _RERANK_ENABLED = str(os.getenv("LABELER_RERANK_ENABLED", "1")).strip().lower() in {"1", "true", "yes", "on"}
 _RERANK_TOP_N = max(1, int(os.getenv("LABELER_RERANK_TOP_N", "15") or "15"))
 _RERANK_HFLIP = str(os.getenv("LABELER_RERANK_HFLIP", "0")).strip().lower() in {"1", "true", "yes", "on"}
+_RERANK_EMBED_BATCH_SIZE = max(
+    1,
+    int(os.getenv("LABELER_RERANK_EMBED_BATCH_SIZE", "48") or "48"),
+)
 _LABELER_REF_SEARCH_POOL = max(5, int(os.getenv("LABELER_REF_SEARCH_POOL", "250") or "250"))
 _DEFAULT_LABELER_REF_BUILD_WORKERS = max(4, min(32, int(os.cpu_count() or 8)))
 _LABELER_REF_BUILD_WORKERS = max(
@@ -504,6 +510,7 @@ def _rank_unique_candidates_for_similarity(
     *,
     crop: Optional[Image.Image] = None,
     rerank: bool = True,
+    rerank_embs: Optional[np.ndarray] = None,
     gallery: Optional[_GallerySnapshot] = None,
 ) -> List[Tuple[str, float, float]]:
     """Return one scored row per cat, optionally reranked, sorted best-first."""
@@ -548,9 +555,19 @@ def _rank_unique_candidates_for_similarity(
             rows.append((cat_name, base_conf, base_conf))
             seen.add(cat_name)
 
-    if bool(rerank) and bool(_RERANK_ENABLED) and crop is not None and rows:
+    if bool(rerank) and bool(_RERANK_ENABLED) and rows and (rerank_embs is not None or crop is not None):
         rerank_pool = [name for name, _, _ in rows[: min(len(rows), int(_RERANK_TOP_N))]]
-        reranked = _rerank_scores_for_crop(crop, rerank_pool, gallery=snap)
+        if rerank_embs is not None:
+            base_scores = {name: base_conf for name, _, base_conf in rows}
+            reranked = _rerank_scores_from_embeddings(
+                rerank_embs,
+                rerank_pool,
+                base_scores=base_scores,
+                gallery=snap,
+            )
+        else:
+            assert crop is not None
+            reranked = _rerank_scores_for_crop(crop, rerank_pool, gallery=snap)
         if reranked:
             updated: List[Tuple[str, float, float]] = []
             for name, _, base_conf in rows:
@@ -936,6 +953,25 @@ def _ensure_encoder() -> None:
             _clf = None
 
 
+def _compute_gallery_file_signature(path_str: str) -> str:
+    """Return a cheap path+mtime+size signature for a gallery file on disk."""
+    target = str(path_str or "").strip()
+    if not target:
+        return ""
+    try:
+        st = Path(target).stat()
+        return f"{target}:{int(st.st_mtime_ns)}:{int(st.st_size)}"
+    except Exception:
+        return target
+
+
+def gallery_version_token() -> str:
+    """Return a cheap in-memory version token for the active gallery."""
+    target = str(getattr(settings, "cv_gallery_path", "") or "").strip()
+    snap = _current_gallery_snapshot()
+    return f"v{int(_gallery_version_seq)}:{target}:{_gallery_loaded_signature}:{len(snap.names)}"
+
+
 def _load_gallery_snapshot(path: Optional[str] = None) -> Tuple[_GallerySnapshot, str]:
     """Read and build a complete immutable gallery snapshot without acquiring locks."""
     target = str(path if path else (settings.cv_gallery_path or "")).strip()
@@ -973,6 +1009,7 @@ def _ensure_gallery() -> None:
     Always local regardless of CV backend. The matmul against this gallery is
     cheap CPU work and the data is what gets re-published by gallery retrain.
     """
+    global _gallery_version_seq, _gallery_loaded_signature
     #No device needed: the gallery and its scoring are numpy. Local
     #model paths set the device themselves, in _ensure_encoder.
     if _current_gallery_snapshot().emb is not None:
@@ -984,6 +1021,8 @@ def _ensure_gallery() -> None:
             snapshot, gallery_target = _load_gallery_snapshot()
             settings.cv_gallery_path = str(gallery_target)
             _publish_gallery_snapshot(snapshot)
+            _gallery_version_seq += 1
+            _gallery_loaded_signature = _compute_gallery_file_signature(gallery_target)
             log_action("viz_gallery_load_info", "gallery_ready", f"cats={len(set(snapshot.names))}; gallery={gallery_target}")
         except Exception as e:
             log_action("viz_gallery_load_error", f"type={type(e).__name__}", str(e))
@@ -1043,15 +1082,22 @@ def _prep_tensor(pil: Image.Image) -> "Tensor":
     return tfm(pil)
 
 
-def _rerank_variant_crops(crop: Image.Image) -> List[Image.Image]:
+def _rerank_variant_crops(
+    crop: Image.Image,
+    *,
+    include_base: bool = True,
+) -> List[Image.Image]:
     """Build rotation + optional mirror variants of a crop as PIL images.
 
     Returning PIL (not tensors) lets the backend own preprocessing — required
     so ModalBackend can ship JPEG bytes rather than raw normalized tensors.
+    When ``include_base`` is False, the unmirrored 0-degree crop is omitted so
+    callers that already embedded the base crop do not encode and send it twice.
     """
     variants: List[Image.Image] = []
     for angle in _RERANK_ANGLES:
-        if abs(float(angle)) < 1e-6:
+        is_zero = abs(float(angle)) < 1e-6
+        if is_zero:
             rotated = crop
         else:
             try:
@@ -1063,10 +1109,74 @@ def _rerank_variant_crops(crop: Image.Image) -> List[Image.Image]:
                 )
             except Exception:
                 rotated = crop.rotate(float(angle), expand=False)
-        variants.append(rotated)
+        if include_base or not is_zero:
+            variants.append(rotated)
         if _RERANK_HFLIP:
             variants.append(ImageOps.mirror(rotated))
     return variants
+
+
+def _embed_crops_batched(
+    crops: List[Image.Image],
+    *,
+    batch_size: Optional[int] = None,
+) -> np.ndarray:
+    """Embed PIL crops in one backend RPC, chunking only above the GPU batch cap."""
+    from .backend import get_backend
+
+    if not crops:
+        return np.zeros((0, 512), dtype=np.float32)
+
+    backend = get_backend()
+    limit = max(1, int(batch_size if batch_size is not None else _RERANK_EMBED_BATCH_SIZE))
+    if len(crops) <= limit:
+        return _as_embeddings(backend.embed_crops(crops))
+
+    out: List[np.ndarray] = []
+    for i in range(0, len(crops), limit):
+        chunk = crops[i:i + limit]
+        try:
+            out.append(_as_embeddings(backend.embed_crops(chunk)))
+        except RuntimeError as e:
+            if "out of memory" not in str(e).lower():
+                raise
+            _empty_cuda_cache()
+            for c in chunk:
+                out.append(_as_embeddings(backend.embed_crops([c])))
+    return np.concatenate(out, axis=0) if out else np.zeros((0, 512), dtype=np.float32)
+
+
+def _rerank_scores_from_embeddings(
+    rerank_embs: np.ndarray,
+    candidate_names: List[str],
+    base_scores: Optional[dict[str, float]] = None,
+    *,
+    gallery: Optional[_GallerySnapshot] = None,
+) -> dict[str, float]:
+    """Return max similarity per candidate cat across base_conf and precomputed variant embeddings."""
+    if not candidate_names:
+        return {}
+    snap = gallery if gallery is not None else _current_gallery_snapshot()
+    if snap.emb is None:
+        return {}
+
+    q = _as_embeddings(rerank_embs)
+    has_variants = q.ndim == 2 and q.shape[0] > 0
+
+    out: dict[str, float] = {}
+    for name in candidate_names:
+        best: Optional[float] = None
+        if base_scores is not None and name in base_scores:
+            best = float(base_scores[name])
+        if has_variants:
+            idxs = snap.cat_indices.get(name)
+            if idxs is not None and idxs.size > 0:
+                sim = q @ snap.emb[idxs].T
+                variant_max = float(sim.max())
+                best = variant_max if best is None else max(best, variant_max)
+        if best is not None:
+            out[name] = best
+    return out
 
 
 def _rerank_scores_for_crop(
@@ -1657,18 +1767,53 @@ def identify(image_bytes: bytes) -> IdentifyResult:
         query_embs = _as_embeddings(emb_list)
         similarities = query_embs @ gallery.emb.T
 
-        # Rerank now goes through backend.embed_crops which works on both
-        # LocalBackend and ModalBackend (Phase 3a). On Modal it costs one
-        # extra round-trip per detected cat — acceptable for the quality gain.
-        candidate_rows_by_crop = [
-            _rank_unique_candidates_for_similarity(
-                similarities[i],
-                crop=tile_crops[i] if i < len(tile_crops) else None,
-                rerank=True,
-                gallery=gallery,
-            )
-            for i in range(len(detections))
-        ]
+        # Batch all non-zero (and mirrored, if enabled) rerank variants across
+        # detections into at most one embed_crops RPC instead of N sequential calls.
+        variant_crops: List[Image.Image] = []
+        variant_slices: List[Tuple[int, int]] = []
+        try:
+            if bool(_RERANK_ENABLED):
+                for crop in tile_crops:
+                    variants = _rerank_variant_crops(crop, include_base=False)
+                    start = len(variant_crops)
+                    variant_crops.extend(variants)
+                    variant_slices.append((start, len(variant_crops)))
+                emb_dim = int(query_embs.shape[1]) if query_embs.ndim == 2 else 512
+                all_variant_embs = (
+                    _embed_crops_batched(variant_crops)
+                    if variant_crops
+                    else np.zeros((0, emb_dim), dtype=np.float32)
+                )
+            else:
+                all_variant_embs = None
+
+            candidate_rows_by_crop = [
+                _rank_unique_candidates_for_similarity(
+                    similarities[i],
+                    crop=None,
+                    rerank=True,
+                    rerank_embs=(
+                        all_variant_embs[variant_slices[i][0]:variant_slices[i][1]]
+                        if all_variant_embs is not None and i < len(variant_slices)
+                        else None
+                    ),
+                    gallery=gallery,
+                )
+                for i in range(len(detections))
+            ]
+        finally:
+            for crop in variant_crops:
+                try:
+                    crop.close()
+                except Exception:
+                    pass
+            variant_crops.clear()
+            for crop in tile_crops:
+                try:
+                    crop.close()
+                except Exception:
+                    pass
+            tile_crops.clear()
         candidate_rows_by_crop = _apply_identify_station_prior(candidate_rows_by_crop)
         assigned_names = _assign_unique_cat_names(candidate_rows_by_crop)
 
@@ -1898,10 +2043,22 @@ def identify_boxes(
     if not tile_crops:
         return IdentifyResult(boxed_jpeg=b"", results=[])
 
+    extra_variants: List[Image.Image] = []
     try:
         embed_t0 = time.perf_counter()
-        from .backend import get_backend
-        query_embs = _as_embeddings(get_backend().embed_crops(tile_crops))
+        do_rerank = bool(rerank) and bool(_RERANK_ENABLED)
+        all_crops: List[Image.Image] = list(tile_crops)
+        variant_slices: List[Tuple[int, int]] = []
+        if do_rerank:
+            for crop in tile_crops:
+                variants = _rerank_variant_crops(crop, include_base=False)
+                start = len(all_crops)
+                all_crops.extend(variants)
+                extra_variants.extend(variants)
+                variant_slices.append((start, len(all_crops)))
+
+        all_embs = _embed_crops_batched(all_crops)
+        query_embs = all_embs[:len(tile_crops)]
         #The scoring is numpy on the CPU, so there is no device to come back from.
         #This used to matmul on the GPU and then copy the result down, because each
         #.item() in the ranking loop below blocked on pending GPU work.
@@ -1912,8 +2069,13 @@ def identify_boxes(
         candidate_rows_by_crop = [
             _rank_unique_candidates_for_similarity(
                 similarities_cpu[i],
-                crop=tile_crops[i] if i < len(tile_crops) else None,
-                rerank=bool(rerank),
+                crop=None,
+                rerank=do_rerank,
+                rerank_embs=(
+                    all_embs[variant_slices[i][0]:variant_slices[i][1]]
+                    if do_rerank and i < len(variant_slices)
+                    else None
+                ),
                 gallery=gallery,
             )
             for i in range(similarities_cpu.shape[0])
@@ -1925,6 +2087,12 @@ def identify_boxes(
         )
         rank_ms = (time.perf_counter() - rank_t0) * 1000.0
     finally:
+        for crop in extra_variants:
+            try:
+                crop.close()
+            except Exception:
+                pass
+        extra_variants.clear()
         for crop in tile_crops:
             try:
                 crop.close()
@@ -3139,6 +3307,114 @@ def _mask_crop_to_overlay_tile(
         return {}
 
 
+def _sam_box_fallback_diag(reason: str) -> Dict[str, Any]:
+    return {
+        "candidate_masks": 0,
+        "accepted_masks": 0,
+        "guard_rejections": 0,
+        "selected_source": "fallback",
+        "fallback_reason": reason,
+        "clipped": False,
+        "outside_guard_ratio": 0.0,
+        "detector_mask_ratio": 0.0,
+        "detector_coverage": 0.0,
+        "area_ratio": 1.0,
+    }
+
+
+def _select_sam_box_from_masks(
+    masks_data: Any,
+    *,
+    detector_box: Tuple[float, float, float, float],
+    guard_box: Tuple[float, float, float, float],
+    rel_detector: Tuple[float, float, float, float],
+    gx1: int,
+    gy1: int,
+    crop_w: int,
+    crop_h: int,
+    img_w: int,
+    img_h: int,
+    scaled_w: Optional[int] = None,
+    scaled_h: Optional[int] = None,
+    rel_detector_scaled: Optional[Tuple[float, float, float, float]] = None,
+) -> Tuple[Tuple[float, float, float, float], Dict[str, Any]]:
+    import numpy as np
+
+    if getattr(masks_data, "size", 0) == 0:
+        return detector_box, _sam_box_fallback_diag("no_masks")
+
+    eff_w = int(scaled_w) if scaled_w is not None else int(crop_w)
+    eff_h = int(scaled_h) if scaled_h is not None else int(crop_h)
+    eff_rel_detector = rel_detector_scaled if rel_detector_scaled is not None else rel_detector
+    dx1, dy1, dx2, dy2 = _int_box_bounds(eff_rel_detector, eff_w, eff_h)
+    detector_area = max(1.0, _box_area(eff_rel_detector))
+    scale_x = (float(crop_w) / float(eff_w)) if eff_w > 0 else 1.0
+    scale_y = (float(crop_h) / float(eff_h)) if eff_h > 0 else 1.0
+    candidates: List[Dict[str, Any]] = []
+    for mask_idx in range(int(masks_data.shape[0])):
+        mask = masks_data[mask_idx].astype(bool)
+        rows = np.any(mask, axis=1)
+        cols = np.any(mask, axis=0)
+        if not (np.any(rows) and np.any(cols)):
+            continue
+
+        detector_pixels = int(np.count_nonzero(mask[dy1:dy2, dx1:dx2]))
+        mask_area = int(np.count_nonzero(mask))
+        if mask_area <= 0:
+            continue
+
+        rmin, rmax = np.where(rows)[0][[0, -1]]
+        cmin, cmax = np.where(cols)[0][[0, -1]]
+        local_box = (
+            float(cmin),
+            float(rmin),
+            float(cmax + 1),
+            float(rmax + 1),
+        )
+        abs_box = (
+            float(gx1) + local_box[0] * scale_x,
+            float(gy1) + local_box[1] * scale_y,
+            float(gx1) + local_box[2] * scale_x,
+            float(gy1) + local_box[3] * scale_y,
+        )
+        area_ratio = _box_area(local_box) / detector_area if detector_area > 0 else 0.0
+        detector_mask_ratio = float(detector_pixels) / float(mask_area)
+        detector_coverage = float(detector_pixels) / float(detector_area)
+        candidates.append({
+            "box": abs_box,
+            "polygon": _mask_to_abs_polygon(
+                mask,
+                offset_x=float(gx1),
+                offset_y=float(gy1),
+                scale_x=scale_x,
+                scale_y=scale_y,
+            ),
+            "mask_tile": _mask_crop_to_overlay_tile(
+                mask,
+                local_box=local_box,
+                offset_x=float(gx1),
+                offset_y=float(gy1),
+                scale_x=scale_x,
+                scale_y=scale_y,
+            ),
+            "outside_guard_ratio": 0.0,
+            "detector_mask_ratio": detector_mask_ratio,
+            "detector_coverage": detector_coverage,
+            "area_ratio": area_ratio,
+            "clipped": False,
+        })
+
+    chosen_box, chosen_diag = _choose_guarded_sam_box(
+        detector_box,
+        guard_box,
+        candidates,
+        overlap_threshold=float(_LABELER_SAM_TIGHT_OVERLAP_RATIO),
+    )
+    if chosen_box is None:
+        return detector_box, chosen_diag
+    return _clip_box_xyxy(chosen_box, img_w, img_h), chosen_diag
+
+
 def _sam_refine_one_box(
     img_array: Any,
     prompt_box: Tuple[float, float, float, float],
@@ -3146,38 +3422,15 @@ def _sam_refine_one_box(
     detector_box: Tuple[float, float, float, float],
     guard_box: Tuple[float, float, float, float],
 ) -> Tuple[Tuple[float, float, float, float], Dict[str, Any]]:
-    import numpy as np
     img_h = int(getattr(img_array, "shape", [0, 0])[0] or 0)
     img_w = int(getattr(img_array, "shape", [0, 0])[1] or 0)
     gx1, gy1, gx2, gy2 = _int_box_bounds(guard_box, img_w, img_h)
     if gx2 <= gx1 or gy2 <= gy1:
-        return detector_box, {
-            "candidate_masks": 0,
-            "accepted_masks": 0,
-            "guard_rejections": 0,
-            "selected_source": "fallback",
-            "fallback_reason": "invalid_guard_crop",
-            "clipped": False,
-            "outside_guard_ratio": 0.0,
-            "detector_mask_ratio": 0.0,
-            "detector_coverage": 0.0,
-            "area_ratio": 1.0,
-        }
+        return detector_box, _sam_box_fallback_diag("invalid_guard_crop")
 
     crop = img_array[gy1:gy2, gx1:gx2]
     if getattr(crop, "size", 0) == 0:
-        return detector_box, {
-            "candidate_masks": 0,
-            "accepted_masks": 0,
-            "guard_rejections": 0,
-            "selected_source": "fallback",
-            "fallback_reason": "empty_guard_crop",
-            "clipped": False,
-            "outside_guard_ratio": 0.0,
-            "detector_mask_ratio": 0.0,
-            "detector_coverage": 0.0,
-            "area_ratio": 1.0,
-        }
+        return detector_box, _sam_box_fallback_diag("empty_guard_crop")
 
     rel_prompt = (
         float(prompt_box[0]) - float(gx1),
@@ -3255,100 +3508,23 @@ def _sam_refine_one_box(
         raise
     except Exception as e:
         log_action("viz_sam_box_error", "error", str(e))
-        return detector_box, {
-            "candidate_masks": 0,
-            "accepted_masks": 0,
-            "guard_rejections": 0,
-            "selected_source": "fallback",
-            "fallback_reason": "sam_error",
-            "clipped": False,
-            "outside_guard_ratio": 0.0,
-            "detector_mask_ratio": 0.0,
-            "detector_coverage": 0.0,
-            "area_ratio": 1.0,
-        }
+        return detector_box, _sam_box_fallback_diag("sam_error")
 
-    if getattr(masks_data, "size", 0) == 0:
-        return detector_box, {
-            "candidate_masks": 0,
-            "accepted_masks": 0,
-            "guard_rejections": 0,
-            "selected_source": "fallback",
-            "fallback_reason": "no_masks",
-            "clipped": False,
-            "outside_guard_ratio": 0.0,
-            "detector_mask_ratio": 0.0,
-            "detector_coverage": 0.0,
-            "area_ratio": 1.0,
-        }
-
-    dx1, dy1, dx2, dy2 = _int_box_bounds(rel_detector_scaled, scaled_w, scaled_h)
-    detector_area = max(1.0, _box_area(rel_detector_scaled))
-    scale_x = (float(crop_w) / float(scaled_w)) if scaled_w > 0 else 1.0
-    scale_y = (float(crop_h) / float(scaled_h)) if scaled_h > 0 else 1.0
-    candidates: List[Dict[str, Any]] = []
-    for mask_idx in range(int(masks_data.shape[0])):
-        mask = masks_data[mask_idx].astype(bool)
-        rows = np.any(mask, axis=1)
-        cols = np.any(mask, axis=0)
-        if not (np.any(rows) and np.any(cols)):
-            continue
-
-        detector_pixels = int(np.count_nonzero(mask[dy1:dy2, dx1:dx2]))
-        mask_area = int(np.count_nonzero(mask))
-        if mask_area <= 0:
-            continue
-
-        rmin, rmax = np.where(rows)[0][[0, -1]]
-        cmin, cmax = np.where(cols)[0][[0, -1]]
-        local_box = (
-            float(cmin),
-            float(rmin),
-            float(cmax + 1),
-            float(rmax + 1),
-        )
-        abs_box = (
-            float(gx1) + local_box[0] * scale_x,
-            float(gy1) + local_box[1] * scale_y,
-            float(gx1) + local_box[2] * scale_x,
-            float(gy1) + local_box[3] * scale_y,
-        )
-        area_ratio = _box_area(local_box) / detector_area if detector_area > 0 else 0.0
-        detector_mask_ratio = float(detector_pixels) / float(mask_area)
-        detector_coverage = float(detector_pixels) / float(detector_area)
-        candidates.append({
-            "box": abs_box,
-            "polygon": _mask_to_abs_polygon(
-                mask,
-                offset_x=float(gx1),
-                offset_y=float(gy1),
-                scale_x=scale_x,
-                scale_y=scale_y,
-            ),
-            "mask_tile": _mask_crop_to_overlay_tile(
-                mask,
-                local_box=local_box,
-                offset_x=float(gx1),
-                offset_y=float(gy1),
-                scale_x=scale_x,
-                scale_y=scale_y,
-            ),
-            "outside_guard_ratio": 0.0,
-            "detector_mask_ratio": detector_mask_ratio,
-            "detector_coverage": detector_coverage,
-            "area_ratio": area_ratio,
-            "clipped": False,
-        })
-
-    chosen_box, chosen_diag = _choose_guarded_sam_box(
-        detector_box,
-        guard_box,
-        candidates,
-        overlap_threshold=float(_LABELER_SAM_TIGHT_OVERLAP_RATIO),
+    return _select_sam_box_from_masks(
+        masks_data,
+        detector_box=detector_box,
+        guard_box=guard_box,
+        rel_detector=rel_detector,
+        gx1=gx1,
+        gy1=gy1,
+        crop_w=crop_w,
+        crop_h=crop_h,
+        img_w=img_w,
+        img_h=img_h,
+        scaled_w=scaled_w,
+        scaled_h=scaled_h,
+        rel_detector_scaled=rel_detector_scaled,
     )
-    if chosen_box is None:
-        return detector_box, chosen_diag
-    return _clip_box_xyxy(chosen_box, img_w, img_h), chosen_diag
 
 
 def _sam_refine_boxes_batch(
@@ -3357,6 +3533,8 @@ def _sam_refine_boxes_batch(
     *,
     detector_boxes: Optional[List[List[float]]] = None,
     guard_boxes: Optional[List[List[float]]] = None,
+    img: Optional[Image.Image] = None,
+    raw_bytes: Optional[bytes] = None,
 ) -> Tuple[
     List[Tuple[float, float, float, float]],
     List[Dict[str, Any]],
@@ -3364,7 +3542,10 @@ def _sam_refine_boxes_batch(
     List[Dict[str, Any]],
 ]:
     """Use SAM to refine detector boxes while keeping outputs inside guard rails."""
-    _ensure_sam()
+    from .backend import get_backend, ModalBackend
+
+    sam_max_dim = int(getattr(settings, "cv_sam_max_dim", 1024) or 0)
+
     det_boxes = [
         [float(v) for v in (detector_boxes[i] if detector_boxes and i < len(detector_boxes) else prompt_boxes[i])]
         for i in range(len(prompt_boxes))
@@ -3373,7 +3554,16 @@ def _sam_refine_boxes_batch(
         [float(v) for v in (guard_boxes[i] if guard_boxes and i < len(guard_boxes) else det_boxes[i])]
         for i in range(len(prompt_boxes))
     ]
-    if _sam is None:
+
+    backend = get_backend()
+    sam_avail_fn = getattr(backend, "is_sam_available", None)
+    if callable(sam_avail_fn):
+        sam_available = bool(sam_avail_fn())
+    else:
+        # Backward compatibility for minimal test stubs that do not inherit CVBackend.
+        sam_available = hasattr(backend, "sam_refine_crops_batch") or hasattr(backend, "sam_refine_crop")
+
+    if not sam_available:
         diags = [
             {
                 "box_index": int(i),
@@ -3392,22 +3582,125 @@ def _sam_refine_boxes_batch(
             for i in range(len(det_boxes))
         ]
         return [tuple(pb) for pb in det_boxes], diags, [[] for _ in range(len(det_boxes))], [{} for _ in range(len(det_boxes))]
-    refined_boxes: List[Tuple[float, float, float, float]] = []
-    polygons: List[List[Tuple[float, float]]] = []
-    mask_tiles: List[Dict[str, Any]] = []
-    diags: List[Dict[str, Any]] = []
+
     img_h = int(getattr(img_array, "shape", [0, 0])[0] or 0)
     img_w = int(getattr(img_array, "shape", [0, 0])[1] or 0)
+    n_boxes = len(prompt_boxes)
+
+    per_box_results: List[Optional[Tuple[Tuple[float, float, float, float], Dict[str, Any]]]] = [None] * n_boxes
+    valid_entries: List[Dict[str, Any]] = []
 
     for i, prompt_box in enumerate(prompt_boxes):
         detector_box = _clip_box_xyxy(det_boxes[i], img_w, img_h)
         guard_box = _clip_box_xyxy(grd_boxes[i], img_w, img_h)
-        chosen_box, chosen_diag = _sam_refine_one_box(
-            img_array,
-            tuple(float(v) for v in prompt_box),
-            detector_box=detector_box,
-            guard_box=guard_box,
+        gx1, gy1, gx2, gy2 = _int_box_bounds(guard_box, img_w, img_h)
+        if gx2 <= gx1 or gy2 <= gy1:
+            per_box_results[i] = (detector_box, _sam_box_fallback_diag("invalid_guard_crop"))
+            continue
+
+        crop = img_array[gy1:gy2, gx1:gx2]
+        if getattr(crop, "size", 0) == 0:
+            per_box_results[i] = (detector_box, _sam_box_fallback_diag("empty_guard_crop"))
+            continue
+
+        crop_h = int(getattr(crop, "shape", [0, 0])[0] or 0)
+        crop_w = int(getattr(crop, "shape", [0, 0])[1] or 0)
+        # The batch RPC slices full-resolution crops. Preserve the configured
+        # per-crop bound and inverse coordinate transform for oversized inputs.
+        if isinstance(backend, ModalBackend) and 0 < sam_max_dim < max(crop_w, crop_h):
+            per_box_results[i] = _sam_refine_one_box(
+                img_array, prompt_box, detector_box=detector_box, guard_box=guard_box,
+            )
+            continue
+        rel_prompt = _clip_box_xyxy(
+            (
+                float(prompt_box[0]) - float(gx1),
+                float(prompt_box[1]) - float(gy1),
+                float(prompt_box[2]) - float(gx1),
+                float(prompt_box[3]) - float(gy1),
+            ),
+            crop_w,
+            crop_h,
         )
+        rel_detector = _clip_box_xyxy(
+            (
+                float(detector_box[0]) - float(gx1),
+                float(detector_box[1]) - float(gy1),
+                float(detector_box[2]) - float(gx1),
+                float(detector_box[3]) - float(gy1),
+            ),
+            crop_w,
+            crop_h,
+        )
+        valid_entries.append({
+            "box_idx": i,
+            "prompt_box": tuple(float(v) for v in prompt_box),
+            "detector_box": detector_box,
+            "guard_box": guard_box,
+            "guard_bounds": (gx1, gy1, gx2, gy2),
+            "crop_w": crop_w,
+            "crop_h": crop_h,
+            "rel_prompt": rel_prompt,
+            "rel_detector": rel_detector,
+        })
+
+    if valid_entries:
+        batch_fn = getattr(backend, "sam_refine_crops_batch", None)
+        if callable(batch_fn):
+            crop_prompts = [
+                (entry["guard_bounds"], list(entry["rel_prompt"]))
+                for entry in valid_entries
+            ]
+            try:
+                batch_masks = batch_fn(
+                    img if img is not None else img_array,
+                    crop_prompts,
+                    raw_bytes=raw_bytes,
+                )
+            except TimeoutError:
+                raise
+            except Exception as e:
+                log_action("viz_sam_box_error", "error", str(e))
+                batch_masks = None
+
+            if batch_masks is None:
+                for entry in valid_entries:
+                    per_box_results[entry["box_idx"]] = (
+                        entry["detector_box"],
+                        _sam_box_fallback_diag("sam_error"),
+                    )
+            else:
+                for entry_idx, entry in enumerate(valid_entries):
+                    masks_data = batch_masks[entry_idx] if entry_idx < len(batch_masks) else None
+                    gx1, gy1, _gx2, _gy2 = entry["guard_bounds"]
+                    per_box_results[entry["box_idx"]] = _select_sam_box_from_masks(
+                        masks_data,
+                        detector_box=entry["detector_box"],
+                        guard_box=entry["guard_box"],
+                        rel_detector=entry["rel_detector"],
+                        gx1=gx1,
+                        gy1=gy1,
+                        crop_w=entry["crop_w"],
+                        crop_h=entry["crop_h"],
+                        img_w=img_w,
+                        img_h=img_h,
+                    )
+        else:
+            # Compatibility path for minimal test stubs that only implement sam_refine_crop.
+            for entry in valid_entries:
+                per_box_results[entry["box_idx"]] = _sam_refine_one_box(
+                    img_array,
+                    entry["prompt_box"],
+                    detector_box=entry["detector_box"],
+                    guard_box=entry["guard_box"],
+                )
+
+    refined_boxes: List[Tuple[float, float, float, float]] = []
+    polygons: List[List[Tuple[float, float]]] = []
+    mask_tiles: List[Dict[str, Any]] = []
+    diags: List[Dict[str, Any]] = []
+    for i in range(n_boxes):
+        chosen_box, chosen_diag = per_box_results[i]
         refined_boxes.append(chosen_box)
         polygons.append([
             (float(x), float(y))
@@ -3428,6 +3721,7 @@ def _refine_absolute_boxes_with_diagnostics(
     boxes: List[Tuple[float, float, float, float]],
     *,
     passes: int = 1,
+    raw_bytes: Optional[bytes] = None,
 ) -> RefineBoxesResult:
     img_w, img_h = img.size
     detector_boxes = [
@@ -3472,6 +3766,8 @@ def _refine_absolute_boxes_with_diagnostics(
             [list(b) for b in current_prompt_boxes],
             detector_boxes=[list(b) for b in detector_boxes],
             guard_boxes=[list(b) for b in guard_boxes],
+            img=img,
+            raw_bytes=raw_bytes,
         )
         for diag in diags:
             diag["pass"] = int(pass_idx + 1)
@@ -3512,6 +3808,7 @@ def detect_with_sam(image_bytes: bytes) -> DetectWithSamResult:
         img_array,
         [d.xyxy for d in dets],
         passes=1,
+        raw_bytes=image_bytes,
     )
     refined_boxes = refine_result.boxes
 
@@ -3571,6 +3868,7 @@ def refine_boxes_with_diagnostics(
                 img_array,
                 absolute_boxes,
                 passes=passes,
+                raw_bytes=image_bytes,
             )
         finally:
             del img_array
@@ -3655,6 +3953,7 @@ def detect_and_refine_with_diagnostics(
                     img_array,
                     raw_boxes_abs,
                     passes=passes,
+                    raw_bytes=image_bytes,
                 )
         except Exception as e:
             raise InlineSamRefineError(
@@ -3707,6 +4006,7 @@ def get_all_cats() -> List[str]:
 def refresh_gallery(path: Optional[str] = None) -> dict:
     """Reload gallery tensors from disk without waiting for process restart."""
     global _labeler_ref_cache, _labeler_ref_ready, _labeler_ref_task
+    global _gallery_version_seq, _gallery_loaded_signature
     global _labeler_ref_progress_total, _labeler_ref_progress_built
     global _manual_ref_cache, _manual_ref_ready, _manual_ref_task, _manual_ref_progress_total, _manual_ref_progress_built, _manual_ref_per_cat
     global _thumb_cache, _resolved_gallery_path_cache, _gallery_crop_roots
@@ -3716,6 +4016,8 @@ def refresh_gallery(path: Optional[str] = None) -> dict:
         with _gallery_lock:
             settings.cv_gallery_path = str(target)
             _publish_gallery_snapshot(snapshot)
+            _gallery_version_seq += 1
+            _gallery_loaded_signature = _compute_gallery_file_signature(target)
             # Force ref cache rebuild against newest gallery.
             _labeler_ref_cache = {}
             _labeler_ref_ready = False

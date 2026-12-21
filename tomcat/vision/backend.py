@@ -27,7 +27,7 @@ import threading
 import time
 from abc import ABC, abstractmethod
 from contextlib import contextmanager
-from typing import Any, Dict, List, Optional, TYPE_CHECKING
+from typing import Any, Dict, List, Optional, Tuple, TYPE_CHECKING
 
 from PIL import Image
 
@@ -91,6 +91,25 @@ def _can_passthrough_jpeg(
             return True
     except Exception:
         return False
+
+
+def _decode_sam_mask_pngs(mask_pngs: Any) -> "np.ndarray":
+    """Decode a list of single-channel PNG mask payloads into a [N, H, W] bool array."""
+    import numpy as np
+
+    if not mask_pngs:
+        return np.zeros((0, 0, 0), dtype=bool)
+    masks = []
+    for png in mask_pngs:
+        try:
+            with Image.open(io.BytesIO(png)) as im:
+                m = np.asarray(im.convert("L"))
+            masks.append(m > 127)
+        except Exception:
+            continue
+    if not masks:
+        return np.zeros((0, 0, 0), dtype=bool)
+    return np.stack(masks, axis=0)
 
 
 class CVBackend(ABC):
@@ -167,12 +186,35 @@ class CVBackend(ABC):
         """
 
     @abstractmethod
+    def is_sam_available(self) -> bool:
+        """True when SAM2 refinement is available on this backend.
+
+        LocalBackend ensures local SAM2 weights are loaded; ModalBackend
+        returns True without importing torch or loading local weights.
+        """
+
+    @abstractmethod
     def sam_refine_crop(self, crop_bytes: bytes, prompt_box: List[float]) -> Any:
         """Run SAM2 on one crop with one box prompt.
 
         Returns a numpy [N, H, W] uint8/bool array of candidate masks. The
         caller applies guard-rail selection logic locally so this interface
         stays narrow (raw masks only).
+        """
+
+    @abstractmethod
+    def sam_refine_crops_batch(
+        self,
+        img: Any,
+        crop_prompts: List[Tuple[Tuple[int, int, int, int], List[float]]],
+        *,
+        raw_bytes: Optional[bytes] = None,
+    ) -> List[Any]:
+        """Run SAM2 on multiple guard crops from one working image.
+
+        `img` may be a PIL Image or an RGB numpy array. `crop_prompts` is a
+        list of `(guard_box_xyxy_int, rel_prompt_box_xyxy_float)` items.
+        Returns one numpy [N, H, W] bool array of candidate masks per item.
         """
 
 
@@ -256,6 +298,12 @@ class LocalBackend(CVBackend):
                 with autocast_ctx:
                     return V._clf(batch)
 
+    def is_sam_available(self) -> bool:
+        from . import vision as V
+
+        V._ensure_sam()
+        return V._sam is not None
+
     def sam_refine_crop(self, crop_bytes: bytes, prompt_box: List[float]) -> Any:
         import numpy as np
         import torch
@@ -279,6 +327,58 @@ class LocalBackend(CVBackend):
                     half=use_half,
                 )
         return V._extract_sam_masks(results)
+
+    def sam_refine_crops_batch(
+        self,
+        img: Any,
+        crop_prompts: List[Tuple[Tuple[int, int, int, int], List[float]]],
+        *,
+        raw_bytes: Optional[bytes] = None,
+    ) -> List[Any]:
+        import numpy as np
+        import torch
+
+        from . import vision as V
+
+        if not crop_prompts:
+            return []
+        V._ensure_sam()
+        if V._sam is None:
+            return [np.zeros((0, 0, 0), dtype=bool) for _ in crop_prompts]
+
+        img_array = (
+            img
+            if isinstance(img, np.ndarray)
+            else np.asarray(img.convert("RGB"))
+        )
+        img_h = int(img_array.shape[0])
+        img_w = int(img_array.shape[1])
+        use_half = bool(
+            V._half and V._device is not None and V._device.type == "cuda"
+        )
+        out: List[Any] = []
+        with torch.inference_mode():
+            for guard_box, rel_prompt in crop_prompts:
+                gx1 = max(0, min(img_w, int(guard_box[0])))
+                gy1 = max(0, min(img_h, int(guard_box[1])))
+                gx2 = max(0, min(img_w, int(guard_box[2])))
+                gy2 = max(0, min(img_h, int(guard_box[3])))
+                if gx2 <= gx1 or gy2 <= gy1:
+                    out.append(np.zeros((0, 0, 0), dtype=bool))
+                    continue
+                crop = img_array[gy1:gy2, gx1:gx2]
+                if getattr(crop, "size", 0) == 0:
+                    out.append(np.zeros((0, 0, 0), dtype=bool))
+                    continue
+                with V._sam_lock:
+                    results = V._sam(
+                        crop,
+                        bboxes=[list(rel_prompt)],
+                        verbose=False,
+                        half=use_half,
+                    )
+                out.append(V._extract_sam_masks(results))
+        return out
 
     def detect_and_embed(
         self,
@@ -394,6 +494,28 @@ class ModalBackend(CVBackend):
             log_action("modal_cv_timeout", method_name, f"call_id={call.object_id}")
             raise TimeoutError(f"Modal {method_name} exceeded the CV request budget") from e
 
+    def _invoke_with_half(self, method_name: str, *args, **kwargs):
+        from ..config import settings
+
+        try:
+            return self._invoke(
+                method_name,
+                *args,
+                half=bool(settings.cv_half),
+                **kwargs,
+            )
+        except Exception as e:
+            # A bot can briefly be newer than the deployed Modal class.
+            # Retry only when the old method rejects the new optional flag.
+            message = str(e).lower()
+            unsupported_half = "half" in message and any(
+                marker in message
+                for marker in ("unexpected keyword", "unexpected argument", "got an unexpected")
+            )
+            if not unsupported_half:
+                raise
+            return self._invoke(method_name, *args, **kwargs)
+
     def detect_and_embed(
         self,
         image_bytes: bytes,
@@ -403,7 +525,7 @@ class ModalBackend(CVBackend):
         pad_pct: float,
     ) -> Dict[str, Any]:
         self._ensure_connected()
-        return self._invoke(
+        return self._invoke_with_half(
             "detect_and_embed",
             image_bytes,
             conf=conf,
@@ -456,7 +578,7 @@ class ModalBackend(CVBackend):
         detect_only = getattr(self._instance, "detect_only", None)
         if detect_only is not None:
             try:
-                result = self._invoke(
+                result = self._invoke_with_half(
                     "detect_only",
                     image_bytes, conf=conf, detect_imgsz=detect_imgsz
                 )
@@ -531,49 +653,127 @@ class ModalBackend(CVBackend):
                 if rgb is not c:
                     rgb.close()
             crop_bytes.append(buf.getvalue())
-        embs = self._invoke("embed_crops", crop_bytes)
+        embs = self._invoke_with_half("embed_crops", crop_bytes)
         return np.asarray(embs, dtype=np.float32)
 
+    def is_sam_available(self) -> bool:
+        # SAM2 runs on Modal; never import torch or load local weights here.
+        return True
+
     def sam_refine_crop(self, crop_bytes: bytes, prompt_box: List[float]) -> Any:
+        self._ensure_connected()
+        mask_pngs = self._invoke_with_half(
+            "sam_refine_crop",
+            crop_bytes,
+            list(prompt_box),
+        )
+        return _decode_sam_mask_pngs(mask_pngs)
+
+    def sam_refine_crops_batch(
+        self,
+        img: Any,
+        crop_prompts: List[Tuple[Tuple[int, int, int, int], List[float]]],
+        *,
+        raw_bytes: Optional[bytes] = None,
+    ) -> List[Any]:
         import numpy as np
-        from PIL import Image
         from ..config import settings
 
-        self._ensure_connected()
+        if not crop_prompts:
+            return []
+
+        created_pil = not isinstance(img, Image.Image)
+        pil_img = Image.fromarray(img) if created_pil else img
         try:
-            mask_pngs = self._invoke(
-                "sam_refine_crop",
-                crop_bytes,
-                list(prompt_box),
-                half=bool(settings.cv_half),
-            )
-        except Exception as e:
-            # A bot can briefly be newer than the deployed Modal class.
-            # Retry only when the old method rejects the new optional flag.
-            message = str(e).lower()
-            unsupported_half = "half" in message and any(
-                marker in message
-                for marker in ("unexpected keyword", "unexpected argument", "got an unexpected")
-            )
-            if not unsupported_half:
-                raise
-            mask_pngs = self._invoke(
-                "sam_refine_crop",
-                crop_bytes,
-                list(prompt_box),
-            )
-        if not mask_pngs:
-            return np.zeros((0, 0, 0), dtype=bool)
-        masks = []
-        for png in mask_pngs:
-            try:
-                m = np.asarray(Image.open(io.BytesIO(png)).convert("L"))
-                masks.append(m > 127)
-            except Exception:
-                continue
-        if not masks:
-            return np.zeros((0, 0, 0), dtype=bool)
-        return np.stack(masks, axis=0)
+            max_dim = int(settings.cv_max_image_dim or 0)
+            if _can_passthrough_jpeg(raw_bytes, pil_img, max_dim):
+                image_bytes = bytes(raw_bytes)
+            else:
+                buf = io.BytesIO()
+                rgb = pil_img if pil_img.mode == "RGB" else pil_img.convert("RGB")
+                try:
+                    rgb.save(buf, format="JPEG", quality=92)
+                finally:
+                    if rgb is not pil_img:
+                        try:
+                            rgb.close()
+                        except Exception:
+                            pass
+                image_bytes = buf.getvalue()
+
+            wire_prompts = [
+                ([int(v) for v in guard_box], [float(v) for v in rel_prompt])
+                for guard_box, rel_prompt in crop_prompts
+            ]
+
+            self._ensure_connected()
+            batch_method = getattr(self._instance, "sam_refine_crops_batch", None)
+            mask_groups = None
+            if batch_method is not None:
+                try:
+                    mask_groups = self._invoke(
+                        "sam_refine_crops_batch",
+                        image_bytes,
+                        wire_prompts,
+                        half=bool(settings.cv_half),
+                    )
+                except Exception as e:
+                    message = str(e).lower()
+                    missing_method = isinstance(e, (AttributeError, NotImplementedError)) or (
+                        "sam_refine_crops_batch" in message
+                        and any(
+                            token in message
+                            for token in ("not found", "does not exist", "no such method")
+                        )
+                    )
+                    if not missing_method:
+                        raise
+                    mask_groups = None
+
+            if mask_groups is None:
+                # Rolling-deploy fallback: older Modal container without sam_refine_crops_batch.
+                fallback_out: List[Any] = []
+                rgb = pil_img if pil_img.mode == "RGB" else pil_img.convert("RGB")
+                try:
+                    for guard_box, rel_prompt in crop_prompts:
+                        gx1, gy1, gx2, gy2 = (
+                            int(guard_box[0]),
+                            int(guard_box[1]),
+                            int(guard_box[2]),
+                            int(guard_box[3]),
+                        )
+                        crop = rgb.crop((gx1, gy1, gx2, gy2))
+                        try:
+                            cbuf = io.BytesIO()
+                            crop.save(cbuf, format="JPEG", quality=92)
+                            fallback_out.append(
+                                self.sam_refine_crop(cbuf.getvalue(), list(rel_prompt))
+                            )
+                        finally:
+                            try:
+                                crop.close()
+                            except Exception:
+                                pass
+                finally:
+                    if rgb is not pil_img:
+                        try:
+                            rgb.close()
+                        except Exception:
+                            pass
+                return fallback_out
+
+            return [
+                _decode_sam_mask_pngs(mask_groups[i])
+                if i < len(mask_groups)
+                else np.zeros((0, 0, 0), dtype=bool)
+                for i in range(len(crop_prompts))
+            ]
+        finally:
+            if created_pil:
+                try:
+                    pil_img.close()
+                except Exception:
+                    pass
 
     def ping(self) -> Dict[str, Any]:
         """Hit the deployed app's ping endpoint to keep a container warm."""

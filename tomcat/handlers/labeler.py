@@ -27,6 +27,7 @@ import contextvars
 import sys
 import threading
 import traceback
+from collections import deque
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import List, Dict, Any, Optional, Tuple, Set
@@ -99,6 +100,147 @@ _LABELER_CV_EXECUTOR = ThreadPoolExecutor(
     max_workers=2,
     thread_name_prefix="labeler-cv",
 )
+_CV_SCHEDULER_MAX_SLOTS = 2
+_CV_SCHEDULER_MAX_BACKGROUND_SLOTS = 1
+
+
+class _LabelerCVBusyError(Exception):
+    """Raised when background CV capacity is saturated or foreground traffic is waiting."""
+
+
+class _LabelerCVScheduler:
+    """Priority-aware CV slot scheduler matching the two-worker CV executor.
+
+    Foreground requests ('foreground') can occupy both CV slots. Background
+    requests ('background', e.g. prefetch and startup detector warmup) are
+    capped at one slot so at least one worker remains available for incoming
+    foreground work. Whenever a slot frees, queued foreground waiters always
+    wake ahead of queued background waiters.
+    """
+
+    def __init__(self, max_slots: int = 2, max_background_slots: int = 1) -> None:
+        self._max_slots = max(1, int(max_slots))
+        self._max_bg_slots = max(1, min(self._max_slots, int(max_background_slots)))
+        self._active_fg = 0
+        self._active_bg = 0
+        self._fg_waiters: deque[asyncio.Future] = deque()
+        self._bg_waiters: deque[asyncio.Future] = deque()
+
+    @staticmethod
+    def _normalize_priority(priority: str) -> str:
+        return "background" if str(priority or "").strip().lower() == "background" else "foreground"
+
+    @staticmethod
+    def _live_waiter_count(waiters: deque[asyncio.Future]) -> int:
+        return sum(1 for fut in waiters if not fut.done())
+
+    def _prune_waiters(self) -> None:
+        while self._fg_waiters and self._fg_waiters[0].done():
+            self._fg_waiters.popleft()
+        while self._bg_waiters and self._bg_waiters[0].done():
+            self._bg_waiters.popleft()
+
+    def background_busy(self) -> bool:
+        self._prune_waiters()
+        return (
+            (self._active_fg + self._active_bg) >= self._max_slots
+            or self._active_bg >= self._max_bg_slots
+            or self._live_waiter_count(self._fg_waiters) > 0
+        )
+
+    async def acquire(self, priority: str = "foreground", fast_reject: bool = False) -> str:
+        tier = self._normalize_priority(priority)
+        self._prune_waiters()
+        active_total = self._active_fg + self._active_bg
+        fg_waiting = self._live_waiter_count(self._fg_waiters)
+
+        if tier == "foreground":
+            if active_total < self._max_slots and fg_waiting == 0:
+                self._active_fg += 1
+                return tier
+            waiters = self._fg_waiters
+        else:
+            if fast_reject and self.background_busy():
+                raise _LabelerCVBusyError("Background CV capacity is busy")
+            bg_waiting = self._live_waiter_count(self._bg_waiters)
+            if (
+                active_total < self._max_slots
+                and self._active_bg < self._max_bg_slots
+                and fg_waiting == 0
+                and bg_waiting == 0
+            ):
+                self._active_bg += 1
+                return tier
+            waiters = self._bg_waiters
+
+        loop = asyncio.get_running_loop()
+        fut: asyncio.Future = loop.create_future()
+        waiters.append(fut)
+        try:
+            await fut
+        except BaseException:
+            if not fut.done():
+                fut.cancel()
+            try:
+                waiters.remove(fut)
+            except ValueError:
+                pass
+            if fut.done() and not fut.cancelled() and fut.exception() is None:
+                self.release(tier)
+            raise
+        return tier
+
+    def release(self, priority: str) -> None:
+        tier = self._normalize_priority(priority)
+        if tier == "background":
+            self._active_bg = max(0, self._active_bg - 1)
+        else:
+            self._active_fg = max(0, self._active_fg - 1)
+        self._dispatch()
+
+    def _dispatch(self) -> None:
+        self._prune_waiters()
+        while (self._active_fg + self._active_bg) < self._max_slots and self._fg_waiters:
+            fut = self._fg_waiters.popleft()
+            if fut.done():
+                continue
+            self._active_fg += 1
+            fut.set_result(True)
+
+        if self._live_waiter_count(self._fg_waiters) > 0:
+            return
+
+        while (
+            (self._active_fg + self._active_bg) < self._max_slots
+            and self._active_bg < self._max_bg_slots
+            and self._bg_waiters
+        ):
+            fut = self._bg_waiters.popleft()
+            if fut.done():
+                continue
+            self._active_bg += 1
+            fut.set_result(True)
+
+    def snapshot(self) -> Dict[str, int]:
+        self._prune_waiters()
+        fg_waiters = self._live_waiter_count(self._fg_waiters)
+        bg_waiters = self._live_waiter_count(self._bg_waiters)
+        return {
+            "max_slots": int(self._max_slots),
+            "max_background_slots": int(self._max_bg_slots),
+            "active_foreground": int(self._active_fg),
+            "active_background": int(self._active_bg),
+            "active_total": int(self._active_fg + self._active_bg),
+            "queued_foreground": int(fg_waiters),
+            "queued_background": int(bg_waiters),
+            "queued_total": int(fg_waiters + bg_waiters),
+        }
+
+
+_labeler_cv_scheduler = _LabelerCVScheduler(
+    max_slots=_CV_SCHEDULER_MAX_SLOTS,
+    max_background_slots=_CV_SCHEDULER_MAX_BACKGROUND_SLOTS,
+)
 # Queue candidate parsing is cheap but scans the full metadata table. Keep one
 # worker reserved so a burst of blocking CV RPCs cannot make queue refresh wait
 # behind unrelated image and network work in the default executor.
@@ -138,33 +280,63 @@ async def _run_labeler_executor(
     return await loop.run_in_executor(executor, context.run, invoke)
 
 
+async def _notify_modal_activity_safe() -> None:
+    """Bump the Modal keep-warm window. No-op on local backend / keep-warm off."""
+    try:
+        from ..vision.backend import notify_modal_activity
+        await notify_modal_activity()
+    except Exception as e:
+        log_action("modal_keep_warm_notify_error", f"err={type(e).__name__}", str(e))
+
+
 async def _run_labeler_cv(
     fn: Any,
     *args: Any,
     timeout_sec: Optional[float] = None,
+    priority: str = "foreground",
+    fast_reject: bool = False,
     **kwargs: Any,
 ) -> Any:
     """Run model inference on the bounded labeler CV executor."""
-    if timeout_sec is None:
-        return await _run_labeler_executor(_LABELER_CV_EXECUTOR, "cv", fn, *args, **kwargs)
-
-    from ..vision.backend import remote_call_deadline
-
-    deadline = time.monotonic() + max(0.0, float(timeout_sec))
-
-    def run_with_deadline(*inner_args: Any, **inner_kwargs: Any) -> Any:
-        with remote_call_deadline(deadline):
-            return fn(*inner_args, **inner_kwargs)
-
-    run_with_deadline.__name__ = getattr(fn, "__name__", "call")
-    run_with_deadline.__qualname__ = getattr(fn, "__qualname__", run_with_deadline.__name__)
-    return await _run_labeler_executor(
-        _LABELER_CV_EXECUTOR,
-        "cv",
-        run_with_deadline,
-        *args,
-        **kwargs,
+    scheduler = _labeler_cv_scheduler
+    tier = await scheduler.acquire(
+        priority=priority,
+        fast_reject=fast_reject,
     )
+
+    async def execute() -> Any:
+        await _notify_modal_activity_safe()
+        if timeout_sec is None:
+            return await _run_labeler_executor(_LABELER_CV_EXECUTOR, "cv", fn, *args, **kwargs)
+
+        from ..vision.backend import remote_call_deadline
+
+        deadline = time.monotonic() + max(0.0, float(timeout_sec))
+
+        def run_with_deadline(*inner_args: Any, **inner_kwargs: Any) -> Any:
+            with remote_call_deadline(deadline):
+                return fn(*inner_args, **inner_kwargs)
+
+        run_with_deadline.__name__ = getattr(fn, "__name__", "call")
+        run_with_deadline.__qualname__ = getattr(fn, "__qualname__", run_with_deadline.__name__)
+        return await _run_labeler_executor(
+            _LABELER_CV_EXECUTOR,
+            "cv",
+            run_with_deadline,
+            *args,
+            **kwargs,
+        )
+
+    # Cancellation of the HTTP request cannot stop a running executor thread.
+    # Keep its slot until completion, including after the caller times out.
+    def finished(task: asyncio.Task) -> None:
+        scheduler.release(tier)
+        if not task.cancelled():
+            task.exception()
+
+    worker = asyncio.create_task(execute())
+    worker.add_done_callback(finished)
+    return await asyncio.shield(worker)
 
 
 async def _run_labeler_queue_scan(fn: Any, *args: Any, **kwargs: Any) -> Any:
@@ -838,7 +1010,9 @@ def _labeler_runtime_snapshot() -> Dict[str, Any]:
         },
         "memory": _process_memory_snapshot(),
         "claims": _claim_snapshot(),
+        "cv_scheduler": _labeler_cv_scheduler.snapshot(),
         "inflight": {
+            "detect_singleflight": int(len(_detect_inflight)),
             "identify_singleflight": int(len(_identify_inflight)),
             "manual_singleflight": int(len(_manual_inflight)),
             "quality_eval": int(len(_classify_quality_inflight)),
@@ -852,7 +1026,7 @@ def _labeler_runtime_snapshot() -> Dict[str, Any]:
         "warm_generation": int(_warm_generation),
         "warm_generation_grace": int(_WARM_GENERATION_GRACE),
     }
-_CV_RESULT_TTL_SEC = max(5.0, float(os.getenv("LABELER_CV_RESULT_TTL_SEC", "180") or "180"))
+_CV_RESULT_TTL_SEC = max(5.0, float(os.getenv("LABELER_CV_RESULT_TTL_SEC", "3600") or "3600"))
 _DETECT_RESULT_CACHE_MAX = max(50, int(os.getenv("LABELER_DETECT_RESULT_CACHE_MAX", "1000") or "1000"))
 _REFINE_RESULT_CACHE_MAX = max(50, int(os.getenv("LABELER_REFINE_RESULT_CACHE_MAX", "1200") or "1200"))
 _IDENTIFY_RESULT_CACHE_MAX = max(50, int(os.getenv("LABELER_IDENTIFY_RESULT_CACHE_MAX", "900") or "900"))
@@ -963,6 +1137,14 @@ _detect_result_cache: Dict[str, Tuple[float, Dict[str, Any]]] = {}
 _refine_result_cache: Dict[str, Tuple[float, Dict[str, Any]]] = {}
 _identify_result_cache: Dict[str, Tuple[float, Dict[str, Any]]] = {}
 _manual_result_cache: Dict[str, Tuple[float, Dict[str, Any]]] = {}
+_detect_inflight_lock = asyncio.Lock()
+_detect_inflight: Dict[str, asyncio.Future] = {}
+#serial -> CV result cache keys, so flagging/clearing a serial evicts only its
+#own cached detect/refine/identify/manual entries instead of wiping all photos.
+_detect_cache_keys_by_serial: Dict[int, Set[str]] = {}
+_refine_cache_keys_by_serial: Dict[int, Set[str]] = {}
+_identify_cache_keys_by_serial: Dict[int, Set[str]] = {}
+_manual_cache_keys_by_serial: Dict[int, Set[str]] = {}
 _identify_inflight_lock = asyncio.Lock()
 _identify_inflight: Dict[str, asyncio.Future] = {}
 _manual_inflight_lock = asyncio.Lock()
@@ -1213,6 +1395,9 @@ _BATCH_WARM_ENABLE = str(
 _BOOT_WARM_ENABLE = str(
     os.getenv("LABELER_BOOT_WARM_ENABLE", "1")
 ).strip().lower() in {"1", "true", "yes", "on"}
+_BOOT_WARM_CV_ENABLE = str(
+    os.getenv("LABELER_BOOT_WARM_CV_ENABLE", "0")
+).strip().lower() in {"1", "true", "yes", "on"}
 _BOOT_WARM_BUDGET_GB = max(
     0.5,
     float(os.getenv("LABELER_BOOT_WARM_BUDGET_GB", "12") or "12"),
@@ -1225,6 +1410,23 @@ _BOOT_WARM_CONCURRENCY = max(
     1,
     int(os.getenv("LABELER_BOOT_WARM_CONCURRENCY", "4") or "4"),
 )
+_QUEUE_CV_WARM_ENABLE = str(
+    os.getenv("LABELER_QUEUE_CV_WARM_ENABLE", "1")
+).strip().lower() in {"1", "true", "yes", "on"}
+_QUEUE_CV_WARM_WINDOW = max(
+    0,
+    min(20, int(os.getenv("LABELER_QUEUE_CV_WARM_WINDOW", "6") or "6")),
+)
+_QUEUE_CV_WARM_CONCURRENCY = max(
+    1,
+    min(2, int(os.getenv("LABELER_QUEUE_CV_WARM_CONCURRENCY", "1") or "1")),
+)
+_BG_WARM_MAX_RSS_MB = max(
+    256,
+    int(os.getenv("LABELER_BG_WARM_MAX_RSS_MB", "3072") or "3072"),
+)
+_queue_cv_warm_sem = asyncio.Semaphore(_QUEUE_CV_WARM_CONCURRENCY)
+_queue_cv_warm_generation: Dict[str, int] = {"detect": 0, "classify": 0}
 _queue_cache_warm_next_mono: Dict[str, float] = {"detect": 0.0, "classify": 0.0, "manual": 0.0}
 _boot_cache_warm_task: Optional[asyncio.Task] = None
 _boot_cache_warm_started: bool = False
@@ -1354,6 +1556,85 @@ def _discard_flagged_ref_serial(serial: Any) -> bool:
     return True
 
 
+def _remember_cv_cache_key(
+    serial_index: Dict[int, Set[str]],
+    cache: Dict[str, Tuple[float, Dict[str, Any]]],
+    serial: Optional[int],
+    key: str,
+    *,
+    max_serials: int,
+) -> None:
+    """Track which CV result cache keys belong to a target serial."""
+    if serial is None:
+        return
+    try:
+        sn = int(serial)
+    except Exception:
+        return
+    if sn <= 0:
+        return
+    serial_index.setdefault(sn, set()).add(str(key))
+    if len(serial_index) <= max(50, int(max_serials)):
+        return
+    for tracked_sn, keys in list(serial_index.items()):
+        live = {k for k in keys if k in cache}
+        if live:
+            serial_index[tracked_sn] = live
+        else:
+            serial_index.pop(tracked_sn, None)
+
+
+def _drop_cv_cache_entries_for_serials(
+    cache: Dict[str, Tuple[float, Dict[str, Any]]],
+    serial_index: Dict[int, Set[str]],
+    serials: Optional[List[int]] = None,
+) -> int:
+    """Evict cached CV results for specific serials, leaving all other serials intact."""
+    dropped = 0
+    for item in serials or []:
+        try:
+            sn = int(item)
+        except Exception:
+            continue
+        if sn <= 0:
+            continue
+        for key in serial_index.pop(sn, set()):
+            if cache.pop(key, None) is not None:
+                dropped += 1
+    return dropped
+
+
+def _evict_manual_metadata_ref_serials(serials: Optional[List[int]] = None) -> int:
+    """Remove references belonging to the specified serials from _manual_metadata_ref_cache."""
+    target_serials: Set[int] = set()
+    for item in serials or []:
+        try:
+            sn = int(item)
+        except Exception:
+            continue
+        if sn > 0:
+            target_serials.add(sn)
+    if not target_serials or not _manual_metadata_ref_cache:
+        return 0
+    removed = 0
+    for cat_key, refs in list(_manual_metadata_ref_cache.items()):
+        if not isinstance(refs, list):
+            continue
+        kept: List[Dict[str, Any]] = []
+        for ref in refs:
+            if isinstance(ref, dict):
+                try:
+                    ref_sn = int(ref.get("serial") or 0)
+                except Exception:
+                    ref_sn = 0
+                if ref_sn in target_serials:
+                    removed += 1
+                    continue
+            kept.append(ref)
+        _manual_metadata_ref_cache[cat_key] = kept
+    return removed
+
+
 def _invalidate_labeler_caches_after_label_clears(serials: Optional[List[int]] = None) -> None:
     """Invalidate in-memory labeler caches after photo metadata labels change."""
     global _manual_metadata_ref_cache, _manual_metadata_ref_built_mono
@@ -1369,21 +1650,32 @@ def _invalidate_labeler_caches_after_label_clears(serials: Optional[List[int]] =
         _classify_quality_soft_fail_cache.pop(int(sn), None)
         _auto_reject_quality_inflight.discard(int(sn))
         _classify_quality_scan_inflight.discard(int(sn))
-    _detect_result_cache.clear()
-    _refine_result_cache.clear()
-    _identify_result_cache.clear()
-    _manual_result_cache.clear()
-    _manual_metadata_ref_cache = {}
-    _manual_metadata_ref_built_mono = 0.0
-    _photo_crop_index_cache = {}
-    _photo_crop_index_built_mono = 0.0
-    #Only the flagged serials' renders are stale; keeping the rest avoids
-    #re-rendering the whole reference gallery from disk on every label change.
-    if serials:
-        _drop_ref_crop_renders_for_serials(list(serials))
-    else:
+    if serials is None:
+        _detect_result_cache.clear()
+        _refine_result_cache.clear()
+        _identify_result_cache.clear()
+        _manual_result_cache.clear()
+        _detect_cache_keys_by_serial.clear()
+        _refine_cache_keys_by_serial.clear()
+        _identify_cache_keys_by_serial.clear()
+        _manual_cache_keys_by_serial.clear()
+        _manual_metadata_ref_cache = {}
+        _manual_metadata_ref_built_mono = 0.0
+        _photo_crop_index_cache = {}
+        _photo_crop_index_built_mono = 0.0
         _ref_crop_result_cache.clear()
         _ref_crop_cache_keys_by_serial.clear()
+        return
+
+    serial_list = list(serials)
+    _drop_cv_cache_entries_for_serials(_detect_result_cache, _detect_cache_keys_by_serial, serial_list)
+    _drop_cv_cache_entries_for_serials(_refine_result_cache, _refine_cache_keys_by_serial, serial_list)
+    _drop_cv_cache_entries_for_serials(_identify_result_cache, _identify_cache_keys_by_serial, serial_list)
+    _drop_cv_cache_entries_for_serials(_manual_result_cache, _manual_cache_keys_by_serial, serial_list)
+    _evict_manual_metadata_ref_serials(serial_list)
+    _manual_metadata_ref_built_mono = 0.0
+    _evict_photo_crop_index_serials(serial_list)
+    _drop_ref_crop_renders_for_serials(serial_list)
 
 
 def _ensure_flag_incorrect_queue_loaded() -> None:
@@ -1698,6 +1990,54 @@ def _filter_refs_for_flagged_serials(refs: Any) -> List[Any]:
     return out
 
 
+def _filter_identify_payload_flagged_refs(payload: Dict[str, Any]) -> Dict[str, Any]:
+    """Return a copy of a cached identify payload with flagged reference serials stripped."""
+    out = dict(payload)
+    raw_results = payload.get("results")
+    if not isinstance(raw_results, list):
+        return out
+    filtered_results: List[Any] = []
+    for crop in raw_results:
+        if not isinstance(crop, dict):
+            filtered_results.append(crop)
+            continue
+        crop_copy = dict(crop)
+        raw_cands = crop.get("candidates")
+        if isinstance(raw_cands, list):
+            filtered_cands: List[Any] = []
+            for cand in raw_cands:
+                if not isinstance(cand, dict):
+                    filtered_cands.append(cand)
+                    continue
+                cand_copy = dict(cand)
+                if "refs" in cand_copy:
+                    cand_copy["refs"] = _filter_refs_for_flagged_serials(cand_copy.get("refs"))
+                filtered_cands.append(cand_copy)
+            crop_copy["candidates"] = filtered_cands
+        filtered_results.append(crop_copy)
+    out["results"] = filtered_results
+    return out
+
+
+def _filter_manual_payload_flagged_refs(payload: Dict[str, Any]) -> Dict[str, Any]:
+    """Return a copy of a cached manual-candidates payload with flagged reference serials stripped."""
+    out = dict(payload)
+    raw_cands = payload.get("candidates")
+    if not isinstance(raw_cands, list):
+        return out
+    filtered_cands: List[Any] = []
+    for cand in raw_cands:
+        if not isinstance(cand, dict):
+            filtered_cands.append(cand)
+            continue
+        cand_copy = dict(cand)
+        if "refs" in cand_copy:
+            cand_copy["refs"] = _filter_refs_for_flagged_serials(cand_copy.get("refs"))
+        filtered_cands.append(cand_copy)
+    out["candidates"] = filtered_cands
+    return out
+
+
 def _box_cat_ids_has_reviewed_label(box_cat_ids: Any) -> bool:
     labels = [str(v or "").strip() for v in str(box_cat_ids or "").split("|")]
     for label in labels:
@@ -1754,11 +2094,240 @@ async def _refresh_local_photo_cache_state(
     return len(serials)
 
 
+def _current_gallery_version_token() -> str:
+    """Return a cheap in-memory version token for the active DINOv3 gallery."""
+    fn = getattr(V, "gallery_version_token", None)
+    if callable(fn):
+        try:
+            tok = str(fn() or "").strip()
+            if tok:
+                return tok
+        except Exception:
+            pass
+    return str(getattr(settings, "cv_gallery_path", "") or "").strip()
+
+
+def _detect_cache_key(serial_i: Optional[int], url: Any, *, fast: bool = False) -> str:
+    return _hash_cache_key(
+        "detect",
+        _DETECT_PIPELINE_VERSION,
+        serial_i or "",
+        str(url or "").strip(),
+        int(bool(fast)),
+    )
+
+
+def _identify_cache_key(
+    serial_i: Optional[int],
+    url: Any,
+    *,
+    rerank: bool,
+    top_k: int,
+    refs_per_query: int,
+    include_ref_thumbs: bool,
+    boxes_sig: str,
+    gallery_version: Optional[str] = None,
+) -> str:
+    gal_ver = _current_gallery_version_token() if gallery_version is None else str(gallery_version)
+    return _hash_cache_key(
+        "identify",
+        _IDENTIFY_REF_PIPELINE_VERSION,
+        gal_ver,
+        serial_i or "",
+        str(url or "").strip(),
+        int(bool(rerank)),
+        int(top_k),
+        int(refs_per_query),
+        int(bool(include_ref_thumbs)),
+        boxes_sig,
+    )
+
+
+def _bg_warm_should_shed(
+    *,
+    generation: int = 0,
+    mode: Optional[str] = None,
+    mode_generation: int = 0,
+) -> Optional[str]:
+    """Return a shed reason if background warm work should stop, else None."""
+    if mode and mode_generation > 0:
+        if int(_queue_cv_warm_generation.get(str(mode), 0)) > int(mode_generation):
+            return "superseded"
+    if generation > 0 and (_warm_generation - generation) > _WARM_GENERATION_GRACE:
+        return "stale_generation"
+    if float(_loop_lag_ms) >= float(_LOOP_LAG_SHED_BG_WORK_MS):
+        return "loop_lag"
+    try:
+        mem = _process_memory_snapshot()
+        rss_mb = int(mem.get("rss_mb") or 0)
+    except Exception:
+        rss_mb = 0
+    if rss_mb > 0 and rss_mb >= int(_BG_WARM_MAX_RSS_MB):
+        return "rss_limit"
+    return None
+
+
+def _boot_cv_warm_allowed() -> bool:
+    """Whether boot-time CV pre-warming is permitted (disabled on Modal by default)."""
+    if not _BOOT_WARM_CV_ENABLE:
+        return False
+    backend = str(getattr(settings, "cv_backend", "") or "").strip().lower()
+    if backend == "modal":
+        return False
+    return True
+
+
+def _extract_item_boxes(item: Dict[str, Any]) -> List[str]:
+    raw = item.get("boxes")
+    if isinstance(raw, list):
+        return [str(b).strip() for b in raw if str(b).strip()]
+    if isinstance(raw, str):
+        return [b.strip() for b in raw.split("|") if b.strip()]
+    return []
+
+
+async def _warm_queue_cv_items(
+    mode: str,
+    queue: List[Dict[str, Any]],
+    *,
+    window: Optional[int] = None,
+    generation: int = 0,
+    mode_generation: int = 0,
+) -> Dict[str, int]:
+    """Warm a bounded head window of uncached detect or classify queue items."""
+    mode_s = str(mode or "").strip().lower()
+    stats = {"warmed": 0, "cached": 0, "skipped": 0, "failed": 0, "shed": 0}
+    if mode_s not in {"detect", "classify"}:
+        return stats
+    max_window = int(_QUEUE_CV_WARM_WINDOW if window is None else max(0, int(window)))
+    if max_window <= 0 or not queue:
+        return stats
+
+    candidates: List[Dict[str, Any]] = []
+    seen_serials: Set[int] = set()
+    for item in queue:
+        if not isinstance(item, dict):
+            continue
+        sn = _parse_serial(str(item.get("serial") or ""))
+        if sn is None or sn <= 0 or sn in seen_serials:
+            continue
+        seen_serials.add(sn)
+        url = str(item.get("url") or "").strip()
+        if mode_s == "detect":
+            key = _detect_cache_key(sn, url, fast=False)
+            if _cache_get(_detect_result_cache, key) is not None:
+                stats["cached"] += 1
+                continue
+            candidates.append({"serial": sn, "url": url})
+        else:
+            boxes_raw = _extract_item_boxes(item)
+            if not boxes_raw:
+                stats["skipped"] += 1
+                continue
+            refs_per_target = max(1, int(getattr(settings, "labeler_ref_per_candidate", 5) or 5))
+            refs_per_keep = max(refs_per_target, refs_per_target + 4)
+            refs_per_query = max(refs_per_keep, refs_per_target * 3)
+            top_k = max(1, int(getattr(settings, "labeler_top_k", 9) or 9))
+            boxes_sig = "|".join(boxes_raw)
+            key = _identify_cache_key(
+                sn,
+                url,
+                rerank=False,
+                top_k=top_k,
+                refs_per_query=refs_per_query,
+                include_ref_thumbs=False,
+                boxes_sig=boxes_sig,
+            )
+            if _cache_get(_identify_result_cache, key) is not None:
+                stats["cached"] += 1
+                continue
+            candidates.append({"serial": sn, "url": url, "boxes": boxes_raw})
+        if len(candidates) >= max_window:
+            break
+
+    if not candidates:
+        return stats
+
+    async def _one(item: Dict[str, Any]) -> None:
+        if _bg_warm_should_shed(generation=generation, mode=mode_s, mode_generation=mode_generation):
+            stats["shed"] += 1
+            return
+        async with _queue_cv_warm_sem:
+            if _bg_warm_should_shed(generation=generation, mode=mode_s, mode_generation=mode_generation):
+                stats["shed"] += 1
+                return
+            try:
+                if mode_s == "detect":
+                    res = await _warm_single_detect_item(
+                        int(item["serial"]),
+                        str(item.get("url") or ""),
+                    )
+                else:
+                    res = await _warm_single_identify_item(
+                        int(item["serial"]),
+                        str(item.get("url") or ""),
+                        list(item.get("boxes") or []),
+                        warm_generation=generation,
+                    )
+                if res == "warmed":
+                    stats["warmed"] += 1
+                elif res == "cached":
+                    stats["cached"] += 1
+                elif res == "skipped":
+                    stats["skipped"] += 1
+                else:
+                    stats["failed"] += 1
+            except Exception:
+                stats["failed"] += 1
+
+    await asyncio.gather(*[_one(item) for item in candidates], return_exceptions=False)
+    return stats
+
+
+def _schedule_queue_cv_warm(
+    mode: str,
+    queue: List[Dict[str, Any]],
+    *,
+    window: Optional[int] = None,
+) -> Optional[asyncio.Task]:
+    """Schedule bounded background CV warming for detect or classify queue heads."""
+    global _warm_generation
+    mode_s = str(mode or "").strip().lower()
+    if mode_s not in {"detect", "classify"} or not queue:
+        return None
+    if not _QUEUE_CV_WARM_ENABLE:
+        return None
+    if _bg_warm_should_shed():
+        return None
+    _warm_generation += 1
+    gen = _warm_generation
+    _queue_cv_warm_generation[mode_s] = int(_queue_cv_warm_generation.get(mode_s, 0)) + 1
+    mode_gen = _queue_cv_warm_generation[mode_s]
+    head_slice = list(queue[: max(1, int(_QUEUE_CACHE_WARM_SCAN_LIMIT))])
+
+    async def _runner() -> None:
+        try:
+            await _warm_queue_cv_items(
+                mode_s,
+                head_slice,
+                window=window,
+                generation=gen,
+                mode_generation=mode_gen,
+            )
+        except Exception:
+            pass
+
+    try:
+        return asyncio.create_task(_runner())
+    except Exception:
+        return None
+
+
 def _maybe_schedule_queue_cache_warm(mode: str, queue: List[Dict[str, Any]]) -> None:
     """Throttle repeated queue cache warm kicks to reduce redundant local disk churn."""
     if not queue:
         return
-    if float(_loop_lag_ms) >= float(_LOOP_LAG_SHED_BG_WORK_MS):
+    if _bg_warm_should_shed():
         return
     key = str(mode or "").strip().lower()
     if key not in _queue_cache_warm_next_mono:
@@ -1783,6 +2352,8 @@ def _maybe_schedule_queue_cache_warm(mode: str, queue: List[Dict[str, Any]]) -> 
                 force_raw=False,
             )
         )
+        if key in {"detect", "classify"}:
+            _schedule_queue_cv_warm(key, queue[:scan_limit])
     except Exception:
         pass
 
@@ -1812,7 +2383,7 @@ def _queue_items_from_rows(rows: List[List[str]], *, mode: str = "boot", max_ite
         labels = str(row[COL_BOX_CAT_IDS] if len(row) > COL_BOX_CAT_IDS else "").strip()
         include = True
         if mode_s == "detect":
-            include = (not box_coords) or (box_coords.lower() == "rejected")
+            include = not box_coords
         elif mode_s == "classify":
             include = bool(box_coords) and box_coords.lower() != "rejected"
         elif mode_s == "manual":
@@ -1820,11 +2391,37 @@ def _queue_items_from_rows(rows: List[List[str]], *, mode: str = "boot", max_ite
         if not include:
             continue
         seen.add(int(sn))
-        out.append({"serial": int(sn), "url": url})
+        entry: Dict[str, Any] = {"serial": int(sn), "url": url}
+        if mode_s in {"classify", "manual"} and box_coords:
+            entry["boxes"] = box_coords
+        out.append(entry)
         if max_items > 0 and len(out) >= int(max_items):
             break
     out.sort(key=lambda item: int(item.get("serial") or 0))
     return out
+
+
+async def _warm_local_reference_caches_once() -> None:
+    """Warm zero-GPU local reference metadata and bounded reference crop renders."""
+    alias_lookup: Dict[str, Dict[str, Any]] = {}
+    try:
+        alias_lookup, _ordered_profile, _ = await asyncio.to_thread(_load_profile_catalog)
+    except Exception:
+        alias_lookup = {}
+
+    tasks = [
+        V.warm_labeler_refs(force=False),
+        _ensure_photo_crop_index_cache(force=False),
+        _ensure_manual_metadata_ref_cache(alias_lookup, force=False),
+    ]
+    await asyncio.gather(*tasks, return_exceptions=True)
+
+    if not _bg_warm_should_shed():
+        _schedule_classifier_ref_crop_warm(
+            refs_per_cat=_CLASSIFY_REF_CROP_WARM_MAX_REFS,
+            thumb_size=_REF_CROP_WARM_SIZE,
+            force=False,
+        )
 
 
 def _kickoff_boot_cache_warm_once() -> None:
@@ -1842,28 +2439,46 @@ def _kickoff_boot_cache_warm_once() -> None:
         try:
             rows = await _get_photo_metadata_rows_async(ttl_sec=120)
             boot_items = _queue_items_from_rows(rows, mode="boot", max_items=int(_BOOT_WARM_SCAN_LIMIT))
-            if not boot_items:
-                return
-            target_guess = _labeler_cache_target_from_budget(float(_BOOT_WARM_BUDGET_GB))
-            target = max(int(_QUEUE_CACHE_WARM_TARGET), min(int(target_guess), len(boot_items)))
-            scan_limit = min(len(boot_items), int(_BOOT_WARM_SCAN_LIMIT))
-            await asyncio.gather(
-                _refresh_local_photo_cache_state(
-                    boot_items,
-                    target_count=target,
-                    scan_limit=scan_limit,
-                    concurrency=max(1, int(_BOOT_WARM_CONCURRENCY)),
-                ),
-                _warm_item_context_cache_for_items(
-                    boot_items[:scan_limit],
-                    force_raw=False,
-                ),
-                return_exceptions=True,
-            )
+            warm_tasks = [_warm_local_reference_caches_once()]
+            target = 0
+            scan_limit = 0
+            if boot_items:
+                target_guess = _labeler_cache_target_from_budget(float(_BOOT_WARM_BUDGET_GB))
+                target = max(int(_QUEUE_CACHE_WARM_TARGET), min(int(target_guess), len(boot_items)))
+                scan_limit = min(len(boot_items), int(_BOOT_WARM_SCAN_LIMIT))
+                warm_tasks.append(
+                    _refresh_local_photo_cache_state(
+                        boot_items,
+                        target_count=target,
+                        scan_limit=scan_limit,
+                        concurrency=max(1, int(_BOOT_WARM_CONCURRENCY)),
+                    )
+                )
+                warm_tasks.append(
+                    _warm_item_context_cache_for_items(
+                        boot_items[:scan_limit],
+                        force_raw=False,
+                    )
+                )
+            await asyncio.gather(*warm_tasks, return_exceptions=True)
+
+            # Boot-time CV inference is disabled by default and never runs on Modal.
+            # On local backends, operators can opt in via LABELER_BOOT_WARM_CV_ENABLE=1.
+            if _boot_cv_warm_allowed() and not _bg_warm_should_shed() and rows:
+                local_serials_snapshot = await _local_serials_async(force_refresh=False)
+                detect_q = await _run_labeler_queue_scan(_parse_queue_detect_candidates, rows, {}, "")
+                detect_q, _, _ = _filter_queue_to_local("detect", detect_q, local_serials_snapshot=local_serials_snapshot)
+                classify_q = await _run_labeler_queue_scan(_parse_queue_classify_candidates, rows, {}, "")
+                classify_q, _, _ = _filter_queue_to_local("classify", classify_q, local_serials_snapshot=local_serials_snapshot)
+                if detect_q and not _bg_warm_should_shed():
+                    await _warm_queue_cv_items("detect", detect_q)
+                if classify_q and not _bg_warm_should_shed():
+                    await _warm_queue_cv_items("classify", classify_q)
+
             log_action(
                 "labeler_boot_cache_warm_done",
                 "boot",
-                f"target={target}; scanned={min(len(boot_items), int(_BOOT_WARM_SCAN_LIMIT))}",
+                f"target={target}; scanned={scan_limit}; boot_cv={1 if _boot_cv_warm_allowed() else 0}",
             )
         except Exception as e:
             log_action("labeler_boot_cache_warm_error", "error", f"{type(e).__name__}: {e!r}")
@@ -2500,6 +3115,8 @@ def _kick_detector_warm_task() -> None:
                 _run_labeler_cv(
                     V.warm_labeler_detector,
                     timeout_sec=_DETECTOR_WARM_TIMEOUT_SEC,
+                    priority="background",
+                    fast_reject=False,
                 ),
                 timeout=_DETECTOR_WARM_TIMEOUT_SEC,
             )
@@ -3479,9 +4096,9 @@ async def _warm_single_ref_crop(
     generation: int = 0,
 ) -> str:
     # generation > 0 means this came from a scheduled warm batch.  Bail out
-    # early if the generation has fallen too far behind the current head so we
-    # don't waste a semaphore slot on work the user has already moved past.
-    if generation > 0 and (_warm_generation - generation) > _WARM_GENERATION_GRACE:
+    # early if the generation has fallen too far behind the current head, or if
+    # process memory or event-loop lag exceeds background warm guardrails.
+    if _bg_warm_should_shed(generation=generation):
         return "stale"
 
     cache_key = _ref_crop_cache_key(int(serial), int(crop_num), int(thumb_size))
@@ -3615,10 +4232,14 @@ def _schedule_ref_crop_warm(
     *,
     thumb_size: int = _REF_CROP_WARM_SIZE,
     force: bool = False,
+    generation: Optional[int] = None,
 ) -> int:
     global _warm_generation
-    _warm_generation += 1
-    gen = _warm_generation
+    if generation is None:
+        _warm_generation += 1
+        gen = _warm_generation
+    else:
+        gen = int(generation)
 
     queued: List[Tuple[int, int]] = []
     seen: Set[Tuple[int, int]] = set()
@@ -4485,9 +5106,20 @@ def _cache_set(
     payload: Dict[str, Any],
     *,
     max_items: int,
+    serial: Optional[int] = None,
+    serial_index: Optional[Dict[int, Set[str]]] = None,
 ) -> None:
     now = time.monotonic()
-    cache[str(key)] = (now, dict(payload))
+    key_str = str(key)
+    cache[key_str] = (now, dict(payload))
+    if serial_index is not None and serial is not None:
+        _remember_cv_cache_key(
+            serial_index,
+            cache,
+            serial,
+            key_str,
+            max_serials=max_items,
+        )
 
     # Prune expired entries first.
     expiry = now - _CV_RESULT_TTL_SEC
@@ -4646,6 +5278,37 @@ async def _fetch_image_bytes_for_labeler(
     if data:
         return data
     return None
+
+
+async def _detect_singleflight_enter(cache_key: str) -> Tuple[asyncio.Future, bool]:
+    """Return (future, is_owner) for keyed detect single-flight."""
+    key = str(cache_key or "")
+    loop = asyncio.get_running_loop()
+    async with _detect_inflight_lock:
+        existing = _detect_inflight.get(key)
+        if existing is not None and not existing.done():
+            return existing, False
+        fut: asyncio.Future = loop.create_future()
+        _detect_inflight[key] = fut
+        return fut, True
+
+
+async def _detect_singleflight_finish(
+    cache_key: str,
+    fut: asyncio.Future,
+    payload: Optional[Dict[str, Any]],
+) -> None:
+    key = str(cache_key or "")
+    async with _detect_inflight_lock:
+        current = _detect_inflight.get(key)
+        if current is fut:
+            _detect_inflight.pop(key, None)
+    if fut.done():
+        return
+    if isinstance(payload, dict):
+        fut.set_result(dict(payload))
+    else:
+        fut.set_result({})
 
 
 async def _identify_singleflight_enter(cache_key: str) -> Tuple[asyncio.Future, bool]:
@@ -5996,364 +6659,426 @@ async def post_claim(request: web.Request) -> web.Response:
 
 #---------- CV Endpoints ----------
 
-async def post_detect(request: web.Request) -> web.Response:
-    """Run YOLO+SAM detection on an image. Accepts serial (preferred) or URL."""
-    try:
-        data = await _read_json_body(request)
-        serial = data.get("serial")
-        url = data.get("url")
-        fast = bool(data.get("fast"))
-        prefetch = bool(data.get("prefetch"))
-        serial_i = _parse_serial(str(serial or ""))
-        req_id = _hash_cache_key(
-            "detect_req",
-            time.time_ns(),
-            serial_i or "",
-            str(url or "").strip(),
-            int(bool(prefetch)),
-            int(bool(fast)),
-        )[:10]
-        t_req = time.perf_counter()
-        image_ms = 0.0
-        detect_ms = 0.0
-        sam_ms = 0.0
-        sem_wait_ms = 0.0
-        image_source = "none"
-        inline_sam_passes_requested = int(_DETECT_INLINE_SAM_PASSES)
-
-        cache_key = _hash_cache_key(
-            "detect",
-            _DETECT_PIPELINE_VERSION,
-            serial_i or "",
-            str(url or "").strip(),
-            int(bool(fast)),
+async def _run_detect_request(data: Dict[str, Any], *, warming: bool = False) -> Tuple[int, Optional[Dict[str, Any]], str]:
+    fast = bool(data.get("fast"))
+    prefetch = bool(data.get("prefetch"))
+    background = prefetch or warming
+    key = _detect_cache_key(_parse_serial(str(data.get("serial") or "")), data.get("url"), fast=fast)
+    future, owner = await _detect_singleflight_enter(key)
+    if not owner:
+        sam_budget = 0.0 if fast else max(1.0, float(_DETECT_INLINE_SAM_TIMEOUT_SEC))
+        timeout = min(10.0, _DETECT_PREFETCH_TIMEOUT_SEC) if prefetch else (
+            max(_DETECT_TIMEOUT_SEC, _DETECT_PREFETCH_TIMEOUT_SEC) + sam_budget
         )
-        cached_payload = _cache_get(_detect_result_cache, cache_key)
-        if cached_payload is not None:
-            cached_boxes = [
-                b for b in str(cached_payload.get("boxes_yolo") or "").split("|") if str(b).strip()
-            ]
-            cached_raw_boxes = [
-                b for b in str(cached_payload.get("raw_boxes_yolo") or cached_payload.get("boxes_yolo") or "").split("|")
-                if str(b).strip()
-            ]
-            cached_diag = cached_payload.get("detect_diag") if isinstance(cached_payload.get("detect_diag"), dict) else {}
-            cached_payload["detect_diag"] = {
-                **dict(cached_diag or {}),
-                "served_rid": req_id,
-                "cache_hit": True,
-            }
-            log_action(
-                "labeler_detect_cache_hit",
-                f"rid={req_id}; serial={serial_i}; prefetch={prefetch}; fast={fast}",
-                (
-                    f"boxes={len(cached_boxes)}; raw_boxes={len(cached_raw_boxes)}; "
-                    f"cached_compute_rid={str(cached_diag.get('compute_rid') or '')}"
-                ),
-            )
-            return _with_cors(web.json_response(cached_payload), request)
-
-        image_bytes = None
-        t_image = time.perf_counter()
-        
-        #Try cache first if serial provided
-        if serial_i is not None:
-            image_bytes = await labeler_cache.get_cached_image_async(int(serial_i))
-            if image_bytes:
-                image_source = "cache"
-
-        #If serial provided but not cached and no URL, look up URL by serial
-        if serial_i is not None and not image_bytes and not url:
-            url = await _lookup_photo_url_for_serial_async(int(serial_i))
-
-        if not image_bytes:
-            image_bytes = await _fetch_image_bytes_for_labeler(
-                serial_i,
-                url,
-                bypass_backoff=True,
-            )
-            if image_bytes:
-                image_source = "fetch"
-        image_ms = (time.perf_counter() - t_image) * 1000.0
-        
-        if not image_bytes:
-            return _with_cors(web.Response(status=400, text="No image available"), request)
-
-        log_action(
-            "labeler_detect_start",
-            f"rid={req_id}; serial={serial_i}; prefetch={prefetch}; fast={fast}",
-            f"img_src={image_source}; img_ms={int(round(image_ms))}; img_bytes={len(image_bytes)}",
-        )
-
-        acquired = False
-        raw_boxes_abs: List[Tuple[float, float, float, float]] = []
-        refined_boxes_abs: List[Tuple[float, float, float, float]] = []
-        refined_polygons_abs: List[List[Tuple[float, float]]] = []
-        refined_mask_tiles_abs: List[Dict[str, Any]] = []
-        boxed_jpeg: bytes = b""
-        sam_refined: bool = False
-        sam_summary: Dict[str, Any] = {}
-        working_image_size: Tuple[int, int] = (0, 0)
         try:
-            t_sem = time.perf_counter()
-            await _detect_sem.acquire()
-            acquired = True
-            sem_wait_ms = (time.perf_counter() - t_sem) * 1000.0
+            shared = await asyncio.wait_for(asyncio.shield(future), timeout=timeout)
+        except asyncio.TimeoutError:
+            return 504, None, "Detection timed out"
+        if shared:
+            diag = dict(shared.get("detect_diag") or {})
+            diag.update(singleflight_join=True, served_rid=_hash_cache_key("detect_req", time.time_ns())[:10])
+            return 200, {**shared, "detect_diag": diag}, ""
+        if background:
+            return 429, None, "Busy"
+        return await _run_detect_request(data)
 
-            # Run YOLO once, then finish the same request with SAM before returning boxes.
-            detect_timeout = _DETECT_PREFETCH_TIMEOUT_SEC if prefetch else _DETECT_TIMEOUT_SEC
-            if fast:
-                t_detect = time.perf_counter()
+    result = None
+    try:
+        status, result, error = await _compute_detect_request(data, warming=warming)
+        return status, result, error
+    except _LabelerCVBusyError:
+        return 429, None, "Busy"
+    finally:
+        await _detect_singleflight_finish(key, future, result)
+
+
+async def _compute_detect_request(data: Dict[str, Any], *, warming: bool = False) -> Tuple[int, Optional[Dict[str, Any]], str]:
+    """Core YOLO+SAM detection pipeline shared by post_detect and background warm."""
+    serial = data.get("serial")
+    url = data.get("url")
+    fast = bool(data.get("fast"))
+    prefetch = bool(data.get("prefetch"))
+    background = prefetch or warming
+    serial_i = _parse_serial(str(serial or ""))
+    req_id = _hash_cache_key(
+        "detect_req",
+        time.time_ns(),
+        serial_i or "",
+        str(url or "").strip(),
+        int(bool(prefetch)),
+        int(bool(fast)),
+    )[:10]
+    t_req = time.perf_counter()
+    image_ms = 0.0
+    detect_ms = 0.0
+    sam_ms = 0.0
+    sem_wait_ms = 0.0
+    image_source = "none"
+    inline_sam_passes_requested = int(_DETECT_INLINE_SAM_PASSES)
+
+    cache_key = _detect_cache_key(serial_i, url, fast=fast)
+    cached_payload = _cache_get(_detect_result_cache, cache_key)
+    if cached_payload is not None:
+        cached_boxes = [
+            b for b in str(cached_payload.get("boxes_yolo") or "").split("|") if str(b).strip()
+        ]
+        cached_raw_boxes = [
+            b for b in str(cached_payload.get("raw_boxes_yolo") or cached_payload.get("boxes_yolo") or "").split("|")
+            if str(b).strip()
+        ]
+        cached_diag = cached_payload.get("detect_diag") if isinstance(cached_payload.get("detect_diag"), dict) else {}
+        cached_payload["detect_diag"] = {
+            **dict(cached_diag or {}),
+            "served_rid": req_id,
+            "cache_hit": True,
+        }
+        log_action(
+            "labeler_detect_cache_hit",
+            f"rid={req_id}; serial={serial_i}; prefetch={prefetch}; fast={fast}",
+            (
+                f"boxes={len(cached_boxes)}; raw_boxes={len(cached_raw_boxes)}; "
+                f"cached_compute_rid={str(cached_diag.get('compute_rid') or '')}"
+            ),
+        )
+        return 200, cached_payload, ""
+
+    image_bytes = None
+    t_image = time.perf_counter()
+
+    #Try cache first if serial provided
+    if serial_i is not None:
+        image_bytes = await labeler_cache.get_cached_image_async(int(serial_i))
+        if image_bytes:
+            image_source = "cache"
+
+    #If serial provided but not cached and no URL, look up URL by serial
+    if serial_i is not None and not image_bytes and not url:
+        url = await _lookup_photo_url_for_serial_async(int(serial_i))
+
+    if not image_bytes:
+        image_bytes = await _fetch_image_bytes_for_labeler(
+            serial_i,
+            url,
+            bypass_backoff=True,
+        )
+        if image_bytes:
+            image_source = "fetch"
+    image_ms = (time.perf_counter() - t_image) * 1000.0
+
+    if not image_bytes:
+        return 400, None, "No image available"
+
+    log_action(
+        "labeler_detect_start",
+        f"rid={req_id}; serial={serial_i}; prefetch={prefetch}; fast={fast}",
+        f"img_src={image_source}; img_ms={int(round(image_ms))}; img_bytes={len(image_bytes)}",
+    )
+
+    acquired = False
+    raw_boxes_abs: List[Tuple[float, float, float, float]] = []
+    refined_boxes_abs: List[Tuple[float, float, float, float]] = []
+    refined_polygons_abs: List[List[Tuple[float, float]]] = []
+    refined_mask_tiles_abs: List[Dict[str, Any]] = []
+    boxed_jpeg: bytes = b""
+    sam_refined: bool = False
+    sam_summary: Dict[str, Any] = {}
+    working_image_size: Tuple[int, int] = (0, 0)
+    try:
+        t_sem = time.perf_counter()
+        if background and _labeler_cv_scheduler.background_busy():
+            return 429, None, "Busy"
+        await _detect_sem.acquire()
+        acquired = True
+        sem_wait_ms = (time.perf_counter() - t_sem) * 1000.0
+
+        # Run YOLO once, then finish the same request with SAM before returning boxes.
+        detect_timeout = _DETECT_PREFETCH_TIMEOUT_SEC if prefetch else _DETECT_TIMEOUT_SEC
+        if fast:
+            t_detect = time.perf_counter()
+            try:
+                detect_result = await asyncio.wait_for(
+                    _run_labeler_cv(
+                        V.detect,
+                        image_bytes,
+                        priority="background" if background else "foreground",
+                        fast_reject=background,
+                        include_boxed_image=False,
+                        timeout_sec=detect_timeout,
+                    ),
+                    timeout=detect_timeout,
+                )
+            except _LabelerCVBusyError:
+                return 429, None, "Busy"
+            except (asyncio.TimeoutError, TimeoutError):
+                log_action(
+                    "labeler_detect_timeout",
+                    f"rid={req_id}; serial={serial_i}; prefetch={prefetch}; fast={fast}",
+                    f"timeout_sec={detect_timeout:.1f}",
+                )
+                return 504, None, "Detect timed out"
+            detect_ms = (time.perf_counter() - t_detect) * 1000.0
+            boxed_jpeg = detect_result.boxed_jpeg or b""
+            working_image_size = tuple(getattr(detect_result, "image_size", ()) or ())
+            raw_boxes_abs = []
+            for r in getattr(detect_result, "results", []) or []:
+                box = (r or {}).get("box")
+                if not box or len(box) != 4:
+                    continue
                 try:
-                    detect_result = await asyncio.wait_for(
-                        _run_labeler_cv(
-                            V.detect,
-                            image_bytes,
-                            include_boxed_image=False,
-                            timeout_sec=detect_timeout,
-                        ),
-                        timeout=detect_timeout,
-                    )
+                    x1, y1, x2, y2 = [float(v) for v in box]
+                except Exception:
+                    continue
+                raw_boxes_abs.append((x1, y1, x2, y2))
+            refined_boxes_abs = list(raw_boxes_abs)
+        else:
+            sam_timeout = max(1.0, float(_DETECT_INLINE_SAM_TIMEOUT_SEC))
+            loop = asyncio.get_running_loop()
+            detect_done = asyncio.Event()
+            cancel_event = threading.Event()
+            t_combined = time.perf_counter()
+            combined_task = asyncio.ensure_future(
+                _run_labeler_cv(
+                    V.detect_and_refine_with_diagnostics,
+                    image_bytes,
+                    priority="background" if background else "foreground",
+                    fast_reject=background,
+                    passes=int(inline_sam_passes_requested),
+                    include_boxed_image=False,
+                    detect_deadline=time.monotonic() + detect_timeout,
+                    sam_timeout_sec=sam_timeout,
+                    on_detect_done=lambda: loop.call_soon_threadsafe(detect_done.set),
+                    cancel_event=cancel_event,
+                    timeout_sec=detect_timeout + sam_timeout,
+                )
+            )
+            detect_done_task = asyncio.create_task(detect_done.wait())
+            combined_result = None
+            sam_error: Optional[Exception] = None
+            try:
+                done, _pending = await asyncio.wait(
+                    {combined_task, detect_done_task},
+                    timeout=detect_timeout,
+                    return_when=asyncio.FIRST_COMPLETED,
+                )
+            finally:
+                if not detect_done_task.done():
+                    detect_done_task.cancel()
+                    try:
+                        await detect_done_task
+                    except asyncio.CancelledError:
+                        pass
+
+            if not done:
+                cancel_event.set()
+                combined_task.add_done_callback(
+                    lambda t: t.exception() if not t.cancelled() else None
+                )
+                log_action(
+                    "labeler_detect_timeout",
+                    f"rid={req_id}; serial={serial_i}; prefetch={prefetch}; fast={fast}",
+                    f"timeout_sec={detect_timeout:.1f}",
+                )
+                return 504, None, "Detect timed out"
+
+            if combined_task in done:
+                try:
+                    combined_result = combined_task.result()
+                except V.InlineSamRefineError as e:
+                    sam_error = e
+                except _LabelerCVBusyError:
+                    return 429, None, "Busy"
                 except (asyncio.TimeoutError, TimeoutError):
                     log_action(
                         "labeler_detect_timeout",
                         f"rid={req_id}; serial={serial_i}; prefetch={prefetch}; fast={fast}",
                         f"timeout_sec={detect_timeout:.1f}",
                     )
-                    raise web.HTTPGatewayTimeout(text="Detect timed out")
-                detect_ms = (time.perf_counter() - t_detect) * 1000.0
-                boxed_jpeg = detect_result.boxed_jpeg or b""
-                working_image_size = tuple(getattr(detect_result, "image_size", ()) or ())
-                raw_boxes_abs = []
-                for r in getattr(detect_result, "results", []) or []:
-                    box = (r or {}).get("box")
-                    if not box or len(box) != 4:
-                        continue
-                    try:
-                        x1, y1, x2, y2 = [float(v) for v in box]
-                    except Exception:
-                        continue
-                    raw_boxes_abs.append((x1, y1, x2, y2))
-                refined_boxes_abs = list(raw_boxes_abs)
+                    return 504, None, "Detect timed out"
             else:
-                sam_timeout = max(1.0, float(_DETECT_INLINE_SAM_TIMEOUT_SEC))
-                loop = asyncio.get_running_loop()
-                detect_done = asyncio.Event()
-                cancel_event = threading.Event()
-                t_combined = time.perf_counter()
-                combined_task = asyncio.ensure_future(
-                    _run_labeler_cv(
-                        V.detect_and_refine_with_diagnostics,
-                        image_bytes,
-                        passes=int(inline_sam_passes_requested),
-                        include_boxed_image=False,
-                        detect_deadline=time.monotonic() + detect_timeout,
-                        sam_timeout_sec=sam_timeout,
-                        on_detect_done=lambda: loop.call_soon_threadsafe(detect_done.set),
-                        cancel_event=cancel_event,
-                        timeout_sec=detect_timeout + sam_timeout,
-                    )
-                )
-                detect_done_task = asyncio.create_task(detect_done.wait())
-                combined_result = None
-                sam_error: Optional[Exception] = None
                 try:
-                    done, _pending = await asyncio.wait(
-                        {combined_task, detect_done_task},
-                        timeout=detect_timeout,
-                        return_when=asyncio.FIRST_COMPLETED,
+                    combined_result = await asyncio.wait_for(
+                        combined_task,
+                        timeout=sam_timeout,
                     )
-                finally:
-                    if not detect_done_task.done():
-                        detect_done_task.cancel()
-                        try:
-                            await detect_done_task
-                        except asyncio.CancelledError:
-                            pass
-
-                if not done:
+                except (asyncio.TimeoutError, TimeoutError) as e:
                     cancel_event.set()
                     combined_task.add_done_callback(
                         lambda t: t.exception() if not t.cancelled() else None
                     )
-                    log_action(
-                        "labeler_detect_timeout",
-                        f"rid={req_id}; serial={serial_i}; prefetch={prefetch}; fast={fast}",
-                        f"timeout_sec={detect_timeout:.1f}",
-                    )
-                    raise web.HTTPGatewayTimeout(text="Detect timed out")
+                    sam_error = e
+                except Exception as e:
+                    sam_error = e
 
-                if combined_task in done:
-                    try:
-                        combined_result = combined_task.result()
-                    except V.InlineSamRefineError as e:
-                        sam_error = e
-                    except (asyncio.TimeoutError, TimeoutError):
-                        log_action(
-                            "labeler_detect_timeout",
-                            f"rid={req_id}; serial={serial_i}; prefetch={prefetch}; fast={fast}",
-                            f"timeout_sec={detect_timeout:.1f}",
-                        )
-                        raise web.HTTPGatewayTimeout(text="Detect timed out")
-                else:
-                    try:
-                        combined_result = await asyncio.wait_for(
-                            combined_task,
-                            timeout=sam_timeout,
-                        )
-                    except (asyncio.TimeoutError, TimeoutError) as e:
-                        cancel_event.set()
-                        combined_task.add_done_callback(
-                            lambda t: t.exception() if not t.cancelled() else None
-                        )
-                        sam_error = e
-                    except Exception as e:
-                        sam_error = e
+            if sam_error is not None:
+                cause = sam_error.cause if isinstance(sam_error, V.InlineSamRefineError) else sam_error
+                timed_out = (
+                    bool(sam_error.timed_out)
+                    if isinstance(sam_error, V.InlineSamRefineError)
+                    else isinstance(sam_error, (asyncio.TimeoutError, TimeoutError))
+                )
+                error_kind, error_text = _compact_exception_diag(cause)
+                log_action(
+                    "labeler_detect_inline_sam_error",
+                    f"rid={req_id}; serial={serial_i}; prefetch={prefetch}; fast={fast}",
+                    (
+                        f"reason={error_kind}; msg={error_text}; boxes={len(raw_boxes_abs)}; "
+                        f"passes={int(inline_sam_passes_requested)}; timeout_sec={sam_timeout:.1f}"
+                    ),
+                )
+                if timed_out:
+                    return 504, None, "Detect SAM refine timed out"
+                return 503, None, "Detect SAM refine failed"
 
-                if sam_error is not None:
-                    cause = sam_error.cause if isinstance(sam_error, V.InlineSamRefineError) else sam_error
-                    timed_out = (
-                        bool(sam_error.timed_out)
-                        if isinstance(sam_error, V.InlineSamRefineError)
-                        else isinstance(sam_error, (asyncio.TimeoutError, TimeoutError))
-                    )
-                    error_kind, error_text = _compact_exception_diag(cause)
-                    log_action(
-                        "labeler_detect_inline_sam_error",
-                        f"rid={req_id}; serial={serial_i}; prefetch={prefetch}; fast={fast}",
-                        (
-                            f"reason={error_kind}; msg={error_text}; boxes={len(raw_boxes_abs)}; "
-                            f"passes={int(inline_sam_passes_requested)}; timeout_sec={sam_timeout:.1f}"
-                        ),
-                    )
-                    if timed_out:
-                        raise web.HTTPGatewayTimeout(text="Detect SAM refine timed out")
-                    raise web.HTTPServiceUnavailable(text="Detect SAM refine failed")
+            detect_ms = float(getattr(combined_result, "detect_ms", 0.0) or 0.0)
+            sam_ms = float(getattr(combined_result, "sam_ms", 0.0) or 0.0)
+            if detect_ms <= 0.0:
+                detect_ms = (time.perf_counter() - t_combined) * 1000.0
+            boxed_jpeg = combined_result.boxed_jpeg or b""
+            working_image_size = tuple(getattr(combined_result, "image_size", ()) or ())
+            raw_boxes_abs = []
+            for r in getattr(combined_result, "results", []) or []:
+                box = (r or {}).get("box")
+                if not box or len(box) != 4:
+                    continue
+                try:
+                    x1, y1, x2, y2 = [float(v) for v in box]
+                except Exception:
+                    continue
+                raw_boxes_abs.append((x1, y1, x2, y2))
 
-                detect_ms = float(getattr(combined_result, "detect_ms", 0.0) or 0.0)
-                sam_ms = float(getattr(combined_result, "sam_ms", 0.0) or 0.0)
-                if detect_ms <= 0.0:
-                    detect_ms = (time.perf_counter() - t_combined) * 1000.0
-                boxed_jpeg = combined_result.boxed_jpeg or b""
-                working_image_size = tuple(getattr(combined_result, "image_size", ()) or ())
-                raw_boxes_abs = []
-                for r in getattr(combined_result, "results", []) or []:
-                    box = (r or {}).get("box")
-                    if not box or len(box) != 4:
-                        continue
-                    try:
-                        x1, y1, x2, y2 = [float(v) for v in box]
-                    except Exception:
-                        continue
-                    raw_boxes_abs.append((x1, y1, x2, y2))
+            refined_boxes_abs = list(raw_boxes_abs)
+            if raw_boxes_abs and combined_result.refine is not None:
+                refine_result = combined_result.refine
+                refined_boxes_abs = list(refine_result.boxes or raw_boxes_abs)
+                refined_polygons_abs = list(refine_result.polygons or [])
+                refined_mask_tiles_abs = list(refine_result.mask_tiles or [])
+                sam_summary = dict(refine_result.summary or {})
+                sam_refined = True
+            else:
+                # No boxes to refine still counts as full detect path.
+                sam_refined = True
+                sam_summary = {
+                    "passes": int(inline_sam_passes_requested),
+                    "boxes": 0,
+                    "accepted_boxes": 0,
+                    "fallback_boxes": 0,
+                    "clipped_boxes": 0,
+                    "guard_reject_boxes": 0,
+                    "candidate_masks": 0,
+                    "accepted_masks": 0,
+                    "selected": {"tight": 0, "iou": 0, "fallback": 0},
+                    "max_outside_guard_ratio": 0.0,
+                    "max_detector_coverage": 0.0,
+                    "max_area_ratio": 1.0,
+                    "samples": [],
+                }
+    finally:
+        if acquired:
+            _detect_sem.release()
 
-                refined_boxes_abs = list(raw_boxes_abs)
-                if raw_boxes_abs and combined_result.refine is not None:
-                    refine_result = combined_result.refine
-                    refined_boxes_abs = list(refine_result.boxes or raw_boxes_abs)
-                    refined_polygons_abs = list(refine_result.polygons or [])
-                    refined_mask_tiles_abs = list(refine_result.mask_tiles or [])
-                    sam_summary = dict(refine_result.summary or {})
-                    sam_refined = True
-                else:
-                    # No boxes to refine still counts as full detect path.
-                    sam_refined = True
-                    sam_summary = {
-                        "passes": int(inline_sam_passes_requested),
-                        "boxes": 0,
-                        "accepted_boxes": 0,
-                        "fallback_boxes": 0,
-                        "clipped_boxes": 0,
-                        "guard_reject_boxes": 0,
-                        "candidate_masks": 0,
-                        "accepted_masks": 0,
-                        "selected": {"tight": 0, "iou": 0, "fallback": 0},
-                        "max_outside_guard_ratio": 0.0,
-                        "max_detector_coverage": 0.0,
-                        "max_area_ratio": 1.0,
-                        "samples": [],
-                    }
-        finally:
-            if acquired:
-                _detect_sem.release()
-        
-        boxed_b64 = base64.b64encode(boxed_jpeg).decode("ascii") if boxed_jpeg else ""
-        
-        #Convert boxes to YOLO normalized format (cx, cy, w, h)
-        if len(working_image_size) != 2 or int(working_image_size[0]) <= 0 or int(working_image_size[1]) <= 0:
-            working_image_size = await asyncio.to_thread(_vision_working_image_size, image_bytes)
-        iw, ih = [int(v) for v in working_image_size]
+    boxed_b64 = base64.b64encode(boxed_jpeg).decode("ascii") if boxed_jpeg else ""
 
-        raw_yolo_boxes = []
-        for (x1, y1, x2, y2) in raw_boxes_abs:
-            cx = (x1 + x2) / 2 / iw
-            cy = (y1 + y2) / 2 / ih
-            w = (x2 - x1) / iw
-            h = (y2 - y1) / ih
-            raw_yolo_boxes.append(f"{cx:.6f} {cy:.6f} {w:.6f} {h:.6f}")
+    #Convert boxes to YOLO normalized format (cx, cy, w, h)
+    if len(working_image_size) != 2 or int(working_image_size[0]) <= 0 or int(working_image_size[1]) <= 0:
+        working_image_size = await asyncio.to_thread(_vision_working_image_size, image_bytes)
+    iw, ih = [int(v) for v in working_image_size]
 
-        yolo_boxes = []
-        boxes_out = refined_boxes_abs if refined_boxes_abs else raw_boxes_abs
-        for (x1, y1, x2, y2) in boxes_out:
-            cx = (x1 + x2) / 2 / iw
-            cy = (y1 + y2) / 2 / ih
-            w = (x2 - x1) / iw
-            h = (y2 - y1) / ih
-            yolo_boxes.append(f"{cx:.6f} {cy:.6f} {w:.6f} {h:.6f}")
-        if len(refined_polygons_abs) < len(yolo_boxes):
-            refined_polygons_abs.extend([[] for _ in range(len(yolo_boxes) - len(refined_polygons_abs))])
-        sam_polygons = _normalize_abs_polygons(refined_polygons_abs[:len(yolo_boxes)], iw, ih)
-        if len(refined_mask_tiles_abs) < len(yolo_boxes):
-            refined_mask_tiles_abs.extend([{} for _ in range(len(yolo_boxes) - len(refined_mask_tiles_abs))])
-        sam_mask_tiles = _normalize_abs_mask_tiles(refined_mask_tiles_abs[:len(yolo_boxes)], iw, ih)
+    raw_yolo_boxes = []
+    for (x1, y1, x2, y2) in raw_boxes_abs:
+        cx = (x1 + x2) / 2 / iw
+        cy = (y1 + y2) / 2 / ih
+        w = (x2 - x1) / iw
+        h = (y2 - y1) / ih
+        raw_yolo_boxes.append(f"{cx:.6f} {cy:.6f} {w:.6f} {h:.6f}")
 
-        box_delta = _box_delta_summary(raw_boxes_abs, boxes_out)
-        detect_diag = {
-            "compute_rid": req_id,
-            "served_rid": req_id,
-            "cache_hit": False,
-            "image_source": image_source,
-            "raw_box_count": int(len(raw_boxes_abs)),
-            "out_box_count": int(len(yolo_boxes)),
-            "sam_refined": bool(sam_refined),
-            "sam_summary": dict(sam_summary or {}),
-            "box_delta": box_delta,
-        }
-        payload = {
-            "boxed_image": boxed_b64,
-            "boxes": yolo_boxes,
-            "boxes_yolo": "|".join(yolo_boxes),
-            "raw_boxes": raw_yolo_boxes,
-            "raw_boxes_yolo": "|".join(raw_yolo_boxes),
-            "sam_polygons": sam_polygons,
-            "sam_mask_tiles": sam_mask_tiles,
-            "sam_refined": bool(sam_refined),
-            "sam_inline_passes_requested": int(inline_sam_passes_requested),
-            "detect_diag": detect_diag,
-        }
-        _cache_set(
-            _detect_result_cache,
-            cache_key,
-            payload,
-            max_items=_DETECT_RESULT_CACHE_MAX,
-        )
-        total_ms = (time.perf_counter() - t_req) * 1000.0
-        log_action(
-            "labeler_detect_done",
-            f"rid={req_id}; serial={serial_i}; prefetch={prefetch}; fast={fast}",
-            (
-                f"ms total={int(round(total_ms))} img={int(round(image_ms))} sem={int(round(sem_wait_ms))} "
-                f"detect={int(round(detect_ms))} sam={int(round(sam_ms))}; src={image_source}; "
-                f"img_bytes={len(image_bytes)} img_size={iw}x{ih}; raw_boxes={len(raw_boxes_abs)}; "
-                f"out_boxes={len(yolo_boxes)}; sam_refined={int(bool(sam_refined))}; "
-                f"sam_passes={int(inline_sam_passes_requested)}; "
-                f"delta_shifted={int(box_delta.get('shifted') or 0)}; "
-                f"delta_max_center_px={float(box_delta.get('max_center_shift_px') or 0.0):.2f}; "
-                f"delta_max_edge_px={float(box_delta.get('max_edge_shift_px') or 0.0):.2f}; "
-                f"sam=[{_compact_refine_summary(sam_summary)}]"
-            ),
-        )
-        return _with_cors(web.json_response(payload), request)
+    yolo_boxes = []
+    boxes_out = refined_boxes_abs if refined_boxes_abs else raw_boxes_abs
+    for (x1, y1, x2, y2) in boxes_out:
+        cx = (x1 + x2) / 2 / iw
+        cy = (y1 + y2) / 2 / ih
+        w = (x2 - x1) / iw
+        h = (y2 - y1) / ih
+        yolo_boxes.append(f"{cx:.6f} {cy:.6f} {w:.6f} {h:.6f}")
+    if len(refined_polygons_abs) < len(yolo_boxes):
+        refined_polygons_abs.extend([[] for _ in range(len(yolo_boxes) - len(refined_polygons_abs))])
+    sam_polygons = _normalize_abs_polygons(refined_polygons_abs[:len(yolo_boxes)], iw, ih)
+    if len(refined_mask_tiles_abs) < len(yolo_boxes):
+        refined_mask_tiles_abs.extend([{} for _ in range(len(yolo_boxes) - len(refined_mask_tiles_abs))])
+    sam_mask_tiles = _normalize_abs_mask_tiles(refined_mask_tiles_abs[:len(yolo_boxes)], iw, ih)
+
+    box_delta = _box_delta_summary(raw_boxes_abs, boxes_out)
+    detect_diag = {
+        "compute_rid": req_id,
+        "served_rid": req_id,
+        "cache_hit": False,
+        "image_source": image_source,
+        "raw_box_count": int(len(raw_boxes_abs)),
+        "out_box_count": int(len(yolo_boxes)),
+        "sam_refined": bool(sam_refined),
+        "sam_summary": dict(sam_summary or {}),
+        "box_delta": box_delta,
+    }
+    payload = {
+        "boxed_image": boxed_b64,
+        "boxes": yolo_boxes,
+        "boxes_yolo": "|".join(yolo_boxes),
+        "raw_boxes": raw_yolo_boxes,
+        "raw_boxes_yolo": "|".join(raw_yolo_boxes),
+        "sam_polygons": sam_polygons,
+        "sam_mask_tiles": sam_mask_tiles,
+        "sam_refined": bool(sam_refined),
+        "sam_inline_passes_requested": int(inline_sam_passes_requested),
+        "detect_diag": detect_diag,
+    }
+    _cache_set(
+        _detect_result_cache,
+        cache_key,
+        payload,
+        max_items=_DETECT_RESULT_CACHE_MAX,
+        serial=serial_i,
+        serial_index=_detect_cache_keys_by_serial,
+    )
+    total_ms = (time.perf_counter() - t_req) * 1000.0
+    log_action(
+        "labeler_detect_done",
+        f"rid={req_id}; serial={serial_i}; prefetch={prefetch}; fast={fast}",
+        (
+            f"ms total={int(round(total_ms))} img={int(round(image_ms))} sem={int(round(sem_wait_ms))} "
+            f"detect={int(round(detect_ms))} sam={int(round(sam_ms))}; src={image_source}; "
+            f"img_bytes={len(image_bytes)} img_size={iw}x{ih}; raw_boxes={len(raw_boxes_abs)}; "
+            f"out_boxes={len(yolo_boxes)}; sam_refined={int(bool(sam_refined))}; "
+            f"sam_passes={int(inline_sam_passes_requested)}; "
+            f"delta_shifted={int(box_delta.get('shifted') or 0)}; "
+            f"delta_max_center_px={float(box_delta.get('max_center_shift_px') or 0.0):.2f}; "
+            f"delta_max_edge_px={float(box_delta.get('max_edge_shift_px') or 0.0):.2f}; "
+            f"sam=[{_compact_refine_summary(sam_summary)}]"
+        ),
+    )
+    return 200, payload, ""
+
+
+async def _warm_single_detect_item(serial_i: int, url: str) -> str:
+    """Warm one uncached detect item using the foreground detect pipeline."""
+    cache_key = _detect_cache_key(serial_i, url, fast=False)
+    if _cache_get(_detect_result_cache, cache_key) is not None:
+        return "cached"
+    status, payload, _err = await _run_detect_request(
+        {"serial": int(serial_i), "url": str(url or "").strip(), "fast": False, "prefetch": False},
+        warming=True,
+    )
+    if status == 200 and payload is not None:
+        return "warmed"
+    return "failed"
+
+
+async def post_detect(request: web.Request) -> web.Response:
+    """Run YOLO+SAM detection on an image. Accepts serial (preferred) or URL."""
+    try:
+        data = await _read_json_body(request)
+        status, payload, err_text = await _run_detect_request(data)
+        if status == 200 and payload is not None:
+            return _with_cors(web.json_response(payload), request)
+        return _with_cors(web.Response(status=status, text=err_text or "Request failed"), request)
     except web.HTTPException as e:
         return _with_cors(web.Response(status=e.status, text=str(e.text or e.reason or "Request failed")), request)
     except Exception as e:
@@ -6408,6 +7133,14 @@ async def post_refine(request: web.Request) -> web.Response:
                 ),
             )
             return _with_cors(web.json_response(cached_payload), request)
+
+        if prefetch and _labeler_cv_scheduler.background_busy():
+            log_action(
+                "labeler_refine_prefetch_skipped",
+                f"rid={req_id}; serial={serial_i}; prefetch={prefetch}; passes={passes}",
+                "reason=cv_scheduler_busy",
+            )
+            return _with_cors(web.Response(status=429, text="Busy"), request)
 
         boxes: List[Tuple[float, float, float, float]] = []
         for b in boxes_raw:
@@ -6482,6 +7215,7 @@ async def post_refine(request: web.Request) -> web.Response:
             acquired = True
 
             refine_timeout = _REFINE_PREFETCH_TIMEOUT_SEC if prefetch else _REFINE_TIMEOUT_SEC
+            cv_priority = "background" if prefetch else "foreground"
             try:
                 refine_result = await asyncio.wait_for(
                     _run_labeler_cv(
@@ -6490,6 +7224,8 @@ async def post_refine(request: web.Request) -> web.Response:
                         boxes,
                         passes=passes,
                         timeout_sec=refine_timeout,
+                        priority=cv_priority,
+                        fast_reject=prefetch,
                     ),
                     timeout=refine_timeout,
                 )
@@ -6497,6 +7233,8 @@ async def post_refine(request: web.Request) -> web.Response:
                 refined_polygons_abs = list(refine_result.polygons or [])
                 refined_mask_tiles_abs = list(refine_result.mask_tiles or [])
                 sam_summary = dict(refine_result.summary or {})
+            except _LabelerCVBusyError:
+                raise web.HTTPTooManyRequests(text="Busy")
             except Exception as e:
                 error_kind, error_text = _compact_exception_diag(e)
                 log_action(
@@ -6557,6 +7295,8 @@ async def post_refine(request: web.Request) -> web.Response:
             cache_key,
             payload,
             max_items=_REFINE_RESULT_CACHE_MAX,
+            serial=serial_i,
+            serial_index=_refine_cache_keys_by_serial,
         )
         total_ms = (time.perf_counter() - t_req) * 1000.0
         log_action(
@@ -6578,458 +7318,537 @@ async def post_refine(request: web.Request) -> web.Response:
         return _internal_error_response(request)
 
 
+async def _run_identify_request(
+    data: Dict[str, Any],
+    *,
+    warming: bool = False,
+    warm_generation: Optional[int] = None,
+) -> Tuple[int, Optional[Dict[str, Any]], str]:
+    """Core DINOv3 identification pipeline shared by post_identify and background warm."""
+    global _identify_prefetch_timeout_streak, _identify_prefetch_backoff_until_mono
+    serial = data.get("serial")
+    url = data.get("url")
+    prefetch = bool(data.get("prefetch"))
+    background = prefetch or warming
+    rerank = bool(data.get("rerank", True))
+    boxes_raw = data.get("boxes", [])  #List of "cx cy w h" strings
+    focus_crop_idx_raw = data.get("focus_crop_idx")
+    focus_crop_idx: Optional[int] = None
+    try:
+        if focus_crop_idx_raw is not None and str(focus_crop_idx_raw).strip() != "":
+            parsed_focus = int(focus_crop_idx_raw)
+            if parsed_focus >= 0:
+                focus_crop_idx = parsed_focus
+    except Exception:
+        focus_crop_idx = None
+    serial_i = _parse_serial(str(serial or ""))
+    try:
+        await V.warm_labeler_refs(force=False)
+    except Exception:
+        pass
+    refs_per_full = max(1, int(getattr(settings, "labeler_ref_per_candidate", 5) or 5))
+    refs_per = refs_per_full
+    refs_per_target = int(refs_per)
+    # Ask for a slightly deeper pool so filtered or broken refs do not leave
+    # visible gaps in the UI.
+    refs_per_keep = max(refs_per_target, refs_per_target + 4)
+    refs_per_query = max(refs_per_keep, refs_per_target * 3)
+    top_k = max(1, int(getattr(settings, "labeler_top_k", 9) or 9))
+    # Serve classify refs through the existing ref-crop URL endpoint backed
+    # by local serial/crop metadata instead of inlining thumbs in the hot path.
+    include_ref_thumbs = False
+
+    boxes_sig = "|".join(str(b).strip() for b in boxes_raw)
+    req_id = _hash_cache_key(
+        "identify_req",
+        time.time_ns(),
+        serial_i or "",
+        str(url or "").strip(),
+        int(bool(prefetch)),
+        int(refs_per_query),
+        int(bool(include_ref_thumbs)),
+        focus_crop_idx if (focus_crop_idx is not None) else "",
+        boxes_sig,
+    )[:10]
+    trace_identify = _identify_should_trace(prefetch)
+    if prefetch:
+        now_mono = time.monotonic()
+        backoff_left_ms = int(round(max(0.0, float(_identify_prefetch_backoff_until_mono) - now_mono) * 1000.0))
+        if backoff_left_ms > 0:
+            if trace_identify:
+                log_action(
+                    "labeler_identify_prefetch_skipped",
+                    f"rid={req_id}; serial={serial_i}; prefetch={prefetch}",
+                    f"reason=timeout_backoff; backoff_left_ms={backoff_left_ms}; streak={int(_identify_prefetch_timeout_streak)}",
+                )
+            return 429, None, "Busy"
+    req_t0 = time.perf_counter()
+    sem_wait_ms = 0.0
+    identify_ms = 0.0
+    image_fetch_ms = 0.0
+    image_source = "none"
+    enrich_ms = 0.0
+    metadata_ref_ms = 0.0
+    metadata_ref_applied = 0
+    metadata_ref_total = 0
+    metadata_ref_gallery = 0
+    metadata_ref_fallback = 0
+    singleflight_wait_ms = 0.0
+    payload_for_singleflight: Optional[Dict[str, Any]] = None
+
+    pre_gallery_token = _current_gallery_version_token()
+    cache_key = _identify_cache_key(
+        serial_i,
+        url,
+        rerank=rerank,
+        top_k=top_k,
+        refs_per_query=refs_per_query,
+        include_ref_thumbs=include_ref_thumbs,
+        boxes_sig=boxes_sig,
+    )
+    cached_payload = _cache_get(_identify_result_cache, cache_key)
+    if cached_payload is not None:
+        filtered_payload = _filter_identify_payload_flagged_refs(cached_payload)
+        if trace_identify:
+            stats = _identify_result_ref_stats(list(filtered_payload.get("results") or []))
+            log_action(
+                "labeler_identify_cache_hit",
+                f"rid={req_id}; serial={serial_i}; prefetch={prefetch}",
+                (
+                    f"boxes={len(boxes_raw)}; top_k={top_k}; refs_per={refs_per_query}; thumbs={int(bool(include_ref_thumbs))}; "
+                    f"crops={stats['crops']}; cands={stats['cands']}; "
+                    f"with_refs={stats['with_refs']}; zero_refs={stats['zero_refs']}; "
+                    f"avg_refs={stats['avg_refs']}; inline_refs={stats['inline_refs']}; "
+                    f"url_refs={stats['url_refs']}; inline_cands={stats['inline_cands']}; "
+                    f"url_only_cands={stats['url_only_cands']}"
+                ),
+            )
+        return 200, filtered_payload, ""
+
+    singleflight_future, singleflight_owner = await _identify_singleflight_enter(cache_key)
+    if not singleflight_owner:
+        wait_timeout = min(10.0, _IDENTIFY_PREFETCH_TIMEOUT_SEC) if prefetch else max(75.0, _IDENTIFY_TIMEOUT_SEC + 30.0)
+        t_wait = time.perf_counter()
+        try:
+            shared = await asyncio.wait_for(asyncio.shield(singleflight_future), timeout=wait_timeout)
+            singleflight_wait_ms = (time.perf_counter() - t_wait) * 1000.0
+            if isinstance(shared, dict) and shared.get("results") is not None:
+                filtered_shared = _filter_identify_payload_flagged_refs(shared)
+                if trace_identify:
+                    stats = _identify_result_ref_stats(list(filtered_shared.get("results") or []))
+                    log_action(
+                        "labeler_identify_singleflight_join",
+                        f"rid={req_id}; serial={serial_i}; prefetch={prefetch}",
+                        (
+                            f"wait_ms={int(round(singleflight_wait_ms))}; "
+                            f"crops={stats['crops']}; cands={stats['cands']}; "
+                            f"with_refs={stats['with_refs']}; zero_refs={stats['zero_refs']}; "
+                            f"avg_refs={stats['avg_refs']}; inline_refs={stats['inline_refs']}; "
+                            f"url_refs={stats['url_refs']}; inline_cands={stats['inline_cands']}; "
+                            f"url_only_cands={stats['url_only_cands']}"
+                        ),
+                    )
+                return 200, filtered_shared, ""
+        except asyncio.TimeoutError:
+            singleflight_wait_ms = (time.perf_counter() - t_wait) * 1000.0
+            cached_after_wait = _cache_get(_identify_result_cache, cache_key)
+            if cached_after_wait is not None:
+                return 200, _filter_identify_payload_flagged_refs(cached_after_wait), ""
+            if trace_identify:
+                log_action(
+                    "labeler_identify_singleflight_timeout",
+                    f"rid={req_id}; serial={serial_i}; prefetch={prefetch}",
+                    f"wait_ms={int(round(singleflight_wait_ms))}; timeout_s={wait_timeout}",
+                )
+            return 429, None, "Busy"
+        except Exception:
+            cached_after_wait = _cache_get(_identify_result_cache, cache_key)
+            if cached_after_wait is not None:
+                return 200, _filter_identify_payload_flagged_refs(cached_after_wait), ""
+            return 429, None, "Busy"
+
+    try:
+        t_image_start = time.perf_counter()
+        image_bytes = None
+        if serial_i is not None:
+            try:
+                image_bytes = await labeler_cache.get_cached_image_async(int(serial_i))
+                if image_bytes:
+                    image_source = "cache"
+            except Exception:
+                image_bytes = None
+
+        if not image_bytes and not url:
+            if trace_identify:
+                log_action(
+                    "labeler_identify_bad_request",
+                    f"rid={req_id}; serial={serial_i}; prefetch={prefetch}",
+                    "missing url and serial-cache image",
+                )
+            return 400, None, "Missing url or serial"
+
+        if not image_bytes:
+            image_bytes = await _fetch_image_bytes_for_labeler(
+                serial_i,
+                url,
+                bypass_backoff=True,
+            )
+            image_source = "fetch"
+
+        if not image_bytes:
+            if trace_identify:
+                log_action(
+                    "labeler_identify_no_image",
+                    f"rid={req_id}; serial={serial_i}; prefetch={prefetch}",
+                    f"source={image_source}",
+                )
+            return 400, None, "No image available"
+        image_fetch_ms = (time.perf_counter() - t_image_start) * 1000.0
+
+        boxes: List[Tuple[float, float, float, float]] = []
+        for b in boxes_raw:
+            try:
+                parts = [float(p) for p in str(b).strip().split()]
+            except Exception:
+                continue
+            if len(parts) == 4:
+                boxes.append((parts[0], parts[1], parts[2], parts[3]))
+
+        if prefetch and len(boxes) > int(_IDENTIFY_PREFETCH_MAX_BOXES):
+            if trace_identify:
+                log_action(
+                    "labeler_identify_prefetch_skipped",
+                    f"rid={req_id}; serial={serial_i}; prefetch={prefetch}",
+                    f"reason=too_many_boxes; parsed_boxes={len(boxes)}; max_boxes={int(_IDENTIFY_PREFETCH_MAX_BOXES)}",
+                )
+            return 429, None, "Busy"
+
+        if trace_identify:
+            log_action(
+                "labeler_identify_start",
+                f"rid={req_id}; serial={serial_i}; prefetch={prefetch}",
+                (
+                    f"raw_boxes={len(boxes_raw)}; parsed_boxes={len(boxes)}; "
+                    f"top_k={top_k}; refs_per={refs_per_query}; thumbs={int(bool(include_ref_thumbs))}; "
+                    f"rerank={int(bool(rerank))}; "
+                    f"focus={focus_crop_idx if focus_crop_idx is not None else -1}; "
+                    f"img_src={image_source}; img_ms={int(round(image_fetch_ms))}; "
+                    f"sf_wait_ms={int(round(singleflight_wait_ms))}"
+                ),
+            )
+
+        # Run identify on provided boxes (normalized cx,cy,w,h).
+        acquired = False
+        try:
+            t_sem_wait = time.perf_counter()
+            if background and _labeler_cv_scheduler.background_busy():
+                return 429, None, "Busy"
+            await _identify_sem.acquire()
+            acquired = True
+            sem_wait_ms = (time.perf_counter() - t_sem_wait) * 1000.0
+
+            timeout_sec = (_IDENTIFY_PREFETCH_TIMEOUT_SEC if prefetch else _IDENTIFY_TIMEOUT_SEC)
+            t_identify = time.perf_counter()
+            result = await asyncio.wait_for(
+                _run_labeler_cv(
+                    V.identify_boxes,
+                    image_bytes,
+                    boxes,
+                    priority="background" if background else "foreground",
+                    fast_reject=background,
+                    rerank=rerank,
+                    top_k=top_k,
+                    refs_per=refs_per_query,
+                    include_ref_thumbs=include_ref_thumbs,
+                    focus_crop_idx=focus_crop_idx,
+                    trace_tag=(
+                        f"rid={req_id}; serial={serial_i}; prefetch={prefetch}; "
+                        f"thumbs={int(bool(include_ref_thumbs))}; focus={focus_crop_idx if focus_crop_idx is not None else -1}"
+                        if (not prefetch or trace_identify)
+                        else None
+                    ),
+                    timeout_sec=timeout_sec,
+                ),
+                timeout=timeout_sec,
+            )
+            identify_ms = (time.perf_counter() - t_identify) * 1000.0
+            if prefetch:
+                _identify_prefetch_timeout_streak = max(0, int(_identify_prefetch_timeout_streak) - 1)
+                if _identify_prefetch_timeout_streak <= 0:
+                    _identify_prefetch_backoff_until_mono = 0.0
+        except _LabelerCVBusyError:
+            return 429, None, "Busy"
+        except (asyncio.TimeoutError, TimeoutError):
+            if prefetch:
+                _identify_prefetch_timeout_streak = min(3, int(_identify_prefetch_timeout_streak) + 1)
+                backoff_sec = min(
+                    8.0,
+                    1.0 * float(2 ** max(0, int(_identify_prefetch_timeout_streak) - 1)),
+                )
+                _identify_prefetch_backoff_until_mono = time.monotonic() + backoff_sec
+            log_action("labeler_identify_timeout", f"serial={serial}", f"prefetch={prefetch}")
+            if trace_identify or not prefetch:
+                log_action(
+                    "labeler_identify_timeout_trace",
+                    f"rid={req_id}; serial={serial_i}; prefetch={prefetch}",
+                    (
+                        f"sem_wait_ms={int(round(sem_wait_ms))}; "
+                        f"timeout_s={timeout_sec}; img_ms={int(round(image_fetch_ms))}; "
+                        f"boxes={len(boxes)}; top_k={top_k}; refs_per={refs_per_query}; "
+                        f"thumbs={int(bool(include_ref_thumbs))}; focus={focus_crop_idx if focus_crop_idx is not None else -1}"
+                    ),
+                )
+            return 504, None, "Identify timed out"
+        finally:
+            if acquired:
+                _identify_sem.release()
+
+        # Enrich candidates with physical descriptions from local cache (if available)
+        try:
+            t_enrich = time.perf_counter()
+            from ..services import profile_cache
+            for crop in result.results:
+                for cand in crop.get("candidates", []) or []:
+                    name = cand.get("name")
+                    if not name:
+                        continue
+                    prof = profile_cache.get_profile_local(str(name))
+                    if not prof:
+                        continue
+                    desc = prof.get("physical_description") or prof.get("physical")
+                    if desc:
+                        cand["desc"] = str(desc)
+            enrich_ms = (time.perf_counter() - t_enrich) * 1000.0
+        except Exception:
+            pass
+
+        # Keep refs strictly query-specific from DINO similarity results.
+        # For each predicted cat, use only its DINO-ranked refs and map them
+        # to ref-crop endpoints; no deterministic metadata fallback override.
+        try:
+            t_metadata_refs = time.perf_counter()
+            await _ensure_photo_crop_index_cache(force=False)
+            manual_ref_cache_warmed_or_attempted = False
+            local_serials_snapshot = await _local_serials_async(force_refresh=False)
+
+            for crop in [row for row in result.results if isinstance(row, dict)]:
+                for cand in crop.get("candidates", []) or []:
+                    refs_raw = cand.get("refs")
+                    ref_target = max(1, int(refs_per_target))
+                    ref_keep_limit = max(ref_target, int(refs_per_keep))
+                    refs_meta = list(refs_raw) if isinstance(refs_raw, list) else []
+                    selected_refs: List[Dict[str, Any]] = []
+                    seen_sc: Set[Tuple[int, int]] = set()
+                    seen_img: Set[str] = set()
+                    for row in refs_meta:
+                        if not isinstance(row, dict):
+                            continue
+                        img_b64 = str(row.get("img") or "").strip()
+                        if img_b64 and img_b64 in seen_img:
+                            continue
+                        serial_ref: Optional[int] = None
+                        crop_ref: Optional[int] = None
+                        try:
+                            serial_ref = int(row.get("serial"))
+                            crop_ref = int(row.get("crop"))
+                        except Exception:
+                            serial_ref = None
+                            crop_ref = None
+                        if serial_ref is None or crop_ref is None or serial_ref <= 0 or crop_ref <= 0:
+                            # Keep DINO-ranked inline refs even if serial/crop metadata is missing.
+                            if not img_b64:
+                                continue
+                            selected_refs.append({
+                                "img": img_b64,
+                                "url": "",
+                                "serial": None,
+                                "crop": None,
+                                "source": "dino_gallery_inline",
+                            })
+                            seen_img.add(img_b64)
+                            if len(selected_refs) >= ref_keep_limit:
+                                break
+                            continue
+                        if _is_flagged_ref_serial(int(serial_ref)):
+                            continue
+                        key_sc = (serial_ref, crop_ref)
+                        if key_sc in seen_sc:
+                            continue
+                        entry = _photo_crop_index_cache.get((int(serial_ref), int(crop_ref))) or {}
+                        if not entry:
+                            # Skip refs whose metadata entry was removed so
+                            # the gallery does not resurrect stale thumbnails.
+                            continue
+                        seen_sc.add(key_sc)
+                        ref_url = _photo_ref_crop_url(serial_ref, crop_ref)
+                        selected_refs.append({
+                            "img": img_b64,
+                            "url": ref_url,
+                            "serial": serial_ref,
+                            "crop": crop_ref,
+                            "source": "dino_gallery",
+                        })
+                        if img_b64:
+                            seen_img.add(img_b64)
+                        if len(selected_refs) >= ref_keep_limit:
+                            break
+
+                    if (
+                        len(selected_refs) < ref_target
+                        and str(cand.get("name") or "").strip()
+                        and not manual_ref_cache_warmed_or_attempted
+                        and (
+                            not _manual_metadata_ref_cache
+                            or float(_manual_metadata_ref_built_mono) <= 0.0
+                            or (time.monotonic() - float(_manual_metadata_ref_built_mono))
+                            >= _MANUAL_METADATA_REF_TTL_SEC
+                        )
+                    ):
+                        manual_ref_cache_warmed_or_attempted = True
+                        try:
+                            alias_lookup, _, _ = await asyncio.to_thread(_load_profile_catalog)
+                            await _ensure_manual_metadata_ref_cache(alias_lookup, force=False)
+                        except Exception as e:
+                            log_action(
+                                "labeler_manual_metadata_ref_cache_error",
+                                "error",
+                                f"{type(e).__name__}: {e!r}",
+                            )
+
+                    selected_refs, fallback_added = _supplement_candidate_refs_with_fallback(
+                        selected_refs,
+                        cat_name=str(cand.get("name") or ""),
+                        ref_target=ref_target,
+                        ref_keep_limit=ref_keep_limit,
+                        seen_sc=seen_sc,
+                        prefer_serial=serial_i,
+                        local_serials_snapshot=local_serials_snapshot,
+                    )
+                    cand["refs"] = selected_refs
+                    if cand["refs"]:
+                        metadata_ref_applied += 1
+                    metadata_ref_total += len(cand["refs"])
+                    metadata_ref_gallery += int(len(cand["refs"]))
+                    metadata_ref_fallback += int(fallback_added)
+
+            metadata_ref_ms = (time.perf_counter() - t_metadata_refs) * 1000.0
+        except Exception as e:
+            log_action(
+                "labeler_identify_metadata_refs_error",
+                "error",
+                f"{type(e).__name__}: {e!r}",
+            )
+
+        payload = {"results": result.results}
+        payload_for_singleflight = payload
+        store_cache_key = cache_key
+        if pre_gallery_token.startswith("v0:"):
+            post_gallery_token = _current_gallery_version_token()
+            if post_gallery_token != pre_gallery_token and not post_gallery_token.startswith("v0:"):
+                store_cache_key = _identify_cache_key(
+                    serial_i,
+                    url,
+                    rerank=rerank,
+                    top_k=top_k,
+                    refs_per_query=refs_per_query,
+                    include_ref_thumbs=include_ref_thumbs,
+                    boxes_sig=boxes_sig,
+                )
+        _cache_set(
+            _identify_result_cache,
+            store_cache_key,
+            payload,
+            max_items=_IDENTIFY_RESULT_CACHE_MAX,
+            serial=serial_i,
+            serial_index=_identify_cache_keys_by_serial,
+        )
+        _schedule_ref_crop_warm(
+            _collect_identify_result_ref_pairs(
+                list(result.results or []),
+                max_candidates=_CLASSIFY_REF_CROP_WARM_MAX_CANDIDATES,
+                max_refs_per_candidate=_CLASSIFY_REF_CROP_WARM_MAX_REFS,
+            ),
+            thumb_size=_REF_CROP_WARM_SIZE,
+            force=False,
+            generation=warm_generation,
+        )
+        if trace_identify:
+            stats = _identify_result_ref_stats(list(result.results or []))
+            total_ms = (time.perf_counter() - req_t0) * 1000.0
+            log_action(
+                "labeler_identify_done",
+                f"rid={req_id}; serial={serial_i}; prefetch={prefetch}",
+                (
+                    f"ms total={int(round(total_ms))} img={int(round(image_fetch_ms))} "
+                    f"sem={int(round(sem_wait_ms))} id={int(round(identify_ms))} "
+                    f"enrich={int(round(enrich_ms))} metadata_refs={int(round(metadata_ref_ms))}; "
+                    f"src={image_source}; refs_per={refs_per_query}; thumbs={int(bool(include_ref_thumbs))}; "
+                    f"crops={stats['crops']}; cands={stats['cands']}; "
+                    f"with_refs={stats['with_refs']}; zero_refs={stats['zero_refs']}; "
+                    f"avg_refs={stats['avg_refs']}; max_refs={stats['max_refs']}; "
+                    f"inline_refs={stats['inline_refs']}; url_refs={stats['url_refs']}; "
+                    f"inline_cands={stats['inline_cands']}; url_only_cands={stats['url_only_cands']}; "
+                    f"metadata_applied={int(metadata_ref_applied)}; metadata_total={int(metadata_ref_total)}; "
+                    f"metadata_gallery={int(metadata_ref_gallery)}; metadata_fallback={int(metadata_ref_fallback)}; "
+                    f"sf_wait={int(round(singleflight_wait_ms))}"
+                ),
+            )
+        return 200, payload, ""
+    finally:
+        if singleflight_owner:
+            await _identify_singleflight_finish(cache_key, singleflight_future, payload_for_singleflight)
+
+
+async def _warm_single_identify_item(
+    serial_i: int,
+    url: str,
+    boxes_raw: List[str],
+    *,
+    warm_generation: int = 0,
+) -> str:
+    """Warm one uncached classify item using the foreground identify pipeline."""
+    if not boxes_raw:
+        return "skipped"
+    refs_per_target = max(1, int(getattr(settings, "labeler_ref_per_candidate", 5) or 5))
+    refs_per_keep = max(refs_per_target, refs_per_target + 4)
+    refs_per_query = max(refs_per_keep, refs_per_target * 3)
+    top_k = max(1, int(getattr(settings, "labeler_top_k", 9) or 9))
+    boxes_sig = "|".join(str(b).strip() for b in boxes_raw)
+    cache_key = _identify_cache_key(
+        serial_i,
+        url,
+        rerank=False,
+        top_k=top_k,
+        refs_per_query=refs_per_query,
+        include_ref_thumbs=False,
+        boxes_sig=boxes_sig,
+    )
+    if _cache_get(_identify_result_cache, cache_key) is not None:
+        return "cached"
+    status, payload, _err = await _run_identify_request(
+        {
+            "serial": int(serial_i),
+            "url": str(url or "").strip(),
+            "boxes": list(boxes_raw),
+            "prefetch": False,
+            "rerank": False,
+        },
+        warming=True,
+        warm_generation=warm_generation if warm_generation > 0 else None,
+    )
+    if status == 200 and payload is not None:
+        return "warmed"
+    return "failed"
+
+
 async def post_identify(request: web.Request) -> web.Response:
     """Run DINOv3 identification on crops from an image."""
     try:
-        global _identify_prefetch_timeout_streak, _identify_prefetch_backoff_until_mono
         data = await _read_json_body(request)
-        serial = data.get("serial")
-        url = data.get("url")
-        prefetch = bool(data.get("prefetch"))
-        rerank = bool(data.get("rerank", True))
-        boxes_raw = data.get("boxes", [])  #List of "cx cy w h" strings
-        focus_crop_idx_raw = data.get("focus_crop_idx")
-        focus_crop_idx: Optional[int] = None
-        try:
-            if focus_crop_idx_raw is not None and str(focus_crop_idx_raw).strip() != "":
-                parsed_focus = int(focus_crop_idx_raw)
-                if parsed_focus >= 0:
-                    focus_crop_idx = parsed_focus
-        except Exception:
-            focus_crop_idx = None
-        serial_i = _parse_serial(str(serial or ""))
-        try:
-            await V.warm_labeler_refs(force=False)
-        except Exception:
-            pass
-        refs_per_full = max(1, int(getattr(settings, "labeler_ref_per_candidate", 5) or 5))
-        refs_per = refs_per_full
-        refs_per_target = int(refs_per)
-        # Ask for a slightly deeper pool so filtered or broken refs do not leave
-        # visible gaps in the UI.
-        refs_per_keep = max(refs_per_target, refs_per_target + 4)
-        refs_per_query = max(refs_per_keep, refs_per_target * 3)
-        top_k = max(1, int(getattr(settings, "labeler_top_k", 9) or 9))
-        # Serve classify refs through the existing ref-crop URL endpoint backed
-        # by local serial/crop metadata instead of inlining thumbs in the hot path.
-        include_ref_thumbs = False
-
-        boxes_sig = "|".join(str(b).strip() for b in boxes_raw)
-        req_id = _hash_cache_key(
-            "identify_req",
-            time.time_ns(),
-            serial_i or "",
-            str(url or "").strip(),
-            int(bool(prefetch)),
-            int(refs_per_query),
-            int(bool(include_ref_thumbs)),
-            focus_crop_idx if (focus_crop_idx is not None) else "",
-            boxes_sig,
-        )[:10]
-        trace_identify = _identify_should_trace(prefetch)
-        if prefetch:
-            now_mono = time.monotonic()
-            backoff_left_ms = int(round(max(0.0, float(_identify_prefetch_backoff_until_mono) - now_mono) * 1000.0))
-            if backoff_left_ms > 0:
-                if trace_identify:
-                    log_action(
-                        "labeler_identify_prefetch_skipped",
-                        f"rid={req_id}; serial={serial_i}; prefetch={prefetch}",
-                        f"reason=timeout_backoff; backoff_left_ms={backoff_left_ms}; streak={int(_identify_prefetch_timeout_streak)}",
-                    )
-                return _with_cors(web.Response(status=429, text="Busy"), request)
-        req_t0 = time.perf_counter()
-        sem_wait_ms = 0.0
-        identify_ms = 0.0
-        image_fetch_ms = 0.0
-        image_source = "none"
-        enrich_ms = 0.0
-        metadata_ref_ms = 0.0
-        metadata_ref_applied = 0
-        metadata_ref_total = 0
-        metadata_ref_gallery = 0
-        metadata_ref_fallback = 0
-        singleflight_wait_ms = 0.0
-        payload_for_singleflight: Optional[Dict[str, Any]] = None
-
-        cache_key = _hash_cache_key(
-            "identify",
-            _IDENTIFY_REF_PIPELINE_VERSION,
-            serial_i or "",
-            str(url or "").strip(),
-            int(bool(rerank)),
-            int(top_k),
-            int(refs_per_query),
-            int(bool(include_ref_thumbs)),
-            boxes_sig,
-        )
-        cached_payload = _cache_get(_identify_result_cache, cache_key)
-        if cached_payload is not None:
-            if trace_identify:
-                stats = _identify_result_ref_stats(list(cached_payload.get("results") or []))
-                log_action(
-                    "labeler_identify_cache_hit",
-                    f"rid={req_id}; serial={serial_i}; prefetch={prefetch}",
-                    (
-                        f"boxes={len(boxes_raw)}; top_k={top_k}; refs_per={refs_per_query}; thumbs={int(bool(include_ref_thumbs))}; "
-                        f"crops={stats['crops']}; cands={stats['cands']}; "
-                        f"with_refs={stats['with_refs']}; zero_refs={stats['zero_refs']}; "
-                        f"avg_refs={stats['avg_refs']}; inline_refs={stats['inline_refs']}; "
-                        f"url_refs={stats['url_refs']}; inline_cands={stats['inline_cands']}; "
-                        f"url_only_cands={stats['url_only_cands']}"
-                    ),
-                )
-            return _with_cors(web.json_response(cached_payload), request)
-
-        singleflight_future, singleflight_owner = await _identify_singleflight_enter(cache_key)
-        if not singleflight_owner:
-            wait_timeout = min(10.0, _IDENTIFY_PREFETCH_TIMEOUT_SEC) if prefetch else max(75.0, _IDENTIFY_TIMEOUT_SEC + 30.0)
-            t_wait = time.perf_counter()
-            try:
-                shared = await asyncio.wait_for(asyncio.shield(singleflight_future), timeout=wait_timeout)
-                singleflight_wait_ms = (time.perf_counter() - t_wait) * 1000.0
-                if isinstance(shared, dict) and shared.get("results") is not None:
-                    if trace_identify:
-                        stats = _identify_result_ref_stats(list(shared.get("results") or []))
-                        log_action(
-                            "labeler_identify_singleflight_join",
-                            f"rid={req_id}; serial={serial_i}; prefetch={prefetch}",
-                            (
-                                f"wait_ms={int(round(singleflight_wait_ms))}; "
-                                f"crops={stats['crops']}; cands={stats['cands']}; "
-                                f"with_refs={stats['with_refs']}; zero_refs={stats['zero_refs']}; "
-                                f"avg_refs={stats['avg_refs']}; inline_refs={stats['inline_refs']}; "
-                                f"url_refs={stats['url_refs']}; inline_cands={stats['inline_cands']}; "
-                                f"url_only_cands={stats['url_only_cands']}"
-                            ),
-                        )
-                    return _with_cors(web.json_response(shared), request)
-            except asyncio.TimeoutError:
-                singleflight_wait_ms = (time.perf_counter() - t_wait) * 1000.0
-                cached_after_wait = _cache_get(_identify_result_cache, cache_key)
-                if cached_after_wait is not None:
-                    return _with_cors(web.json_response(cached_after_wait), request)
-                if trace_identify:
-                    log_action(
-                        "labeler_identify_singleflight_timeout",
-                        f"rid={req_id}; serial={serial_i}; prefetch={prefetch}",
-                        f"wait_ms={int(round(singleflight_wait_ms))}; timeout_s={wait_timeout}",
-                    )
-                return _with_cors(web.Response(status=429, text="Busy"), request)
-            except Exception:
-                cached_after_wait = _cache_get(_identify_result_cache, cache_key)
-                if cached_after_wait is not None:
-                    return _with_cors(web.json_response(cached_after_wait), request)
-                return _with_cors(web.Response(status=429, text="Busy"), request)
-
-        try:
-            t_image_start = time.perf_counter()
-            image_bytes = None
-            if serial_i is not None:
-                try:
-                    image_bytes = await labeler_cache.get_cached_image_async(int(serial_i))
-                    if image_bytes:
-                        image_source = "cache"
-                except Exception:
-                    image_bytes = None
-
-            if not image_bytes and not url:
-                if trace_identify:
-                    log_action(
-                        "labeler_identify_bad_request",
-                        f"rid={req_id}; serial={serial_i}; prefetch={prefetch}",
-                        "missing url and serial-cache image",
-                    )
-                return _with_cors(web.Response(status=400, text="Missing url or serial"), request)
-
-            if not image_bytes:
-                image_bytes = await _fetch_image_bytes_for_labeler(
-                    serial_i,
-                    url,
-                    bypass_backoff=True,
-                )
-                image_source = "fetch"
-
-            if not image_bytes:
-                if trace_identify:
-                    log_action(
-                        "labeler_identify_no_image",
-                        f"rid={req_id}; serial={serial_i}; prefetch={prefetch}",
-                        f"source={image_source}",
-                    )
-                return _with_cors(web.Response(status=400, text="No image available"), request)
-            image_fetch_ms = (time.perf_counter() - t_image_start) * 1000.0
-
-            boxes: List[Tuple[float, float, float, float]] = []
-            for b in boxes_raw:
-                try:
-                    parts = [float(p) for p in str(b).strip().split()]
-                except Exception:
-                    continue
-                if len(parts) == 4:
-                    boxes.append((parts[0], parts[1], parts[2], parts[3]))
-
-            if prefetch and len(boxes) > int(_IDENTIFY_PREFETCH_MAX_BOXES):
-                if trace_identify:
-                    log_action(
-                        "labeler_identify_prefetch_skipped",
-                        f"rid={req_id}; serial={serial_i}; prefetch={prefetch}",
-                        f"reason=too_many_boxes; parsed_boxes={len(boxes)}; max_boxes={int(_IDENTIFY_PREFETCH_MAX_BOXES)}",
-                    )
-                return _with_cors(web.Response(status=429, text="Busy"), request)
-
-            if trace_identify:
-                log_action(
-                    "labeler_identify_start",
-                    f"rid={req_id}; serial={serial_i}; prefetch={prefetch}",
-                    (
-                        f"raw_boxes={len(boxes_raw)}; parsed_boxes={len(boxes)}; "
-                        f"top_k={top_k}; refs_per={refs_per_query}; thumbs={int(bool(include_ref_thumbs))}; "
-                        f"rerank={int(bool(rerank))}; "
-                        f"focus={focus_crop_idx if focus_crop_idx is not None else -1}; "
-                        f"img_src={image_source}; img_ms={int(round(image_fetch_ms))}; "
-                        f"sf_wait_ms={int(round(singleflight_wait_ms))}"
-                    ),
-                )
-
-            # Run identify on provided boxes (normalized cx,cy,w,h).
-            acquired = False
-            try:
-                t_sem_wait = time.perf_counter()
-                await _identify_sem.acquire()
-                acquired = True
-                sem_wait_ms = (time.perf_counter() - t_sem_wait) * 1000.0
-
-                timeout_sec = (_IDENTIFY_PREFETCH_TIMEOUT_SEC if prefetch else _IDENTIFY_TIMEOUT_SEC)
-                t_identify = time.perf_counter()
-                result = await asyncio.wait_for(
-                    _run_labeler_cv(
-                        V.identify_boxes,
-                        image_bytes,
-                        boxes,
-                        rerank=rerank,
-                        top_k=top_k,
-                        refs_per=refs_per_query,
-                        include_ref_thumbs=include_ref_thumbs,
-                        focus_crop_idx=focus_crop_idx,
-                        trace_tag=(
-                            f"rid={req_id}; serial={serial_i}; prefetch={prefetch}; "
-                            f"thumbs={int(bool(include_ref_thumbs))}; focus={focus_crop_idx if focus_crop_idx is not None else -1}"
-                            if (not prefetch or trace_identify)
-                            else None
-                        ),
-                        timeout_sec=timeout_sec,
-                    ),
-                    timeout=timeout_sec,
-                )
-                identify_ms = (time.perf_counter() - t_identify) * 1000.0
-                if prefetch:
-                    _identify_prefetch_timeout_streak = max(0, int(_identify_prefetch_timeout_streak) - 1)
-                    if _identify_prefetch_timeout_streak <= 0:
-                        _identify_prefetch_backoff_until_mono = 0.0
-            except (asyncio.TimeoutError, TimeoutError):
-                if prefetch:
-                    _identify_prefetch_timeout_streak = min(3, int(_identify_prefetch_timeout_streak) + 1)
-                    backoff_sec = min(
-                        8.0,
-                        1.0 * float(2 ** max(0, int(_identify_prefetch_timeout_streak) - 1)),
-                    )
-                    _identify_prefetch_backoff_until_mono = time.monotonic() + backoff_sec
-                log_action("labeler_identify_timeout", f"serial={serial}", f"prefetch={prefetch}")
-                if trace_identify or not prefetch:
-                    log_action(
-                        "labeler_identify_timeout_trace",
-                        f"rid={req_id}; serial={serial_i}; prefetch={prefetch}",
-                        (
-                            f"sem_wait_ms={int(round(sem_wait_ms))}; "
-                            f"timeout_s={timeout_sec}; img_ms={int(round(image_fetch_ms))}; "
-                            f"boxes={len(boxes)}; top_k={top_k}; refs_per={refs_per_query}; "
-                            f"thumbs={int(bool(include_ref_thumbs))}; focus={focus_crop_idx if focus_crop_idx is not None else -1}"
-                        ),
-                    )
-                return _with_cors(web.Response(status=504, text="Identify timed out"), request)
-            finally:
-                if acquired:
-                    _identify_sem.release()
-
-            # Enrich candidates with physical descriptions from local cache (if available)
-            try:
-                t_enrich = time.perf_counter()
-                from ..services import profile_cache
-                for crop in result.results:
-                    for cand in crop.get("candidates", []) or []:
-                        name = cand.get("name")
-                        if not name:
-                            continue
-                        prof = profile_cache.get_profile_local(str(name))
-                        if not prof:
-                            continue
-                        desc = prof.get("physical_description") or prof.get("physical")
-                        if desc:
-                            cand["desc"] = str(desc)
-                enrich_ms = (time.perf_counter() - t_enrich) * 1000.0
-            except Exception:
-                pass
-
-            # Keep refs strictly query-specific from DINO similarity results.
-            # For each predicted cat, use only its DINO-ranked refs and map them
-            # to ref-crop endpoints; no deterministic metadata fallback override.
-            try:
-                t_metadata_refs = time.perf_counter()
-                await _ensure_photo_crop_index_cache(force=False)
-                manual_ref_cache_warmed_or_attempted = False
-                local_serials_snapshot = await _local_serials_async(force_refresh=False)
-
-                for crop in [row for row in result.results if isinstance(row, dict)]:
-                    for cand in crop.get("candidates", []) or []:
-                        refs_raw = cand.get("refs")
-                        ref_target = max(1, int(refs_per_target))
-                        ref_keep_limit = max(ref_target, int(refs_per_keep))
-                        refs_meta = list(refs_raw) if isinstance(refs_raw, list) else []
-                        selected_refs: List[Dict[str, Any]] = []
-                        seen_sc: Set[Tuple[int, int]] = set()
-                        seen_img: Set[str] = set()
-                        for row in refs_meta:
-                            if not isinstance(row, dict):
-                                continue
-                            img_b64 = str(row.get("img") or "").strip()
-                            if img_b64 and img_b64 in seen_img:
-                                continue
-                            serial_ref: Optional[int] = None
-                            crop_ref: Optional[int] = None
-                            try:
-                                serial_ref = int(row.get("serial"))
-                                crop_ref = int(row.get("crop"))
-                            except Exception:
-                                serial_ref = None
-                                crop_ref = None
-                            if serial_ref is None or crop_ref is None or serial_ref <= 0 or crop_ref <= 0:
-                                # Keep DINO-ranked inline refs even if serial/crop metadata is missing.
-                                if not img_b64:
-                                    continue
-                                selected_refs.append({
-                                    "img": img_b64,
-                                    "url": "",
-                                    "serial": None,
-                                    "crop": None,
-                                    "source": "dino_gallery_inline",
-                                })
-                                seen_img.add(img_b64)
-                                if len(selected_refs) >= ref_keep_limit:
-                                    break
-                                continue
-                            if _is_flagged_ref_serial(int(serial_ref)):
-                                continue
-                            key_sc = (serial_ref, crop_ref)
-                            if key_sc in seen_sc:
-                                continue
-                            entry = _photo_crop_index_cache.get((int(serial_ref), int(crop_ref))) or {}
-                            if not entry:
-                                # Skip refs whose metadata entry was removed so
-                                # the gallery does not resurrect stale thumbnails.
-                                continue
-                            seen_sc.add(key_sc)
-                            ref_url = _photo_ref_crop_url(serial_ref, crop_ref)
-                            selected_refs.append({
-                                "img": img_b64,
-                                "url": ref_url,
-                                "serial": serial_ref,
-                                "crop": crop_ref,
-                                "source": "dino_gallery",
-                            })
-                            if img_b64:
-                                seen_img.add(img_b64)
-                            if len(selected_refs) >= ref_keep_limit:
-                                break
-
-                        if (
-                            len(selected_refs) < ref_target
-                            and str(cand.get("name") or "").strip()
-                            and not manual_ref_cache_warmed_or_attempted
-                            and (
-                                not _manual_metadata_ref_cache
-                                or float(_manual_metadata_ref_built_mono) <= 0.0
-                                or (time.monotonic() - float(_manual_metadata_ref_built_mono))
-                                >= _MANUAL_METADATA_REF_TTL_SEC
-                            )
-                        ):
-                            manual_ref_cache_warmed_or_attempted = True
-                            try:
-                                alias_lookup, _, _ = await asyncio.to_thread(_load_profile_catalog)
-                                await _ensure_manual_metadata_ref_cache(alias_lookup, force=False)
-                            except Exception as e:
-                                log_action(
-                                    "labeler_manual_metadata_ref_cache_error",
-                                    "error",
-                                    f"{type(e).__name__}: {e!r}",
-                                )
-
-                        selected_refs, fallback_added = _supplement_candidate_refs_with_fallback(
-                            selected_refs,
-                            cat_name=str(cand.get("name") or ""),
-                            ref_target=ref_target,
-                            ref_keep_limit=ref_keep_limit,
-                            seen_sc=seen_sc,
-                            prefer_serial=serial_i,
-                            local_serials_snapshot=local_serials_snapshot,
-                        )
-                        cand["refs"] = selected_refs
-                        if cand["refs"]:
-                            metadata_ref_applied += 1
-                        metadata_ref_total += len(cand["refs"])
-                        metadata_ref_gallery += int(len(cand["refs"]))
-                        metadata_ref_fallback += int(fallback_added)
-
-                metadata_ref_ms = (time.perf_counter() - t_metadata_refs) * 1000.0
-            except Exception as e:
-                log_action(
-                    "labeler_identify_metadata_refs_error",
-                    "error",
-                    f"{type(e).__name__}: {e!r}",
-                )
-
-            payload = {"results": result.results}
-            payload_for_singleflight = payload
-            _cache_set(
-                _identify_result_cache,
-                cache_key,
-                payload,
-                max_items=_IDENTIFY_RESULT_CACHE_MAX,
-            )
-            _schedule_ref_crop_warm(
-                _collect_identify_result_ref_pairs(
-                    list(result.results or []),
-                    max_candidates=_CLASSIFY_REF_CROP_WARM_MAX_CANDIDATES,
-                    max_refs_per_candidate=_CLASSIFY_REF_CROP_WARM_MAX_REFS,
-                ),
-                thumb_size=_REF_CROP_WARM_SIZE,
-                force=False,
-            )
-            if trace_identify:
-                stats = _identify_result_ref_stats(list(result.results or []))
-                total_ms = (time.perf_counter() - req_t0) * 1000.0
-                log_action(
-                    "labeler_identify_done",
-                    f"rid={req_id}; serial={serial_i}; prefetch={prefetch}",
-                    (
-                        f"ms total={int(round(total_ms))} img={int(round(image_fetch_ms))} "
-                        f"sem={int(round(sem_wait_ms))} id={int(round(identify_ms))} "
-                        f"enrich={int(round(enrich_ms))} metadata_refs={int(round(metadata_ref_ms))}; "
-                        f"src={image_source}; refs_per={refs_per_query}; thumbs={int(bool(include_ref_thumbs))}; "
-                        f"crops={stats['crops']}; cands={stats['cands']}; "
-                        f"with_refs={stats['with_refs']}; zero_refs={stats['zero_refs']}; "
-                        f"avg_refs={stats['avg_refs']}; max_refs={stats['max_refs']}; "
-                        f"inline_refs={stats['inline_refs']}; url_refs={stats['url_refs']}; "
-                        f"inline_cands={stats['inline_cands']}; url_only_cands={stats['url_only_cands']}; "
-                        f"metadata_applied={int(metadata_ref_applied)}; metadata_total={int(metadata_ref_total)}; "
-                        f"metadata_gallery={int(metadata_ref_gallery)}; metadata_fallback={int(metadata_ref_fallback)}; "
-                        f"sf_wait={int(round(singleflight_wait_ms))}"
-                    ),
-                )
+        status, payload, err_text = await _run_identify_request(data)
+        if status == 200 and payload is not None:
             return _with_cors(web.json_response(payload), request)
-        finally:
-            if singleflight_owner:
-                await _identify_singleflight_finish(cache_key, singleflight_future, payload_for_singleflight)
+        return _with_cors(web.Response(status=status, text=err_text or "Request failed"), request)
     except Exception as e:
         log_action("labeler_identify_error", "error", f"{type(e).__name__}: {e!r}")
         return _internal_error_response(request)
@@ -7056,9 +7875,11 @@ async def post_manual_candidates(request: web.Request) -> web.Response:
         if box is None:
             return _with_cors(web.Response(status=400, text="Missing valid box"), request)
 
+        pre_gallery_token = _current_gallery_version_token()
         cache_key = _hash_cache_key(
             "manual_candidates",
             _MANUAL_CANDIDATE_PIPELINE_VERSION,
+            pre_gallery_token,
             serial_i or "",
             str(url or "").strip(),
             box_raw,
@@ -7069,7 +7890,10 @@ async def post_manual_candidates(request: web.Request) -> web.Response:
         )
         cached_payload = _cache_get(_manual_result_cache, cache_key)
         if cached_payload is not None:
-            return _with_cors(web.json_response(cached_payload), request)
+            return _with_cors(
+                web.json_response(_filter_manual_payload_flagged_refs(cached_payload)),
+                request,
+            )
 
         singleflight_future, singleflight_owner = await _manual_singleflight_enter(cache_key)
         if not singleflight_owner:
@@ -7080,16 +7904,25 @@ async def post_manual_candidates(request: web.Request) -> web.Response:
                     timeout=wait_timeout,
                 )
                 if isinstance(shared, dict) and shared.get("candidates") is not None:
-                    return _with_cors(web.json_response(shared), request)
+                    return _with_cors(
+                        web.json_response(_filter_manual_payload_flagged_refs(shared)),
+                        request,
+                    )
             except asyncio.TimeoutError:
                 cached_after_wait = _cache_get(_manual_result_cache, cache_key)
                 if cached_after_wait is not None:
-                    return _with_cors(web.json_response(cached_after_wait), request)
+                    return _with_cors(
+                        web.json_response(_filter_manual_payload_flagged_refs(cached_after_wait)),
+                        request,
+                    )
                 return _with_cors(web.Response(status=429, text="Busy"), request)
             except Exception:
                 cached_after_wait = _cache_get(_manual_result_cache, cache_key)
                 if cached_after_wait is not None:
-                    return _with_cors(web.json_response(cached_after_wait), request)
+                    return _with_cors(
+                        web.json_response(_filter_manual_payload_flagged_refs(cached_after_wait)),
+                        request,
+                    )
                 return _with_cors(web.Response(status=429, text="Busy"), request)
 
         payload_for_singleflight: Optional[Dict[str, Any]] = None
@@ -7131,6 +7964,7 @@ async def post_manual_candidates(request: web.Request) -> web.Response:
                         gallery_ref_search_pool=_MANUAL_QUERY_REF_SEARCH_POOL,
                         rerank=False,
                         timeout_sec=_MANUAL_TIMEOUT_SEC,
+                        priority="foreground",
                     ),
                     timeout=_MANUAL_TIMEOUT_SEC,
                 )
@@ -7177,11 +8011,29 @@ async def post_manual_candidates(request: web.Request) -> web.Response:
                 "candidates": candidates,
             }
             payload_for_singleflight = payload
+            store_cache_key = cache_key
+            if pre_gallery_token.startswith("v0:"):
+                post_gallery_token = _current_gallery_version_token()
+                if post_gallery_token != pre_gallery_token and not post_gallery_token.startswith("v0:"):
+                    store_cache_key = _hash_cache_key(
+                        "manual_candidates",
+                        _MANUAL_CANDIDATE_PIPELINE_VERSION,
+                        post_gallery_token,
+                        serial_i or "",
+                        str(url or "").strip(),
+                        box_raw,
+                        int(_MANUAL_QUERY_REFS_PER_CAT),
+                        int(_MANUAL_QUERY_REF_CAT_LIMIT),
+                        int(_MANUAL_QUERY_REF_SEARCH_POOL),
+                        int(_MANUAL_FALLBACK_REFS_PER_CAT),
+                    )
             _cache_set(
                 _manual_result_cache,
-                cache_key,
+                store_cache_key,
                 payload,
                 max_items=_MANUAL_RESULT_CACHE_MAX,
+                serial=serial_i,
+                serial_index=_manual_cache_keys_by_serial,
             )
             _schedule_ref_crop_warm(
                 _collect_manual_candidate_ref_pairs(
@@ -7524,7 +8376,10 @@ async def post_cache_warm(request: web.Request) -> web.Response:
                 if sn <= 0 or sn in seen:
                     continue
                 seen.add(sn)
-                items.append({"serial": sn, "url": url})
+                item_entry: Dict[str, Any] = {"serial": sn, "url": url}
+                if it.get("boxes"):
+                    item_entry["boxes"] = it.get("boxes")
+                items.append(item_entry)
                 if len(items) >= scan_limit:
                     break
         else:
@@ -7557,10 +8412,19 @@ async def post_cache_warm(request: web.Request) -> web.Response:
         elif priority == "low":
             concurrency = max(1, min(concurrency, 2))
 
+        cv_warm_gen = 0
+        cv_mode_gen = 0
+        if mode in {"detect", "classify"} and _QUEUE_CV_WARM_ENABLE and not _bg_warm_should_shed():
+            global _warm_generation
+            _warm_generation += 1
+            cv_warm_gen = _warm_generation
+            _queue_cv_warm_generation[mode] = int(_queue_cv_warm_generation.get(mode, 0)) + 1
+            cv_mode_gen = _queue_cv_warm_generation[mode]
+
         async def _runner() -> None:
             try:
                 warm_scan_limit = min(scan_limit, len(items))
-                await asyncio.gather(
+                bg_tasks = [
                     _refresh_local_photo_cache_state(
                         items,
                         target_count=target,
@@ -7571,8 +8435,25 @@ async def post_cache_warm(request: web.Request) -> web.Response:
                         items[:warm_scan_limit],
                         force_raw=False,
                     ),
-                    return_exceptions=True,
-                )
+                ]
+                if mode == "boot":
+                    bg_tasks.append(_warm_local_reference_caches_once())
+                elif mode in {"detect", "classify"} and _QUEUE_CV_WARM_ENABLE and not _bg_warm_should_shed(
+                    generation=cv_warm_gen,
+                    mode=mode,
+                    mode_generation=cv_mode_gen,
+                ):
+                    cv_window = min(int(_QUEUE_CV_WARM_WINDOW), int(target)) if target > 0 else int(_QUEUE_CV_WARM_WINDOW)
+                    bg_tasks.append(
+                        _warm_queue_cv_items(
+                            mode,
+                            items[:warm_scan_limit],
+                            window=cv_window,
+                            generation=cv_warm_gen,
+                            mode_generation=cv_mode_gen,
+                        )
+                    )
+                await asyncio.gather(*bg_tasks, return_exceptions=True)
             except Exception:
                 pass
 

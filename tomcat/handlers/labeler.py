@@ -6659,9 +6659,10 @@ async def post_claim(request: web.Request) -> web.Response:
 
 #---------- CV Endpoints ----------
 
-async def _run_detect_request(data: Dict[str, Any]) -> Tuple[int, Optional[Dict[str, Any]], str]:
+async def _run_detect_request(data: Dict[str, Any], *, warming: bool = False) -> Tuple[int, Optional[Dict[str, Any]], str]:
     fast = bool(data.get("fast"))
     prefetch = bool(data.get("prefetch"))
+    background = prefetch or warming
     key = _detect_cache_key(_parse_serial(str(data.get("serial") or "")), data.get("url"), fast=fast)
     future, owner = await _detect_singleflight_enter(key)
     if not owner:
@@ -6677,13 +6678,13 @@ async def _run_detect_request(data: Dict[str, Any]) -> Tuple[int, Optional[Dict[
             diag = dict(shared.get("detect_diag") or {})
             diag.update(singleflight_join=True, served_rid=_hash_cache_key("detect_req", time.time_ns())[:10])
             return 200, {**shared, "detect_diag": diag}, ""
-        if prefetch:
+        if background:
             return 429, None, "Busy"
         return await _run_detect_request(data)
 
     result = None
     try:
-        status, result, error = await _compute_detect_request(data)
+        status, result, error = await _compute_detect_request(data, warming=warming)
         return status, result, error
     except _LabelerCVBusyError:
         return 429, None, "Busy"
@@ -6691,12 +6692,13 @@ async def _run_detect_request(data: Dict[str, Any]) -> Tuple[int, Optional[Dict[
         await _detect_singleflight_finish(key, future, result)
 
 
-async def _compute_detect_request(data: Dict[str, Any]) -> Tuple[int, Optional[Dict[str, Any]], str]:
+async def _compute_detect_request(data: Dict[str, Any], *, warming: bool = False) -> Tuple[int, Optional[Dict[str, Any]], str]:
     """Core YOLO+SAM detection pipeline shared by post_detect and background warm."""
     serial = data.get("serial")
     url = data.get("url")
     fast = bool(data.get("fast"))
     prefetch = bool(data.get("prefetch"))
+    background = prefetch or warming
     serial_i = _parse_serial(str(serial or ""))
     req_id = _hash_cache_key(
         "detect_req",
@@ -6783,7 +6785,7 @@ async def _compute_detect_request(data: Dict[str, Any]) -> Tuple[int, Optional[D
     working_image_size: Tuple[int, int] = (0, 0)
     try:
         t_sem = time.perf_counter()
-        if prefetch and _labeler_cv_scheduler.background_busy():
+        if background and _labeler_cv_scheduler.background_busy():
             return 429, None, "Busy"
         await _detect_sem.acquire()
         acquired = True
@@ -6798,8 +6800,8 @@ async def _compute_detect_request(data: Dict[str, Any]) -> Tuple[int, Optional[D
                     _run_labeler_cv(
                         V.detect,
                         image_bytes,
-                        priority="background" if prefetch else "foreground",
-                        fast_reject=prefetch,
+                        priority="background" if background else "foreground",
+                        fast_reject=background,
                         include_boxed_image=False,
                         timeout_sec=detect_timeout,
                     ),
@@ -6838,8 +6840,8 @@ async def _compute_detect_request(data: Dict[str, Any]) -> Tuple[int, Optional[D
                 _run_labeler_cv(
                     V.detect_and_refine_with_diagnostics,
                     image_bytes,
-                    priority="background" if prefetch else "foreground",
-                    fast_reject=prefetch,
+                    priority="background" if background else "foreground",
+                    fast_reject=background,
                     passes=int(inline_sam_passes_requested),
                     include_boxed_image=False,
                     detect_deadline=time.monotonic() + detect_timeout,
@@ -7061,7 +7063,8 @@ async def _warm_single_detect_item(serial_i: int, url: str) -> str:
     if _cache_get(_detect_result_cache, cache_key) is not None:
         return "cached"
     status, payload, _err = await _run_detect_request(
-        {"serial": int(serial_i), "url": str(url or "").strip(), "fast": False, "prefetch": True}
+        {"serial": int(serial_i), "url": str(url or "").strip(), "fast": False, "prefetch": False},
+        warming=True,
     )
     if status == 200 and payload is not None:
         return "warmed"
@@ -7318,6 +7321,7 @@ async def post_refine(request: web.Request) -> web.Response:
 async def _run_identify_request(
     data: Dict[str, Any],
     *,
+    warming: bool = False,
     warm_generation: Optional[int] = None,
 ) -> Tuple[int, Optional[Dict[str, Any]], str]:
     """Core DINOv3 identification pipeline shared by post_identify and background warm."""
@@ -7325,6 +7329,7 @@ async def _run_identify_request(
     serial = data.get("serial")
     url = data.get("url")
     prefetch = bool(data.get("prefetch"))
+    background = prefetch or warming
     rerank = bool(data.get("rerank", True))
     boxes_raw = data.get("boxes", [])  #List of "cx cy w h" strings
     focus_crop_idx_raw = data.get("focus_crop_idx")
@@ -7536,7 +7541,7 @@ async def _run_identify_request(
         acquired = False
         try:
             t_sem_wait = time.perf_counter()
-            if prefetch and _labeler_cv_scheduler.background_busy():
+            if background and _labeler_cv_scheduler.background_busy():
                 return 429, None, "Busy"
             await _identify_sem.acquire()
             acquired = True
@@ -7549,8 +7554,8 @@ async def _run_identify_request(
                     V.identify_boxes,
                     image_bytes,
                     boxes,
-                    priority="background" if prefetch else "foreground",
-                    fast_reject=prefetch,
+                    priority="background" if background else "foreground",
+                    fast_reject=background,
                     rerank=rerank,
                     top_k=top_k,
                     refs_per=refs_per_query,
@@ -7825,9 +7830,10 @@ async def _warm_single_identify_item(
             "serial": int(serial_i),
             "url": str(url or "").strip(),
             "boxes": list(boxes_raw),
-            "prefetch": True,
+            "prefetch": False,
             "rerank": False,
         },
+        warming=True,
         warm_generation=warm_generation if warm_generation > 0 else None,
     )
     if status == 200 and payload is not None:

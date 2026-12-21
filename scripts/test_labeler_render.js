@@ -663,7 +663,7 @@ function testTeardownAndResetCleanup() {
     const api = new Function(
         'history', 'samMaskImageCache', 'itemContextCache', 'itemContextInFlight',
         'itemContextFetchAttempted', 'detectPrefetch', 'predCache',
-        'let labelerActive = true; let labelerRequestController = { abort() {} };'
+        'let boxEditRevision = 0; let loadPredictionsQueued = false; let labelerActive = true; let labelerRequestController = { abort() {} };'
         + 'let loadCurrentItemModeToken = 0; let imageLoadToken = 0; let activeImageLoadToken = 0;'
         + 'let imageElement = null; let activeDisplayImage = null;'
         + 'let isPanning = false; let panMoved = false; let suppressClick = false;'
@@ -796,7 +796,7 @@ function testImagePrefetchSlidingSlotsAndTimeout() {
         'IMAGE_PREFETCH_PARALLEL', 'IMAGE_PREFETCH_LOAD_TIMEOUT_MS',
         'IMAGE_PREFETCH_RETRY_BASE_MS', 'IMAGE_PREFETCH_RETRY_MAX_MS',
         'IMAGE_PREFETCH_RETRY_MAX_ATTEMPTS', 'IMAGE_PREFETCH_MAX',
-        'let labelerActive = true; let currentItem = null; const FLAG_PREFETCH_RETRY_FIX = true;'
+        'let boxEditRevision = 0; let loadPredictionsQueued = false; let labelerActive = true; let currentItem = null; const FLAG_PREFETCH_RETRY_FIX = true;'
         + 'let imagePrefetch = new Map(); let imagePrefetchState = new Map();'
         + 'let imagePrefetchRetryTimers = new Map(); let imagePrefetchQueue = [];'
         + 'let imagePrefetchQueued = new Set(); let imagePrefetchInFlight = new Set();'
@@ -809,6 +809,7 @@ function testImagePrefetchSlidingSlotsAndTimeout() {
         + extractFunction('_scheduleImagePrefetchRetry') + '\n'
         + extractFunction('queueImagePrefetchSerial') + '\n'
         + extractFunction('processImagePrefetchQueue') + '\n'
+        + extractFunction('_applyImageCrossOrigin') + '\n'
         + extractFunction('prefetchImageSerial') + '\n'
         + extractFunction('_evictImagePrefetchOverflow') + '\n'
         + 'return { queueImagePrefetchSerial, processImagePrefetchQueue, prefetchImageSerial,'

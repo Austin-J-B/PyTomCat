@@ -102,3 +102,9 @@ jobs:
           node scripts/test_discord_sdk_lazy_load.js
           node scripts/test_lazy_bootstrap.js
           node scripts/test_labeler_canvas_perf.js
+          node scripts/test_schedule_keydown.js
+          node scripts/test_labeler_lifecycle.js
+          node scripts/test_labeler_prediction_queue.js
+          node scripts/test_labeler_prefetch.js
+          node scripts/test_labeler_readiness.js
+          node scripts/test_labeler_render.js

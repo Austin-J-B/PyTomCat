@@ -416,7 +416,7 @@ async function testLoadCurrentItemStartsManualFetchBeforeLoadImage() {
     // and that onImageLoad() remains idempotent.
     const loadCurrentItemSrc = extract('loadCurrentItem');
     const manualIdx = loadCurrentItemSrc.indexOf('void loadManualCandidates();');
-    const loadImageIdx = loadCurrentItemSrc.indexOf('loadImage(currentImageUrl);');
+    const loadImageIdx = loadCurrentItemSrc.indexOf('loadImage(currentImageUrl,');
     assert(manualIdx >= 0, 'loadCurrentItem must call loadManualCandidates() in manual mode');
     assert(loadImageIdx >= 0, 'loadCurrentItem must call loadImage(currentImageUrl)');
     assert(manualIdx < loadImageIdx, 'loadManualCandidates() must start before loadImage(currentImageUrl)');

@@ -117,6 +117,9 @@ async function testSaveSurvivesModeSwitchAndTeardown() {
         syncPendingUnloadWarning: () => { unloadSyncCalls += 1; },
     };
 
+    context.boxEditRevision ??= 0;
+    context.scheduleCanvasDraw ??= () => context.drawCanvas?.();
+    context.updateInfo ??= () => {};
     vm.createContext(context);
     vm.runInContext([
         extract('ensureLabelerRequestController'),
@@ -203,7 +206,10 @@ async function testPreclaimDeduplication() {
             handleSessionExpired: () => { expiredCalls += 1; context.sessionExpired = true; },
         };
 
-        vm.createContext(context);
+        context.boxEditRevision ??= 0;
+    context.scheduleCanvasDraw ??= () => context.drawCanvas?.();
+    context.updateInfo ??= () => {};
+    vm.createContext(context);
         vm.runInContext([
             extract('getApiErrorStatus'),
             extract('isNoImageApiError'),
@@ -335,6 +341,9 @@ async function testAuth401StopsRetriesAndTimers() {
         clearCanvas: () => {},
     };
 
+    context.boxEditRevision ??= 0;
+    context.scheduleCanvasDraw ??= () => context.drawCanvas?.();
+    context.updateInfo ??= () => {};
     vm.createContext(context);
     vm.runInContext([
         extract('getApiErrorStatus'),
@@ -470,6 +479,9 @@ function createDetectorHarness(overrides = {}) {
         ...overrides,
     };
 
+    context.boxEditRevision ??= 0;
+    context.scheduleCanvasDraw ??= () => context.drawCanvas?.();
+    context.updateInfo ??= () => {};
     vm.createContext(context);
     vm.runInContext([
         extract('isNoImageApiError'),

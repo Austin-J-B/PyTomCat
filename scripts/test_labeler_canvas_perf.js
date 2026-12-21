@@ -289,7 +289,10 @@ function testWheelSingleFireAndFallback() {
             drawDetectorView: () => { detectorDraws++; },
         };
 
-        vm.createContext(context);
+        context.imageElement ??= null;
+    context.boxEditRevision ??= 0;
+    context._getActiveDisplayImage ??= () => context.imageElement;
+    vm.createContext(context);
         const onCanvasWheelSrc = extractFunction('onCanvasWheel').replace(
             'function onCanvasWheel(e) {',
             'function onCanvasWheel(e) { __onWheelCalled();',
@@ -441,6 +444,9 @@ function testPanAndDualCornerNudgeCoalescing() {
         ensureCurrentItemContext: () => { ensureContextCalls++; },
     };
 
+    context.imageElement ??= null;
+    context.boxEditRevision ??= 0;
+    context._getActiveDisplayImage ??= () => context.imageElement;
     vm.createContext(context);
     vm.runInContext([
         extractFunction('clampPan'),
@@ -522,6 +528,9 @@ function testCachedDateTimeFormatter() {
     };
 
     const context = { Date, Number, String, Intl: SpyIntl };
+    context.imageElement ??= null;
+    context.boxEditRevision ??= 0;
+    context._getActiveDisplayImage ??= () => context.imageElement;
     vm.createContext(context);
     vm.runInContext([
         'let centralTimestampFormatter = null;',
@@ -643,6 +652,9 @@ function testSidebarSyncAndCachedRefs() {
         console,
     };
 
+    context.imageElement ??= null;
+    context.boxEditRevision ??= 0;
+    context._getActiveDisplayImage ??= () => context.imageElement;
     vm.createContext(context);
     vm.runInContext([
         'let centralTimestampFormatter = null;',
@@ -784,6 +796,9 @@ function testTeardownCancelsPendingCanvasDraw() {
         setWarmOverlay: () => {},
     };
 
+    context.imageElement ??= null;
+    context.boxEditRevision ??= 0;
+    context._getActiveDisplayImage ??= () => context.imageElement;
     vm.createContext(context);
     vm.runInContext([
         extractFunction('cancelScheduledCanvasDraw'),

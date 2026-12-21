@@ -123,7 +123,8 @@ def main() -> int:
         rows = local_photos.read_metadata_rows()
         check("the table carries the header and every row", len(rows) + 1, len(table))
         check("the table's header", list(H), table[0])
-        check("row and table agree", [rows[0][header] for header in H], table[1])
+        if rows:
+            check("row and table agree", [rows[0][header] for header in H], table[1])
     else:
         print(f"  SKIP no {real}")
 

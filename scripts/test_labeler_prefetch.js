@@ -108,6 +108,9 @@ async function testPrefetchDetectionWindowConcurrencyAndCancellation() {
         },
     };
 
+    context.boxEditRevision ??= 0;
+    context.scheduleCanvasDraw ??= () => context.drawCanvas?.();
+    context.updateInfo ??= () => {};
     vm.createContext(context);
     vm.runInContext([
         extractConst('DETECT_PREFETCH_AHEAD'),
@@ -307,7 +310,10 @@ async function testLoadCurrentItemTimerAndLoadQueueGuard() {
             lastClaimErrorMessage: '',
         };
 
-        vm.createContext(context);
+        context.boxEditRevision ??= 0;
+    context.scheduleCanvasDraw ??= () => context.drawCanvas?.();
+    context.updateInfo ??= () => {};
+    vm.createContext(context);
         vm.runInContext([
             extract('loadQueue'),
             extract('loadCurrentItem'),
@@ -394,7 +400,10 @@ async function testNonBlockingWarmTickClassifyAndDetect() {
             },
         };
 
-        vm.createContext(context);
+        context.boxEditRevision ??= 0;
+    context.scheduleCanvasDraw ??= () => context.drawCanvas?.();
+    context.updateInfo ??= () => {};
+    vm.createContext(context);
         vm.runInContext([
             extractConst('PREFETCH_CONCURRENCY'),
             extractConst('DETECT_PREFETCH_CONCURRENCY'),
@@ -489,7 +498,10 @@ async function testNonBlockingWarmTickClassifyAndDetect() {
             ensureClassifyItemReady: async () => true,
         };
 
-        vm.createContext(context);
+        context.boxEditRevision ??= 0;
+    context.scheduleCanvasDraw ??= () => context.drawCanvas?.();
+    context.updateInfo ??= () => {};
+    vm.createContext(context);
         vm.runInContext([
             extractConst('PREFETCH_CONCURRENCY'),
             extractConst('DETECT_PREFETCH_CONCURRENCY'),
@@ -596,7 +608,10 @@ async function testCombinedConcurrencyCapsAcrossAllSchedulers() {
             ensureClassifyItemReady: async () => true,
         };
 
-        vm.createContext(context);
+        context.boxEditRevision ??= 0;
+    context.scheduleCanvasDraw ??= () => context.drawCanvas?.();
+    context.updateInfo ??= () => {};
+    vm.createContext(context);
         vm.runInContext([
             extractConst('PREFETCH_CONCURRENCY'),
             extractConst('DETECT_PREFETCH_AHEAD'),
@@ -704,7 +719,10 @@ async function testCombinedConcurrencyCapsAcrossAllSchedulers() {
             },
         };
 
-        vm.createContext(context);
+        context.boxEditRevision ??= 0;
+    context.scheduleCanvasDraw ??= () => context.drawCanvas?.();
+    context.updateInfo ??= () => {};
+    vm.createContext(context);
         vm.runInContext([
             extractConst('PREFETCH_CONCURRENCY'),
             extractConst('DETECT_PREFETCH_CONCURRENCY'),

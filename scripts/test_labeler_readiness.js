@@ -43,6 +43,7 @@ async function readiness({ image = true, predictions = true, refs = false, relax
         postUiDiag: async (event, data) => events.push({ event, ...data }),
         waitMs: async ms => { now += ms; },
     };
+    context._getActiveDisplayImage ??= () => context.imageElement;
     vm.createContext(context);
     vm.runInContext(extract('_shouldRelaxClassifyRefWait'), context);
     vm.runInContext(extract('waitForCurrentItemReady'), context);
@@ -100,6 +101,7 @@ function runOverlayWait({
             intervalFn = null;
         },
     };
+    context._getActiveDisplayImage ??= () => context.imageElement;
     vm.createContext(context);
     vm.runInContext(extract('_cancelClassifyItemLoadOverlayWait'), context);
     vm.runInContext(extract('_shouldRelaxClassifyRefWait'), context);
@@ -147,6 +149,7 @@ function runOverlayWait({
         buildApiUrl: p => 'https://example.test' + p,
         prefetchRefImageSrc: (src, opts = {}) => loads.push({ src, priority: opts.priority || 'normal' }),
     };
+    context._getActiveDisplayImage ??= () => context.imageElement;
     vm.createContext(context);
     vm.runInContext(extract('_extractRefSrc'), context);
     vm.runInContext(extract('_extractRefCropUrl'), context);
@@ -673,8 +676,15 @@ async function testPrefetchCorsDecodeAndReuse() {
         loadQueue: () => {},
     };
 
+    context._getActiveDisplayImage ??= () => context.imageElement;
+    Object.assign(context, {
+        setTimeout: () => 1, clearTimeout() {}, imagePrefetchWatchdogs: new Map(), imagePrefetchInFlight: new Set(), IMAGE_PREFETCH_LOAD_TIMEOUT_MS: 18000,
+        updateZoomIndicator() {}, processImagePrefetchQueue() {}, boxEditRevision: 0, cancelScheduledCanvasDraw() {},
+        scheduleCanvasDraw() { context.drawCanvas?.(); },
+    });
     vm.createContext(context);
     vm.runInContext([
+        extract('_clearImagePrefetchWatchdog'),
         extract('_applyImageCrossOrigin'),
         extract('_getActiveDisplayImage'),
         extract('prefetchImageSerial'),

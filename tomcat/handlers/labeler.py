@@ -68,10 +68,6 @@ _IDENTIFY_CONCURRENCY = max(1, int(os.getenv("LABELER_IDENTIFY_CONCURRENCY", "2"
 _IDENTIFY_TIMEOUT_SEC = float(os.getenv("LABELER_IDENTIFY_TIMEOUT_SEC", "60") or "60")
 _IDENTIFY_PREFETCH_TIMEOUT_SEC = float(os.getenv("LABELER_IDENTIFY_PREFETCH_TIMEOUT_SEC", "20") or "20")
 _IDENTIFY_PREFETCH_MAX_BOXES = max(1, int(os.getenv("LABELER_IDENTIFY_PREFETCH_MAX_BOXES", "12") or "12"))
-_IDENTIFY_PREFETCH_REFS_PER_CANDIDATE = max(
-    1,
-    int(os.getenv("LABELER_IDENTIFY_PREFETCH_REFS_PER_CANDIDATE", "5") or "5"),
-)
 _MANUAL_CONCURRENCY = max(1, int(os.getenv("LABELER_MANUAL_CONCURRENCY", "1") or "1"))
 _MANUAL_TIMEOUT_SEC = float(os.getenv("LABELER_MANUAL_TIMEOUT_SEC", "60") or "60")
 _DETECT_CONCURRENCY = max(1, int(os.getenv("LABELER_DETECT_CONCURRENCY", "2") or "2"))
@@ -6380,11 +6376,7 @@ async def post_identify(request: web.Request) -> web.Response:
         # Ask for a slightly deeper pool so filtered or broken refs do not leave
         # visible gaps in the UI.
         refs_per_keep = max(refs_per_target, refs_per_target + 4)
-        refs_per_query = (
-            max(refs_per_keep, int(_IDENTIFY_PREFETCH_REFS_PER_CANDIDATE))
-            if prefetch
-            else max(refs_per_keep, refs_per_target * 3)
-        )
+        refs_per_query = max(refs_per_keep, refs_per_target * 3)
         top_k = max(1, int(getattr(settings, "labeler_top_k", 9) or 9))
         # Serve classify refs through the existing ref-crop URL endpoint backed
         # by local serial/crop metadata instead of inlining thumbs in the hot path.

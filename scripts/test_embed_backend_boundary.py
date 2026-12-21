@@ -291,6 +291,383 @@ def test_sam_refine_error_and_timeout_propagation() -> None:
     check("batch refinement stops after first timed-out box", 1, timeout_backend.calls)
 
 
+def test_modal_cv_half_forwarding_retry_and_deadlines() -> None:
+    """ModalBackend forwards settings.cv_half, retries legacy signatures, and honors deadlines."""
+    import time
+    from types import SimpleNamespace
+    from unittest.mock import patch
+
+    from PIL import Image
+
+    from tomcat.config import settings
+    from tomcat.vision.backend import ModalBackend, remote_call_deadline
+
+    class ModalTimeout(Exception):
+        pass
+
+    class RemoteMethod:
+        def __init__(self, *, remote_fn=None, spawn_fn=None):
+            self.remote = remote_fn
+            self.spawn = spawn_fn
+
+    image = Image.new("RGB", (64, 48))
+    crop = Image.new("RGB", (32, 32))
+    previous_half = settings.cv_half
+    try:
+        # 1. Forwarding settings.cv_half (True and False) on detect, detect_and_embed, embed_crops.
+        for half_setting in (True, False):
+            settings.cv_half = half_setting
+            backend = ModalBackend()
+            seen = {}
+            backend._instance = SimpleNamespace(
+                detect_only=RemoteMethod(
+                    remote_fn=lambda image_bytes, **kw: seen.setdefault("detect_only", dict(kw))
+                    and {"detections": [{"box": (1.0, 2.0, 10.0, 20.0), "conf": 0.8}]}
+                ),
+                detect_and_embed=RemoteMethod(
+                    remote_fn=lambda image_bytes, **kw: seen.setdefault("detect_and_embed", dict(kw))
+                    and {"image_size": (64, 48), "detections": []}
+                ),
+                embed_crops=RemoteMethod(
+                    remote_fn=lambda crops_bytes, **kw: seen.setdefault("embed_crops", dict(kw))
+                    and [[0.5] * 4]
+                ),
+            )
+            backend.detect(image)
+            backend.detect_and_embed(b"img", conf=0.5, detect_imgsz=640, pad_pct=0.03)
+            embs = backend.embed_crops([crop])
+            check(f"Modal detect_only forwards half={half_setting}", half_setting, seen["detect_only"].get("half"))
+            check(
+                f"Modal detect_and_embed forwards half={half_setting}",
+                half_setting,
+                seen["detect_and_embed"].get("half"),
+            )
+            check(f"Modal embed_crops forwards half={half_setting}", half_setting, seen["embed_crops"].get("half"))
+            check(f"Modal embed_crops returns float32 array (half={half_setting})", (1, 4), embs.shape)
+
+        # 2. Legacy deployments rejecting 'half' retry once without 'half'.
+        settings.cv_half = True
+        backend = ModalBackend()
+        legacy_calls: dict[str, list[dict]] = {
+            "detect_only": [],
+            "detect_and_embed": [],
+            "embed_crops": [],
+        }
+
+        def make_legacy(name, result):
+            def _fn(*args, **kw):
+                legacy_calls[name].append(dict(kw))
+                if "half" in kw:
+                    raise TypeError(f"{name}() got an unexpected keyword argument 'half'")
+                return result
+
+            return RemoteMethod(remote_fn=_fn)
+
+        backend._instance = SimpleNamespace(
+            detect_only=make_legacy("detect_only", {"detections": [{"box": (0.0, 0.0, 8.0, 8.0), "conf": 0.9}]}),
+            detect_and_embed=make_legacy("detect_and_embed", {"image_size": (64, 48), "detections": []}),
+            embed_crops=make_legacy("embed_crops", [[1.0, 0.0]]),
+        )
+        dets = backend.detect(image)
+        dae = backend.detect_and_embed(b"img", conf=0.5, detect_imgsz=640, pad_pct=0.03)
+        embs = backend.embed_crops([crop])
+        check("legacy detect_only retries without half", 2, len(legacy_calls["detect_only"]))
+        ok("legacy detect_only first call had half, retry omitted half",
+           "half" in legacy_calls["detect_only"][0] and "half" not in legacy_calls["detect_only"][1])
+        check("legacy detect_only returns detections", 1, len(dets))
+        check("legacy detect_and_embed retries without half", 2, len(legacy_calls["detect_and_embed"]))
+        ok("legacy detect_and_embed first call had half, retry omitted half",
+           "half" in legacy_calls["detect_and_embed"][0] and "half" not in legacy_calls["detect_and_embed"][1])
+        check("legacy detect_and_embed returns empty detections", [], dae["detections"])
+        check("legacy embed_crops retries without half", [{"half": True}, {}], legacy_calls["embed_crops"])
+        check("legacy embed_crops returns embeddings", (1, 2), embs.shape)
+
+        # 3. detect fallback (missing detect_only -> legacy detect_and_embed without half).
+        fallback_dae_calls: list[dict] = []
+
+        def legacy_dae_for_fallback(image_bytes, **kw):
+            fallback_dae_calls.append(dict(kw))
+            if "half" in kw:
+                raise TypeError("detect_and_embed() got an unexpected keyword argument 'half'")
+            return {"detections": [{"box": (2.0, 3.0, 12.0, 13.0), "conf": 0.7}]}
+
+        backend._instance = SimpleNamespace(
+            detect_only=RemoteMethod(
+                remote_fn=lambda *a, **kw: (_ for _ in ()).throw(
+                    RuntimeError("remote method detect_only not found")
+                )
+            ),
+            detect_and_embed=RemoteMethod(remote_fn=legacy_dae_for_fallback),
+        )
+        fallback_dets = backend.detect(image)
+        check("detect fallback to legacy detect_and_embed returns boxes", 1, len(fallback_dets))
+        ok("detect fallback retries legacy detect_and_embed without half",
+           len(fallback_dae_calls) == 2
+           and "half" in fallback_dae_calls[0]
+           and "half" not in fallback_dae_calls[1])
+
+        # 4. Non-half errors propagate without retry.
+        err_calls = 0
+
+        def failing_embed(*args, **kw):
+            nonlocal err_calls
+            err_calls += 1
+            raise RuntimeError("Modal worker OOM")
+
+        backend._instance = SimpleNamespace(embed_crops=RemoteMethod(remote_fn=failing_embed))
+        propagated = None
+        try:
+            backend.embed_crops([crop])
+        except RuntimeError as e:
+            propagated = str(e)
+        check("non-half remote error propagates", "Modal worker OOM", propagated)
+        check("non-half remote error does not retry", 1, err_calls)
+
+        # 5. remote_call_deadline honored for detect, detect_and_embed, and embed_crops
+        #    (timeout propagation + legacy half retry under deadline).
+        for label, method_name, invoke_fn in (
+            ("detect", "detect_only", lambda b: b.detect(image)),
+            ("detect_and_embed", "detect_and_embed", lambda b: b.detect_and_embed(b"img", conf=0.5, detect_imgsz=640, pad_pct=0.03)),
+            ("embed_crops", "embed_crops", lambda b: b.embed_crops([crop])),
+        ):
+            spawn_timeouts: list[float] = []
+
+            class SlowCall:
+                object_id = f"fc-{method_name}-timeout"
+
+                def get(self, timeout=None):
+                    spawn_timeouts.append(timeout)
+                    raise ModalTimeout(f"{method_name} timed out")
+
+            backend._instance = SimpleNamespace(
+                **{
+                    method_name: RemoteMethod(
+                        remote_fn=lambda *a, **kw: (_ for _ in ()).throw(
+                            AssertionError("should use spawn under deadline")
+                        ),
+                        spawn_fn=lambda *a, **kw: SlowCall(),
+                    )
+                }
+            )
+            with patch.dict(sys.modules, {"modal.exception": SimpleNamespace(TimeoutError=ModalTimeout)}):
+                timed_out = False
+                try:
+                    with remote_call_deadline(time.monotonic() + 2.0):
+                        invoke_fn(backend)
+                except TimeoutError:
+                    timed_out = True
+            ok(f"Modal {label} honors remote_call_deadline and raises TimeoutError", timed_out)
+            ok(f"Modal {label} passed bounded timeout to call.get",
+               len(spawn_timeouts) == 1 and spawn_timeouts[0] is not None and 0.0 < spawn_timeouts[0] <= 2.0)
+
+            legacy_spawn_kwargs: list[dict] = []
+            ok_result = {"detections": []} if method_name != "embed_crops" else [[0.1, 0.2]]
+
+            class OkCall:
+                object_id = f"fc-{method_name}-ok"
+
+                def get(self, timeout=None):
+                    return ok_result
+
+            def legacy_spawn(*args, **kw):
+                legacy_spawn_kwargs.append(dict(kw))
+                if "half" in kw:
+                    raise TypeError("got an unexpected keyword argument 'half'")
+                return OkCall()
+
+            backend._instance = SimpleNamespace(
+                **{method_name: RemoteMethod(spawn_fn=legacy_spawn)}
+            )
+            with patch.dict(sys.modules, {"modal.exception": SimpleNamespace(TimeoutError=ModalTimeout)}):
+                with remote_call_deadline(time.monotonic() + 2.0):
+                    invoke_fn(backend)
+            ok(f"Modal {label} legacy half retry works under remote_call_deadline",
+               len(legacy_spawn_kwargs) == 2
+               and "half" in legacy_spawn_kwargs[0]
+               and "half" not in legacy_spawn_kwargs[1])
+    finally:
+        settings.cv_half = previous_half
+
+
+def test_modal_cv_inference_fp16_and_autocast() -> None:
+    """CVInference guards FP16/autocast on CUDA and keeps float32 L2 normalization."""
+    import contextlib
+    import importlib.util
+    import io as _io
+    from types import SimpleNamespace
+    from unittest.mock import patch
+
+    from PIL import Image
+
+    autocast_events: list[tuple[str, str]] = []
+    inference_mode_depth = [0]
+    normalize_inputs: list[str] = []
+
+    class FakeTensor:
+        def __init__(self, data, dtype="float16"):
+            self._data = data
+            self.dtype = dtype
+            self.device = "cpu"
+
+        def to(self, device):
+            self.device = device
+            return self
+
+        def float(self):
+            return FakeTensor(self._data, dtype="float32")
+
+        def detach(self):
+            return self
+
+        def cpu(self):
+            return self
+
+        def numpy(self):
+            return np.asarray(self._data, dtype=np.float32)
+
+        def tolist(self):
+            return self._data
+
+    @contextlib.contextmanager
+    def fake_inference_mode():
+        inference_mode_depth[0] += 1
+        try:
+            yield
+        finally:
+            inference_mode_depth[0] -= 1
+
+    @contextlib.contextmanager
+    def fake_autocast(device_type, dtype=None):
+        autocast_events.append((device_type, str(dtype)))
+        yield
+
+    def fake_normalize(tensor, p=2, dim=1):
+        normalize_inputs.append(tensor.dtype)
+        return tensor
+
+    class FakeModule:
+        def __init__(self):
+            pass
+
+    fake_torch = SimpleNamespace(
+        float16="torch.float16",
+        inference_mode=fake_inference_mode,
+        autocast=fake_autocast,
+        stack=lambda items: FakeTensor(items, dtype="float32"),
+        nn=SimpleNamespace(
+            Module=FakeModule,
+            Sequential=lambda *layers: (lambda x: FakeTensor([[1.0, 2.0]], dtype="float16")),
+            Linear=lambda *a, **kw: None,
+            BatchNorm1d=lambda *a, **kw: None,
+            PReLU=lambda *a, **kw: None,
+            functional=SimpleNamespace(normalize=fake_normalize),
+        ),
+    )
+    fake_timm = SimpleNamespace(
+        create_model=lambda *a, **kw: (lambda x: x),
+    )
+
+    class FakeImageSpec:
+        def apt_install(self, *a, **kw):
+            return self
+
+        def pip_install(self, *a, **kw):
+            return self
+
+    class FakeApp:
+        def __init__(self, *a, **kw):
+            pass
+
+        def cls(self, *a, **kw):
+            return lambda c: c
+
+        def local_entrypoint(self, *a, **kw):
+            return lambda fn: fn
+
+    fake_modal = SimpleNamespace(
+        is_local=lambda: False,
+        Image=SimpleNamespace(debian_slim=lambda **kw: FakeImageSpec()),
+        App=FakeApp,
+        enter=lambda **kw: (lambda fn: fn),
+        method=lambda **kw: (lambda fn: fn),
+    )
+
+    cv_path = Path(__file__).resolve().parents[1] / "cloud" / "modal" / "cv_inference.py"
+    spec = importlib.util.spec_from_file_location("_test_cv_inference_mod", cv_path)
+    mod = importlib.util.module_from_spec(spec)
+    with patch.dict(sys.modules, {"modal": fake_modal, "torch": fake_torch, "timm": fake_timm}):
+        spec.loader.exec_module(mod)
+
+        # 1. DINOv3Wrapper.forward casts emb to float32 before L2 normalization.
+        wrapper = mod._build_encoder()
+        out = wrapper.forward(FakeTensor([[0.5, 0.5]], dtype="float16"))
+        check("DINOv3Wrapper normalizes in float32", ["float32"], normalize_inputs)
+        check("DINOv3Wrapper returns float32 tensor", "float32", out.dtype)
+
+        # 2. CVInference methods respect half flag and CUDA device guard.
+        buf = _io.BytesIO()
+        Image.new("RGB", (32, 32)).save(buf, format="JPEG")
+        img_bytes = buf.getvalue()
+
+        yolo_calls: list[dict] = []
+
+        class FakeBoxes:
+            xyxy = FakeTensor([[2.0, 2.0, 20.0, 20.0]], dtype="float32")
+            conf = FakeTensor([0.95], dtype="float32")
+
+        class FakeYolo:
+            def predict(self, img, **kw):
+                yolo_calls.append({"half": kw.get("half"), "in_inference_mode": inference_mode_depth[0] > 0})
+                return [SimpleNamespace(boxes=FakeBoxes())]
+
+        inst = mod.CVInference()
+        inst._yolo = FakeYolo()
+        inst._prep = lambda im: [0.0]
+        inst._encoder = lambda batch: FakeTensor([[0.6, 0.8]], dtype="float32")
+
+        # CUDA + half=True
+        inst._device = SimpleNamespace(type="cuda")
+        yolo_calls.clear()
+        autocast_events.clear()
+        inst.detect_only(img_bytes, half=True)
+        check("CVInference.detect_only uses half=True on CUDA",
+              [{"half": True, "in_inference_mode": True}], yolo_calls)
+
+        yolo_calls.clear()
+        autocast_events.clear()
+        inst.detect_and_embed(img_bytes, half=True)
+        check("CVInference.detect_and_embed uses half=True on CUDA",
+              [{"half": True, "in_inference_mode": True}], yolo_calls)
+        check("CVInference.detect_and_embed enters CUDA fp16 autocast",
+              [("cuda", "torch.float16")], autocast_events)
+
+        autocast_events.clear()
+        inst.embed_crops([img_bytes], half=True)
+        check("CVInference.embed_crops enters CUDA fp16 autocast",
+              [("cuda", "torch.float16")], autocast_events)
+
+        # CUDA + half=False
+        yolo_calls.clear()
+        autocast_events.clear()
+        inst.detect_only(img_bytes, half=False)
+        inst.detect_and_embed(img_bytes, half=False)
+        inst.embed_crops([img_bytes], half=False)
+        check("CVInference respects half=False on CUDA for YOLO",
+              [False, False], [c["half"] for c in yolo_calls])
+        check("CVInference skips autocast when half=False", [], autocast_events)
+
+        # CPU + half=True
+        inst._device = SimpleNamespace(type="cpu")
+        yolo_calls.clear()
+        autocast_events.clear()
+        inst.detect_only(img_bytes, half=True)
+        inst.detect_and_embed(img_bytes, half=True)
+        inst.embed_crops([img_bytes], half=True)
+        check("CVInference keeps FP32 on CPU even when half=True",
+              [False, False], [c["half"] for c in yolo_calls])
+        check("CVInference skips CUDA autocast on CPU", [], autocast_events)
+
+
 def main() -> int:
     print("=" * 70)
     print("embedding backend boundary tests")
@@ -410,6 +787,12 @@ def main() -> int:
 
     print("\n[9] _sam_refine_one_box error classification and timeout abort")
     test_sam_refine_error_and_timeout_propagation()
+
+    print("\n[10] Modal CV half forwarding, legacy retry, and deadlines")
+    test_modal_cv_half_forwarding_retry_and_deadlines()
+
+    print("\n[11] Modal CVInference FP16, autocast, and float32 normalization")
+    test_modal_cv_inference_fp16_and_autocast()
 
     print("\n" + "=" * 70)
     if FAILURES:

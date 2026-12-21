@@ -18,6 +18,7 @@ and YOLO_PATH below — make sure those files exist locally before deploying.
 
 from __future__ import annotations
 
+import contextlib
 import io
 import warnings
 from pathlib import Path
@@ -129,7 +130,7 @@ def _build_encoder():
                 )
                 feat = self.backbone(x)
             emb = self.head(feat)
-            return torch.nn.functional.normalize(emb, p=2, dim=1)
+            return torch.nn.functional.normalize(emb.float(), p=2, dim=1)
 
     return DINOv3Wrapper()
 
@@ -223,15 +224,19 @@ class CVInference:
         *,
         conf: float = 0.552,
         detect_imgsz: int = 640,
+        half: bool = True,
     ) -> dict:
         """Run YOLO without DINO, for labeler paths that only need boxes."""
+        import torch
         from PIL import Image
 
         img = Image.open(io.BytesIO(image_bytes)).convert("RGB")
         img_w, img_h = img.size
-        results = self._yolo.predict(
-            img, conf=conf, imgsz=detect_imgsz, verbose=False
-        )
+        use_half = bool(half and self._device.type == "cuda")
+        with torch.inference_mode():
+            results = self._yolo.predict(
+                img, conf=conf, imgsz=detect_imgsz, verbose=False, half=use_half
+            )
 
         detections = []
         for r in results:
@@ -254,6 +259,7 @@ class CVInference:
         conf: float = 0.552,
         detect_imgsz: int = 640,
         pad_pct: float = 0.03,
+        half: bool = True,
     ) -> dict:
         """Hot path: YOLO detect → crop → DINOv3 embed.
 
@@ -277,9 +283,11 @@ class CVInference:
         img = Image.open(io.BytesIO(image_bytes)).convert("RGB")
         img_w, img_h = img.size
 
-        results = self._yolo.predict(
-            img, conf=conf, imgsz=detect_imgsz, verbose=False
-        )
+        use_half = bool(half and self._device.type == "cuda")
+        with torch.inference_mode():
+            results = self._yolo.predict(
+                img, conf=conf, imgsz=detect_imgsz, verbose=False, half=use_half
+            )
 
         det_records = []
         crops = []
@@ -308,8 +316,14 @@ class CVInference:
             return {"image_size": (img_w, img_h), "detections": []}
 
         batch = torch.stack([self._prep(c) for c in crops]).to(self._device)
+        autocast_ctx = (
+            torch.autocast(device_type="cuda", dtype=torch.float16)
+            if use_half
+            else contextlib.nullcontext()
+        )
         with torch.inference_mode():
-            embs = self._encoder(batch).detach().cpu().tolist()
+            with autocast_ctx:
+                embs = self._encoder(batch).detach().cpu().tolist()
         for rec, emb in zip(det_records, embs):
             rec["embedding"] = emb
 
@@ -319,6 +333,8 @@ class CVInference:
     def embed_crops(
         self,
         crops_bytes: List[bytes],
+        *,
+        half: bool = True,
     ) -> List[List[float]]:
         """Batch path: embed already-cropped images. Used by gallery retrain."""
         import torch
@@ -328,8 +344,15 @@ class CVInference:
             return []
         imgs = [Image.open(io.BytesIO(b)).convert("RGB") for b in crops_bytes]
         batch = torch.stack([self._prep(im) for im in imgs]).to(self._device)
+        use_half = bool(half and self._device.type == "cuda")
+        autocast_ctx = (
+            torch.autocast(device_type="cuda", dtype=torch.float16)
+            if use_half
+            else contextlib.nullcontext()
+        )
         with torch.inference_mode():
-            embs = self._encoder(batch).detach().cpu().tolist()
+            with autocast_ctx:
+                embs = self._encoder(batch).detach().cpu().tolist()
         return embs
 
     @modal.method()
@@ -395,7 +418,25 @@ def smoke_test(image_path: str):
 
         modal run cloud/modal/cv_inference.py --image-path some_cat.jpg
     """
+    import math
     import time
+
+    def _box_iou(a, b) -> float:
+        ix1 = max(a[0], b[0])
+        iy1 = max(a[1], b[1])
+        ix2 = min(a[2], b[2])
+        iy2 = min(a[3], b[3])
+        inter = max(0.0, ix2 - ix1) * max(0.0, iy2 - iy1)
+        area_a = max(0.0, a[2] - a[0]) * max(0.0, a[3] - a[1])
+        area_b = max(0.0, b[2] - b[0]) * max(0.0, b[3] - b[1])
+        denom = area_a + area_b - inter
+        return inter / denom if denom > 0.0 else 0.0
+
+    def _cosine_sim(u, v) -> float:
+        dot = sum(x * y for x, y in zip(u, v))
+        nu = math.sqrt(sum(x * x for x in u))
+        nv = math.sqrt(sum(y * y for y in v))
+        return dot / (nu * nv) if nu > 0.0 and nv > 0.0 else 0.0
 
     data = Path(image_path).read_bytes()
 
@@ -404,7 +445,7 @@ def smoke_test(image_path: str):
     t0 = time.perf_counter()
     out = inst.detect_and_embed.remote(data)
     t1 = time.perf_counter()
-    print(f"first call: {(t1 - t0) * 1000:.0f} ms")
+    print(f"first call (fp16): {(t1 - t0) * 1000:.0f} ms")
     print(f"detections: {len(out['detections'])}")
     for i, d in enumerate(out["detections"]):
         print(
@@ -413,9 +454,41 @@ def smoke_test(image_path: str):
         )
 
     t2 = time.perf_counter()
-    out2 = inst.detect_and_embed.remote(data)
+    out_fp16 = inst.detect_and_embed.remote(data, half=True)
     t3 = time.perf_counter()
-    print(f"warm call: {(t3 - t2) * 1000:.0f} ms")
+    print(f"warm call (fp16): {(t3 - t2) * 1000:.0f} ms")
+
+    t_fp32_0 = time.perf_counter()
+    out_fp32 = inst.detect_and_embed.remote(data, half=False)
+    t_fp32_1 = time.perf_counter()
+    print(f"warm call (fp32): {(t_fp32_1 - t_fp32_0) * 1000:.0f} ms")
+
+    dets_fp16 = out_fp16["detections"]
+    dets_fp32 = out_fp32["detections"]
+    print(f"fp16 vs fp32 detection count: {len(dets_fp16)} vs {len(dets_fp32)}")
+    if dets_fp16 and dets_fp32:
+        unmatched = set(range(len(dets_fp32)))
+        ious = []
+        cosines = []
+        for idx, d16 in enumerate(dets_fp16):
+            if not unmatched:
+                break
+            best_j = max(unmatched, key=lambda j: _box_iou(d16["box"], dets_fp32[j]["box"]))
+            unmatched.remove(best_j)
+            d32 = dets_fp32[best_j]
+            iou = _box_iou(d16["box"], d32["box"])
+            cos = _cosine_sim(d16["embedding"], d32["embedding"])
+            ious.append(iou)
+            cosines.append(cos)
+            print(
+                f"  parity[{idx}]: box_iou={iou:.4f} cos_sim={cos:.6f} "
+                f"conf_diff={abs(d16['conf'] - d32['conf']):.4f}"
+            )
+        if ious:
+            print(
+                f"parity summary: min_box_iou={min(ious):.4f} "
+                f"min_cos_sim={min(cosines):.6f}"
+            )
 
     t4 = time.perf_counter()
     inst.ping.remote()
